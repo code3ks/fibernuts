@@ -221,10 +221,6 @@ make evidence-ci # validate deterministic coverage and public-output redaction e
 make ci          # evidence + fmt-check + lint + test + build (what CI runs)
 ```
 
-The [M1 settlement reliability and refund report](docs/report/m1-settlement-reliability.md) maps
-the delivered issues to reproducible acceptance checks, stable devnet evidence, known limitations,
-and the public review gate.
-
 `cdk-fiber` reaches the node only through an injectable `FiberRpc` trait, so the whole
 `MintPayment` implementation is tested against a mock, and `make ci` never touches a node. An
 opt-in suite (`--ignored`) runs the same invariants against a real devnet; `deploy/devnet.md` has
@@ -248,8 +244,6 @@ against the exact pinned Fiber source and covered by encoding tests.
   the settlement, signer, browser-key, and refund threat model.
 - [`docs/mainnet-validation.md`](docs/mainnet-validation.md) records the mainnet RUSD identity and
   the no-go-by-default validation gate.
-- [`docs/report/m1-settlement-reliability.md`](docs/report/m1-settlement-reliability.md) packages
-  the M1 release evidence, limitations, budget status, and review process.
 
 ## Roadmap
 
