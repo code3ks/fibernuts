@@ -600,6 +600,25 @@ mod tests {
     }
 
     #[test]
+    fn trampoline_route_hint_preserves_the_invoice_asset() {
+        // Synthetic RC2 parse_invoice attributes. The route hint carries no asset identity.
+        let hint = serde_json::json!({
+            "trampoline_route_hint": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        });
+        let mut data = InvoiceData {
+            payment_hash: hash_to_hex(&[1; 32]),
+            attrs: vec![hint],
+        };
+        assert_eq!(data.udt_type_script().unwrap(), None);
+        data.attrs
+            .push(serde_json::json!({ "udt_script": PACKED_RUSD_SCRIPT }));
+        assert_eq!(
+            data.udt_type_script().unwrap(),
+            Some(crate::config::rusd_testnet_script())
+        );
+    }
+
+    #[test]
     fn packed_invoice_udt_script_decodes_to_the_exact_ckb_script() {
         let data = InvoiceData {
             payment_hash: "unused".to_string(),

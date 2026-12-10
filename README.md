@@ -45,12 +45,12 @@ server with one `docker compose up`.
 
 ## Protocol status
 
-**The full cycle works, with real money moving across real payment channels.** The original live
-evidence used a 3-node Fiber devnet (`nervos/fiber:0.9.0-rc7`) and stock `cdk-mintd 0.17.2`.
-The current adapter and deployment files pin Fiber `v0.10.1` and CDK `v0.18.3`; both the
-deterministic money-safety suite and a three-node local devnet mint/cash-out cycle cover that stable
-pair. Live evidence always names the versions it exercised and is not silently carried forward
-across upgrades. The mint registers
+The original add-cash and cash-out run used a 3-node Fiber devnet (`nervos/fiber:0.9.0-rc7`) and stock `cdk-mintd 0.17.2`.
+The adapter now targets Fiber `v0.11.0-rc2` with stock CDK `v0.18.3` for devnet and testnet.
+Separate devnet runs each minted 200 synthetic ecash units and cashed out 100. The ordinary
+external invoice left 99 units after fees, and the hosted invoice paid through an LSP left 98.
+Public-testnet RUSD verification follows the [VPS upgrade procedure](deploy/HOSTING.md#upgrade-an-existing-testnet-vps-to-rc2).
+The mint registers
 `PaymentProcessorKey { unit: Custom("rusd"), method: Custom("fiber") }` and advertises NUT-04/NUT-05
 for method `fiber`, unit `rusd`.
 
@@ -207,7 +207,7 @@ records what they actually do, with citations. The four that would have silently
   `tls_dir` or `allow_insecure = true` is required. FiberNuts permits plaintext only when mintd
   and the processor share the same loopback namespace.
 
-Two more worth knowing: Fiber `v0.10.1` exposes the preimage learned from a successful payment, so
+Two more worth knowing: Fiber exposes the preimage learned from a successful payment, so
 `cdk-fiber` returns it as `payment_proof` only for a paid melt and redacts it from debug output;
 and `send_payment` with `dry_run: true` returns a genuinely routed fee without dispatching a TLC,
 which is exactly what a melt quote needs.

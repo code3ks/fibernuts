@@ -72,21 +72,21 @@ mkdir -p ~/fibernuts-demo/nodeB && cd ~/fibernuts-demo/nodeB
 cp /path/to/fiber/config/testnet/config.yml ./config.yml
 
 # B's ports: P2P 8228 -> 8238, RPC 8227 -> 8237
-sed -i.bak 's|tcp/8228|tcp/8238|' ./config.yml
+sed -i.bak '/^  listening_addr:/s|tcp/8228|tcp/8238|' ./config.yml
 sed -i.bak 's|127.0.0.1:8227|127.0.0.1:8237|' ./config.yml
 ```
 
-Run it with the exact stable image. Node A and node B must both be upgraded to `0.10.1` before
-opening this new channel; `0.10.1` cannot open a new channel with an older V1 peer. Stop each node
-and back up its complete data directory before the first stable start.
+Use the testnet release candidate and the config from the same tag. Both peers must support V2.
+For existing nodes, complete the [store and channel preflight](../docs/compatibility.md#fiber-0101-to-0110-rc2-on-testnet)
+before starting the image. The Linux example uses host networking so RPC stays on loopback.
 
 ```sh
 # node B's CKB private key (bare hex, no 0x) at ./ckb/key
 docker run --rm -it --name fiber-nodeB \
   -e FIBER_SECRET_KEY_PASSWORD='changeme' -e RUST_LOG=info \
   -v "$HOME/fibernuts-demo/nodeB:/fiber" \
-  -p 8238:8238 -p 8237:8237 \
-  nervos/fiber:0.10.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab
+  --network host \
+  nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec
 ```
 
 **[unverified]** end-to-end container run; the config/port facts are from source. If you have the
@@ -239,7 +239,7 @@ FIBERNUTS_FIBER_RPC=http://127.0.0.1:8227 ./mint/target/release/fibernuts-proces
   `cdk-fiber`'s default; the shipped testnet config whitelists RUSD and targets public CKB;
   `open_channel`/payment shapes (Fiber's own `public-nodes.md`); a UDT channel's acceptor contributes
   0; the opener must hold on-chain RUSD first; you cannot self-mint RUSD; the pinned
-  `nervos/fiber:0.10.1` multi-architecture image exists; the processor defaults.
+  `nervos/fiber:0.11.0-rc2` multi-architecture image exists; the processor defaults.
 - **Probable, not driven end-to-end:** the Stable++ RUSD faucet still dispenses in 2026.
 - **Unverified:** the Stable++ CDP dapp testnet UI; exact CKB faucet amounts; the Docker container run
   end-to-end; the canonical testnet xUDT code cell for §7; exact per-side CKB reserve (budget

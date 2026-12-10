@@ -1,8 +1,8 @@
 # The cdk ⇄ Fiber integration contract
 
 Everything `cdk-fiber` relies on, verified against **CDK `v0.18.3`** (commit
-`b2035a3525c98b22226926bdc20fa128a1351ae5`) and **Fiber `v0.10.1`** (commit
-`d9b6bbd74faf5b168244e3ddea5b6762a04e0a71`). Historical live evidence used Fiber
+`b2035a3525c98b22226926bdc20fa128a1351ae5`) and **Fiber `v0.11.0-rc2`** (commit
+`b6f722f5a5459f56bc253547a713de69e4443b02`) for devnet and testnet. Historical live evidence used Fiber
 `v0.9.0-rc7` / fnn `v0.9.0-rc2` and CDK `v0.17.2`; it is labeled as historical wherever it is
 retained. Source-level and deterministic claims are not presented as a live stable deployment.
 
@@ -167,7 +167,7 @@ detached task with it. `fibernuts-processor` awaits `ctrl_c`.
 
 ## 5. Fiber invoices: standard vs hold
 
-`new_invoice` resolves the invoice kind from two optional fields (`rpc/invoice.rs:187-203`):
+A standalone node resolves the invoice kind from two optional fields (`rpc/invoice.rs`):
 
 | `payment_preimage` | `payment_hash` | result |
 |---|---|---|
@@ -176,8 +176,8 @@ detached task with it. `fibernuts-processor` awaits `ctrl_c`.
 | absent | present | **hold invoice**: TLC is held until `settle_invoice` |
 | present | present | hard error `BothPaymenthashAndPreimage` |
 
-A mint must never hold, so `cdk-fiber` omits **both** fields. Confirmed live: a minimal
-`new_invoice` params object is accepted and yields status `Open`.
+The mint requests a standard invoice by omitting **both** fields on its standalone node. A minimal
+`new_invoice` request yields status `Open`. RC2 hosted tenants require a hash or preimage.
 
 `CkbInvoiceStatus` is `Open | Cancelled | Expired | Received | Paid` (bare PascalCase on the wire).
 
@@ -192,7 +192,7 @@ A mint must never hold, so `cdk-fiber` omits **both** fields. Confirmed live: a 
 
 ### A successful payment can expose its preimage
 
-Fiber `v0.10.1` adds `payment_preimage: Option<Hash256>` to `GetPaymentCommandResult`.
+Fiber has exposed `payment_preimage: Option<Hash256>` on `GetPaymentCommandResult` since `v0.10.1`.
 `send_payment_response_to_json` copies the preimage learned by a successful attempt into both
 `send_payment` and `get_payment` responses. The field is absent for pending, failed, unknown, and
 historical stored responses that do not contain one.
@@ -205,14 +205,14 @@ it, and tests assert the secret never appears in debug output.
 ### `dry_run: true` returns a real routed fee
 
 The dry-run path still calls `build_payment_routes` and returns `fee = session.fee_paid()`
-(`fiber/payment.rs:1972`, comment at `:1305`). It computes a genuine route and fee without storing
+(`fiber/payment.rs`). It computes a genuine route and fee without storing
 a session or dispatching a TLC, and errors when no route exists. This is exactly what a melt quote
 needs, and it is how `get_payment_quote` prices.
 
 ### Trap: `max_fee_amount` is silently clamped
 
 ```rust
-// fiber/payment.rs:435
+// fiber/payment.rs
 let max_fee_amount_by_rate = calculate_fee_with_base(amount, max_fee_rate, 1000)?;
 let max_fee_amount = match command.max_fee_amount {
     Some(f) => Some(f.min(max_fee_amount_by_rate)),   // <-- min(), not the value you passed
@@ -227,7 +227,7 @@ reserve exceeds the default (`amount::max_fee_rate_for`).
 
 ### Trap: a payment hash can only be re-sent after `Failed`
 
-`fiber/payment.rs:1946-1967` rejects a re-send unless the prior session is `Failed`. A retried melt
+`fiber/payment.rs` rejects a re-send unless the prior session is `Failed`. A retried melt
 must therefore *look up* the existing session and report it, not dispatch a second TLC.
 `make_payment` calls `get_payment` first.
 
@@ -261,7 +261,7 @@ original quote ID. It never uses a missing response as permission to dispatch ag
 
 ### Paying by invoice merges the rest
 
-`validate_field` (`fiber/payment.rs:400`) merges `amount` and `udt_type_script` from the invoice,
+`validate_field` in `fiber/payment.rs` merges `amount` and `udt_type_script` from the invoice,
 and errors with `"<field> does not match the invoice"` if you pass a conflicting value. So pass
 **only** `invoice` on the melt path.
 
@@ -271,6 +271,9 @@ currency with `FiberConfig::currency` and decodes the Molecule bytes in the sing
 attribute for exact comparison with `FiberConfig::udt_type_script`. Missing, malformed, duplicate,
 native-CKB, different-UDT, and wrong-network values fail before the route probe. This check is the
 mint's defense against burning RUSD ecash to pay a different asset.
+
+RC2 also reads the `trampoline_route_hint` attribute of hosted invoices. The node handles route
+selection. The adapter still validates the network and exact UDT before quoting or paying.
 
 ---
 
@@ -298,7 +301,7 @@ Omitted optional fields decode as `None` — confirmed live with a minimal `new_
 
 ### Why the wire types are hand-rolled
 
-`fiber-json-types` `0.10.1` carries the upstream types, but even its default feature set pulls the
+`fiber-json-types` `0.11.0-rc2` carries the upstream types, but even its default feature set pulls the
 broad `ckb-jsonrpc-types`, `ckb-types`, Molecule, and schema stack into the payment adapter. For the
 small RPC subset used here, `mint/cdk-fiber/src/wire.rs` re-declares the boundary and tests every
 load-bearing encoding and optional field against the pinned source.
@@ -327,17 +330,17 @@ args      0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b
 
 ## 9. Running against a dev chain
 
-The stable integration was live-tested on 2026-11-22 with a three-node `fiber-forge` devnet, exact
-`nervos/fiber:0.10.1` images, stock `cdk-mintd 0.18.3`, and `simple_udt` channels. The adapter's
-three opt-in tests and a complete 200-unit mint / 100-unit cash-out cycle passed. These four devnet
-constraints remain load-bearing; every new live run must record its own exact versions rather than
-inheriting this result.
+The three opt-in adapter tests and the stock-mint add-cash and cash-out cycle ran on separate
+three-node devnets with Fiber `v0.10.1` and `v0.11.0-rc2`. Both used `cdk-mintd 0.18.3` and
+`simple_udt` channels. The [compatibility record](compatibility.md#release-candidate-devnet-evidence)
+gives the environment and results for each run.
 
 - **The currency must match the chain.** `new_invoice` on a dev chain rejects `Fibt` with
-  `Currency must be Fibd with the chain network` (`rpc/invoice.rs:175-184`, `fiber/config.rs:451`).
+  `Currency must be Fibd with the chain network` (`rpc/invoice.rs`).
   Set `FIBERNUTS_NETWORK=devnet`.
-- **`simple_udt` is `hash_type: "data1"`,** not `type`. The default in `fibernuts-processor` is
-  `type`, so `FIBERNUTS_UDT_HASH_TYPE=data1` is required.
+- **Read the hash type from the funded channel.** The Fiber Forge fixture used `data1` for
+  `simple_udt`. Fiber’s RC2 hosted multi-asset fixture used `data2`. Set
+  `FIBERNUTS_UDT_HASH_TYPE` to the exact value for the deployed script.
 - **The node's `udt_cfg_infos` whitelist stores `args` as a regex** (`"0x.*"`), not a literal. Read
   the concrete script off the funded channel (`list_channels[].funding_udt_type_script`) or the
   issuance cell — never off the whitelist.
@@ -347,7 +350,7 @@ inheriting this result.
 
 ### A channel's opener holds all of it
 
-A UDT channel's acceptor contributes exactly zero (`fiber/network.rs:1374-1375`). The opener can
+When FNN automatically accepts a UDT channel it contributes zero UDT (`fiber/network.rs`). The opener can
 only send; the acceptor can only receive. So **the peer must open the channel into the mint**, or no
 wallet can ever mint: every deposit invoice sits `Open` forever because the payer has no outbound
 liquidity. Melt works afterwards, because minting is what moves balance onto the mint's side.
@@ -375,7 +378,7 @@ keyset.
 
 ## 11. Known limits
 
-- **A paid result can still lack `payment_proof`.** Fiber `v0.10.1` normally exposes the successful
+- **A paid result can still lack `payment_proof`.** Fiber normally exposes the successful
   preimage, but the field is optional for migrated or older records. Paid state remains
   authoritative; absence of an out-of-band proof does not turn settlement into failure.
 - **Stream wakeups are durable but not end-to-end acknowledged.** `cdk-fiber` restores nonterminal

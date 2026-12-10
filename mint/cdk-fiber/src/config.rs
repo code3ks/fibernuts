@@ -7,7 +7,7 @@ use cdk_common::CurrencyUnit;
 
 use crate::wire::{Currency, Script};
 
-/// The RUSD UDT type script on CKB testnet, as whitelisted by Fiber v0.10.1.
+/// The RUSD UDT type script in Fiber's testnet whitelist.
 pub fn rusd_testnet_script() -> Script {
     Script {
         code_hash: "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a".into(),

@@ -37,8 +37,7 @@ that hostname.
   `new-mint` against an existing liability set. Keep the old hostname reachable until every old
   token is redeemed or deliberately retired. Do not delete the old Droplet or its volumes before
   testing restored balances, quotes, and redemption.
-- Before upgrading an existing Fiber node to 0.10.1, stop the stack and back up `fnn-data` and
-  `faucet-fnn-data`. Do not run an older Fiber binary against a store migrated by 0.10.1.
+- For an existing testnet node, follow the [RC2 VPS upgrade procedure](#upgrade-an-existing-testnet-vps-to-rc2).
 - Before the first journal-backed processor start, pause new add-cash and cash-out quotes and let
   every existing quote reach a terminal state. The processor cannot reconstruct pre-journal
   quote/principal bindings from the mint or Fiber database, and intentionally rejects a terminal
@@ -53,6 +52,89 @@ mint URL and are not copied to the new hostname.
 
 The steps below create a fresh DigitalOcean deployment for `mint.fibernuts.xyz`. A stateful
 migration needs a separate backup-and-restore window.
+
+## Upgrade an existing testnet VPS to RC2
+
+Run these commands from the existing `deploy/` directory. Keep the same Compose project name
+and mint hostname throughout the maintenance window. The following commands assume the reference Compose layout. If the faucet
+payer runs separately, inventory and migrate it in its own deployment.
+
+1. On the old deployment, record the checked-out revision, image versions, node IDs, peers,
+   channel IDs, asset scripts, balances, pending TLCs, and active Cashu keyset IDs. Keep this
+   inventory private. Identify the actual Docker volume or bind mount for each service.
+
+   ```sh
+   git rev-parse HEAD
+   sudo docker compose ps
+   for node in fnn faucet-fnn; do
+     sudo docker compose exec -T "$node" fnn --version
+     sudo docker compose exec -T "$node" fnn-cli info
+     sudo docker compose exec -T "$node" fnn-cli peer list_peers
+     sudo docker compose exec -T "$node" fnn-cli channel list_channels
+   done
+   sudo docker inspect $(sudo docker compose ps -q) \
+     --format '{{.Name}}{{range .Mounts}} {{.Source}} -> {{.Destination}}{{end}}'
+   curl -fsS https://mint.fibernuts.xyz/v1/keysets | jq '.keysets[] | {id, unit, active}'
+   ```
+
+2. Pause new quotes and faucet claims at ingress. Allow in-flight operations to finish and
+   reconcile them on the old stack. Identify the channel generation and peer compatibility.
+   The rehearsed in-place Fiber upgrade starts at `0.10.1` with V2 channels. For a node still on
+   `0.9.x`, plan the [historical migration](../docs/compatibility.md#historical-migration-from-fiber-09-release-candidates-to-0101)
+   first. An unfinished V1 channel or a V2 nonce mismatch needs operator resolution on the old
+   binary. Arrange any channel settlement separately with its peer.
+
+3. From the existing checkout, fetch the reviewed revision from the FiberNuts repository.
+   Verify the commit ID against the release or branch you intend to deploy. Resolve local
+   checkout changes before proceeding. Stop the old stack and take an encrypted, recoverable
+   backup of the stopped data. Include both Fiber stores with their keys and passwords, the
+   Cashu database, the processor journal if present, the remaining service volumes, and the
+   existing deployment configuration and secrets. Include attached volumes separately if the
+   VPS snapshot covers only the boot disk.
+
+   ```sh
+   git status --short
+   git fetch https://github.com/code3ks/fibernuts.git chore/fiber-rc2-testnet-upgrade
+   git rev-parse FETCH_HEAD
+   sudo docker compose stop
+   # Complete and verify the backup here.
+   git switch --detach FETCH_HEAD
+   ```
+
+4. Preserve the original mint mnemonic, URL, Fiber credentials and mounted data. Set
+   `MINT_CONFIG_INIT_MODE=existing-mint` in the existing `.env` before the first CDK 0.18 start.
+   Inspect the proposed project and mount names against the inventory before starting a service.
+   A changed project name can silently create fresh volumes. Stage the images and build while
+   public quote creation remains paused.
+
+   ```sh
+   sudo docker compose config --quiet
+   sudo docker compose config --images
+   sudo docker compose config --format json | jq '{project: .name, volumes: [.volumes[] | .name]}'
+   sudo docker compose pull fnn faucet-fnn mintd
+   sudo docker compose build
+   sudo docker compose run --rm --no-deps fnn
+   sudo docker compose run --rm --no-deps faucet-fnn
+   ```
+
+   Run the last two commands **one at a time**. Inspect each interactive migration prompt.
+   If preflight refuses a store, stop there. After a successful migration and node startup,
+   stop that foreground node cleanly with Ctrl-C before continuing.
+
+5. Bring up the services with ingress still paused.
+
+   ```sh
+   sudo docker compose up -d
+   sudo docker compose ps
+   curl -fsS https://mint.fibernuts.xyz/v1/info | jq '{version, methods: .nuts["4"].methods}'
+   ```
+
+   Repeat the node, channel, balance, and Cashu keyset checks from step 1. Verify both nodes
+   report RC2, the mint reports CDK 0.18.3, existing peers are connected, and the RUSD channel
+   is ready in both directions. Check journal recovery and prior payment results. Allow a
+   bounded operator-only add-cash and cash-out on testnet and reconcile the recipient's
+   invoice, the mint quote, and the wallet's change before reopening public traffic. Once
+   the node signs new commitments, a pre-upgrade backup contains obsolete signing state.
 
 ## Create the DigitalOcean Droplet
 
@@ -165,7 +247,7 @@ sudo docker compose up -d --build
 ```
 
 Compose detects this server's public IP, builds the processor, relay, and faucet, pulls the pinned
-Fiber 0.10.1 and CDK 0.18.3 images, generates separate Fiber keys and configs on first boot,
+Fiber 0.11.0-rc2 (testnet only) and CDK 0.18.3 images, generates separate Fiber keys and configs on first boot,
 initializes mintd's database-backed configuration once, and obtains TLS certificates for all three
 API domains.
 

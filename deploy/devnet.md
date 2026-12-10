@@ -1,10 +1,9 @@
 # Running the full cycle on a local Fiber devnet
 
-A complete mint → send → receive → melt cycle, with real money moving across real payment channels.
-No testnet faucet, no counterparty to beg from.
+Mint, send, receive, and redeem ecash over local Fiber payment channels using a synthetic asset.
 
 The devnet comes from the companion `fiber-forge` setup, which bakes the Fiber contracts into a CKB
-dev-chain genesis, boots the pinned `nervos/fiber:0.10.1` nodes, funds them, and issues a dev UDT.
+dev-chain genesis, boots the pinned `nervos/fiber:0.11.0-rc2` nodes, funds them, and issues a dev UDT.
 That UDT carries **8 decimals**, exactly like RUSD, so `unit_scale` needs no change from production.
 
 You need Docker running, `protoc`, a Rust toolchain, and Node 20+.
@@ -42,7 +41,7 @@ import { createFiberForge, line } from "./dist/sdk.js";
 
 const forge = createFiberForge();
 const layout = await forge.up(line(3), {
-  fnnImage: "nervos/fiber:0.10.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab",
+  fnnImage: "nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec",
   layout: { ckbHostPort: 8124, rpcHostPortBase: 8310 },
 });
 console.log(JSON.stringify(layout, null, 2));
@@ -70,6 +69,10 @@ node bin/fiber-forge.mjs udt issue line3 lorentz   10000000000
 node bin/fiber-forge.mjs channel open line3 confucius lorentz 1000 --udt
 node bin/fiber-forge.mjs channel open line3 lorentz   riemann 1000 --udt
 ```
+
+Wait for both UDT channels to reach `ChannelReady` and for the payer's `graph_channels` RPC
+to show both hops with enabled updates in the payment direction. Local channel readiness can
+precede route propagation.
 
 1000 whole UDT = 1e11 base units = **100,000 ecash units = $1,000.00** of headroom per hop.
 
