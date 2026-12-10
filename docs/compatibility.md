@@ -4,7 +4,7 @@ This document separates historical live evidence from the versions supported by 
 implementation. Exact versions, commits, and release-image digests are used because the CDK payment
 trait, Fiber wire behavior, and hosted-LSP interfaces can change independently.
 
-Last reviewed: 2026-11-22.
+Last reviewed: 2026-12-10.
 
 ## Status vocabulary
 
@@ -20,36 +20,60 @@ Last reviewed: 2026-11-22.
 | Surface | Exact target | Status | FiberNuts use |
 |---|---|---|---|
 | Historical Fiber baseline | `nervos/fiber:0.9.0-rc7` | Live-tested | Original devnet and public-testnet evidence only; not accepted with the current CDK processor |
-| Stable Fiber | `v0.10.1`, commit `d9b6bbd74faf5b168244e3ddea5b6762a04e0a71`, image digest `sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab` | Live-tested | Current direct-node wire adapter and deployment image; validated on the local three-node devnet below |
+| Previous stable Fiber | `v0.10.1`, commit `d9b6bbd74faf5b168244e3ddea5b6762a04e0a71`, image digest `sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab` | Live-tested | November 22 direct-settlement baseline |
+| Fiber release candidate | `v0.11.0-rc2`, commit `b6f722f5a5459f56bc253547a713de69e4443b02`, image digest `sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec` | Live-tested on local devnet | Current direct-node and faucet image for devnet and testnet only |
 | Historical CDK baseline | `cdk-common =0.17.2`, `cdk-payment-processor =0.17.2`, `cashubtc/mintd:0.17.2` | Live-tested | Original stock-mint evidence only; not accepted with the current processor |
 | Stable CDK | `v0.18.3`, commit `b2035a3525c98b22226926bdc20fa128a1351ae5`, image digest `sha256:83b80f8f57f2e9bdac57f50e21bbc7faed5c1f5aa4b09ae116d3cf9ce152884b` | Live-tested | Current adapter, processor, stock `cdk-mintd`, and canonical database-backed configuration; validated in the cycle below |
-| Browser Fiber client | `@nervosnetwork/fiber-js@0.10.1` | Pinned | Browser-side Fiber APIs used by the hosted onboarding adapter |
-| Hosted LSP | Fiber PR [#1623](https://github.com/nervosnetwork/fiber/pull/1623), `lsp-support` commit `5d564bd0bc86892544b62d594d48d4eeafa4194a` | External, blocked | Project-operated public-testnet LSP and typed tenant adapter; never a silent dependency on the moving branch head |
+| Browser Fiber client | `@nervosnetwork/fiber-js@0.11.0-rc2` | External | Browser API evaluation target. The reference wallet does not depend on it. |
+| Hosted LSP | `fiber-lsp-sdk` and FNN at the Fiber release-candidate commit above | Hosted cash-out live-tested on devnet | The upstream SDK signer received a FiberNuts payment. Browser signing, restart recovery, and public-testnet onboarding remain open. |
 | Hosted-LSP design | Fiber issue [#1625](https://github.com/nervosnetwork/fiber/issues/1625) | External | Security and lifecycle requirements; the issue describes a prototype, not production readiness |
 | CKB browser connector | `@ckb-ccc/ccc@1.3.6`, `@ckb-ccc/connector-react@2.2.2`, release commit `9ffef01a181751dacf1edde83ed43fcfb4646ded` | Pinned | First supported provider path is JoyID through CCC on public testnet |
 | External funding example | `joii2020/fiber-wallet` commit `77decbbe17ef39f1e443015bae41e74e6dd3960d` | External reference | Transaction conversion, JoyID redirect signing, and witness-only merge behavior |
 | Fiber Loop | Fiber PR [#1643](https://github.com/nervosnetwork/fiber/pull/1643), commit `14d6f8c8384b6a2fcfd04e88ded155755d064f17` | External, optional | Compatibility observation only; not an onboarding or settlement dependency |
 
-Fiber `v0.10.1` uses V2 P2P messaging. Existing V1 channels continue to operate, but a `v0.10.x`
-node cannot open a new channel with an older node. An upgrade plan must inventory existing channels,
-upgrade both intended peers before opening new channels, and preserve a rollback path that does not
-reuse a migrated store with an older binary.
+Fiber RC2 requires V2 peers and channels. Use the migration procedure below for existing testnet nodes.
 
 ## Direct settlement support
 
-The stable direct-settlement combination is one coherent pin:
+The devnet and testnet direct-settlement targets are:
 
 1. `cdk-common`, `cdk-payment-processor`, and stock `cdk-mintd` are exactly `0.18.3`.
-2. The Fiber node, hand-written JSON-RPC contract, and deployment image are exactly `v0.10.1`.
+2. The direct-node RPC contract and both Fiber deployment images target `v0.11.0-rc2`.
 3. The deterministic suite covers mint quote creation, paid-only credit, dry-run fee pricing,
    cash-out, pending/unknown outcomes, duplicate-dispatch prevention, network and asset rejection,
    stable-response compatibility, and preimage redaction.
 4. The stock mint configuration is validated with `cdk-mintd 0.18.3`; the Compose model is parsed
    before release.
 
-### Stable live evidence
+### Release-candidate devnet evidence
 
-On 2026-11-22, a disposable three-node Fiber Forge devnet ran the exact Fiber image above, with all
+On 2026-12-10, a disposable Fiber Forge devnet (Forge revision `2b05165`) ran three nodes
+reporting `0.11.0-rc2` (`b6f722f-dirty` from the published image). With two public
+`simple_udt` channels, all three opt-in adapter tests
+passed after the directional route updates propagated. Against stock `cdk-mintd 0.18.3`, the
+reference wallet minted 200 ecash units and cashed out 100. The external invoice reached `Paid`.
+Fiber charged 100,000 base units, rounded to 1 ecash unit against a reserve of 2, leaving 99.
+This run used fresh stores and a local 8-decimal test asset.
+
+A separate disposable devnet used the RC2 release binaries, its upstream SDK reference signer,
+and the [hosted multi-asset fixture](https://github.com/nervosnetwork/fiber/tree/b6f722f5a5459f56bc253547a713de69e4443b02/tests/bruno/e2e/lsp-multi-asset).
+The fixture funded private tenant and payer channels with enough synthetic `simple_udt` for
+1,000,000 base units per ecash unit. The stock 0.18.3 mint and FiberNuts wallet adapter issued
+200 units after a direct incoming payment. The wallet then melted 100 units against a fresh
+hosted invoice that advertised the LSP's trampoline route hint. The tenant saw `Received`,
+its signer authorized preimage release, and the invoice reached `Paid`. The mint's Fiber node
+reported `Success` and a fee of 2,000,000 base units. The CDK quote reached `PAID`, consumed
+the two-unit fee reserve, and left 98 spendable units. Public-testnet RUSD settlement on RC2
+still requires a run against the upgraded deployment.
+
+On a separate two-node devnet, both `v0.10.1` nodes were stopped after a successful UDT payment.
+RC2 migrated both stores and preserved the node identities, channel IDs, local and remote balances,
+and the payment and invoice results. After reconnecting the peers, a 50,000,000-base-unit payment
+settled in the reverse direction on the existing UDT channel.
+
+### Previous stable devnet evidence
+
+On 2026-11-22, a disposable three-node Fiber Forge devnet ran the previous stable image, with all
 nodes reporting `0.10.1` and commit `d9b6bbd`. The exact stock `cdk-mintd 0.18.3` binary used the
 repository processor and a fresh database initialized from the shipped canonical configuration.
 
@@ -81,14 +105,29 @@ historical side is unsupported.
   `allow_insecure = true` only for the shared loopback namespace used by the reference Compose
   deployment.
 
-### Fiber 0.9 release candidates to 0.10.1
+### Fiber 0.10.1 to 0.11.0-rc2 on testnet
+
+- Inventory the mint and faucet nodes separately. RC2 removes V1. Resolve unfinished V1 channels
+  on the old binary before migrating. An active V2 nonce-counter mismatch also blocks migration.
+  Keep the original node available to resolve the channel if preflight refuses it.
+- Verify that intended peers support V2 and that the deployed commitment-lock contract accepts the
+  58-byte V2 arguments and full 32-byte payment hash before opening public channels.
+- Stop the stack and back up both complete Fiber data directories. RC2 applies the V2 migration
+  (`20261113000001`) and the payment-hash index migration (`20261121000001`). Start each
+  existing store interactively so the operator can inspect and confirm the migration.
+- After restart, verify peer connectivity, channel IDs, balances, and prior payment results
+  before resuming quotes. A channel can report `ChannelReady` while its peer is disconnected.
+- Never run an older binary against a migrated database. After the node signs new commitments,
+  restoring a pre-upgrade backup as a live channel can replay obsolete signing state.
+
+### Historical migration from Fiber 0.9 release candidates to 0.10.1
 
 - Stop the node, record channels and peers, and back up the complete Fiber data directory before
   starting the 0.10.1 image.
 - Upgrade intended channel peers before opening new channels. Existing V1 channels continue to
   operate, but 0.10.1 cannot open a new channel with an older peer.
-- Let 0.10.1 run its store migration once. Never point an older binary at the migrated store; a
-  rollback restores the pre-upgrade backup instead.
+- Let 0.10.1 run its store migration once. Never point an older binary at the migrated store or
+  resume signing from a backup that predates subsequent commitments.
 - The 0.10.1 payment RPC adds `payment_preimage` on successful payments. Older stored responses
   without it remain accepted, but only a `Success` response may produce CDK `payment_proof`.
 
@@ -105,11 +144,11 @@ historical side is unsupported.
 
 ## Hosted-LSP target
 
-The hosted path is isolated behind a typed adapter. The pinned upstream revision supplies tenant
+The release candidate includes the merged hosted-LSP runtime and SDK. It supplies tenant
 registration, tenant-scoped Biscuit authorization, hosted channel state, remote signing requests,
-and restart-aware delivery. It remains an unmerged upstream change and still documents production
-gaps around credential recovery, signer-session fencing, durable continuations, and complete wallet
-policy.
+and restart-aware delivery. The reference Compose stack runs standalone nodes. Enabling hosted
+onboarding requires a separate tenant adapter, durable client signing state, recovery tests, and
+end-to-end payment of invoices carrying a trampoline route hint.
 
 The project-operated public-testnet deployment is the acceptance environment. A Fiber-team public
 LSP, if available, is an interoperability target rather than a release dependency.
@@ -154,8 +193,7 @@ and hosted-channel signing secrets stay outside the LSP process.
 
 - If a stable Fiber or CDK migration breaks a money-safety invariant, keep the tested baseline and
   publish the blocker. Do not deploy a partial upgrade.
-- If hosted-LSP PR `#1623` changes, evaluate the new commit as a separate target. Do not follow the
-  branch head automatically.
+- Evaluate a newer LSP runtime and its matching SDK as a separate target before changing this pin.
 - If the pinned hosted revision cannot pass the signer and restart gates, hosted onboarding remains
   unavailable; a direct-node flow is not described as equivalent onboarding.
 - If JoyID or CCC cannot produce witness-only signatures for the frozen funding transaction, stop
@@ -168,6 +206,7 @@ and hosted-channel signing secrets stay outside the LSP process.
 ## Unsupported combinations
 
 - arbitrary unpinned Fiber, CDK, `cdk-mintd`, hosted-LSP, or CCC versions;
+- using the Fiber release candidate on mainnet;
 - public mainnet hosted-LSP onboarding;
 - automatic migration of V1 channels to V2;
 - a wallet that rebuilds Fiber's unsigned funding transaction;
@@ -178,7 +217,8 @@ and hosted-channel signing secrets stay outside the LSP process.
 ## Primary sources
 
 - [Fiber `v0.10.1`](https://github.com/nervosnetwork/fiber/releases/tag/v0.10.1)
-- [Fiber external-funding contract](https://github.com/nervosnetwork/fiber/blob/d9b6bbd74faf5b168244e3ddea5b6762a04e0a71/docs/external-funding.md)
+- [Fiber RC2 release and migration notes](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc2)
+- [Fiber external-funding contract](https://github.com/nervosnetwork/fiber/blob/b6f722f5a5459f56bc253547a713de69e4443b02/docs/external-funding.md)
 - [Hosted-LSP implementation PR](https://github.com/nervosnetwork/fiber/pull/1623)
 - [Hosted-LSP design and open limitations](https://github.com/nervosnetwork/fiber/issues/1625)
 - [CDK `v0.18.3`](https://github.com/cashubtc/cdk/releases/tag/v0.18.3)

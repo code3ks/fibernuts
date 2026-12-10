@@ -37,11 +37,12 @@ services:
 
   # ── the Fiber node: public P2P, private loopback RPC ────────────────────────
   fnn:
-    image: nervos/fiber:0.10.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab
+    image: nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec
     entrypoint: ["/bin/sh", "/fnn-entrypoint.sh"]
     environment:
       # Both optional — the node password is auto-generated, the IP auto-detected.
       FIBER_SECRET_KEY_PASSWORD: ${FIBER_SECRET_KEY_PASSWORD:-}
+      FIBER_STORE_SYNC_WRITES: "true"
       PUBLIC_IP: ${PUBLIC_IP:-}
       MINT_NODE_NAME: ${MINT_NODE_NAME:-fibernuts-mint}
       RUST_LOG: info
@@ -65,10 +66,11 @@ services:
 
   # ── a separate payer node for fixed community testnet claims ────────────────
   faucet-fnn:
-    image: nervos/fiber:0.10.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab
+    image: nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec
     entrypoint: ["/bin/sh", "/fnn-entrypoint.sh"]
     environment:
       FIBER_SECRET_KEY_PASSWORD: ${FAUCET_FIBER_SECRET_KEY_PASSWORD:-}
+      FIBER_STORE_SYNC_WRITES: "true"
       PUBLIC_IP: ${PUBLIC_IP:-}
       FIBER_NODE_NAME: ${FAUCET_NODE_NAME:-fibernuts-faucet}
       FIBER_ANNOUNCED_P2P_PORT: "8238"
