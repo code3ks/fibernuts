@@ -49,7 +49,7 @@ The original add-cash and cash-out run used a 3-node Fiber devnet (`nervos/fiber
 The adapter now targets Fiber `v0.11.0-rc2` with stock CDK `v0.18.3` for devnet and testnet.
 Separate devnet runs each minted 200 synthetic ecash units and cashed out 100. The ordinary
 external invoice left 99 units after fees, and the hosted invoice paid through an LSP left 98.
-Public-testnet RUSD verification follows the [VPS upgrade procedure](deploy/HOSTING.md#upgrade-an-existing-testnet-vps-to-rc2).
+Public-testnet RUSD verification is pending the node upgrade.
 The mint registers
 `PaymentProcessorKey { unit: Custom("rusd"), method: Custom("fiber") }` and advertises NUT-04/NUT-05
 for method `fiber`, unit `rusd`.
