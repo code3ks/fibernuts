@@ -144,6 +144,9 @@ historical side is unsupported.
 
 ## Hosted-LSP target
 
+The [hosted adapter contract v1](hosted-lsp-contract.md) specifies tenant authorization, wallet
+funding, client signing and the recovery evidence required at each channel transition.
+
 The release candidate includes the merged hosted-LSP runtime and SDK. It supplies tenant
 registration, tenant-scoped Biscuit authorization, hosted channel state, remote signing requests,
 and restart-aware delivery. The reference Compose stack runs standalone nodes. Enabling hosted
