@@ -26,6 +26,7 @@ export interface SettlementContext {
 
 export interface OperatorSettlementDeclaration {
   mintUrl: string;
+  unit?: string;
   network?: string;
   assetTypeScript?: FiberAssetIdentity;
 }
@@ -108,11 +109,12 @@ export function createSettlementContext(input: {
   mintName?: string;
   unit: string;
   operatorDeclaration: OperatorSettlementDeclaration;
-  metadataSource?: "mint_response" | "stored_operation";
+  metadataSource?: MetadataSource;
 }): SettlementContext {
   const mintName = input.mintName?.trim();
   const metadataSource = input.metadataSource ?? "mint_response";
-  const isDeclaredMint = normalizedUrl(input.mintUrl) === input.operatorDeclaration.mintUrl;
+  const isDeclaredMint = normalizedUrl(input.mintUrl) === input.operatorDeclaration.mintUrl
+    && (!input.operatorDeclaration.unit || input.unit.toLowerCase() === input.operatorDeclaration.unit);
   return {
     mintName: {
       value: mintName || host(input.mintUrl),

@@ -1,0 +1,88 @@
+# Standalone Pudge testnet issuer. Run separately from the RUSD stack.
+name: fibernuts-susd
+
+services:
+  susd-fnn:
+    image: nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec
+    entrypoint: ["/bin/sh", "/fnn-entrypoint.sh"]
+    environment:
+      PUBLIC_IP: ${SUSD_PUBLIC_IP:?Set the public IPv4 address of the SUSD node}
+      FIBER_NODE_NAME: fibernuts-susd
+      FIBER_ANNOUNCED_P2P_PORT: "8248"
+      FIBER_STORE_SYNC_WRITES: "true"
+      # RC2 treats args as a regex. Match the full script and require manual channel acceptance.
+      CKB_UDT_WHITELIST: >-
+        [{
+          "name": "SUSD",
+          "script": {
+            "code_hash": "0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb",
+            "hash_type": "type",
+            "args": "^0x6ff0537e5c2510e58ecf8c82766d42e8ff281c993a90189b85178ba6ee19cdc000000000$$"
+          },
+          "cell_deps": [{"type_id": {
+            "code_hash": "0x00000000000000000000000000000000000000000000000000545950455f4944",
+            "hash_type": "type",
+            "args": "0x44ec8b96663e06cc94c8c468a4d46d7d9af69eaf418f6390c9f11bb763dda0ae"
+          }}]
+        }]
+    volumes:
+      - susd-fnn-data:/fiber
+      - ./fnn-entrypoint.sh:/fnn-entrypoint.sh:ro
+    ports:
+      - "8248:8228"
+      - "127.0.0.1:8086:8086"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "fnn-cli", "--url", "http://127.0.0.1:8227", "info"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  susd-processor:
+    build:
+      context: ../mint
+      dockerfile: ../deploy/processor.Dockerfile
+    network_mode: service:susd-fnn
+    environment:
+      FIBERNUTS_MINT_URL: http://127.0.0.1:8086
+      FIBERNUTS_NETWORK: testnet
+      FIBERNUTS_UNIT: susd
+      FIBERNUTS_JOURNAL_PATH: /var/lib/fibernuts/settlement.sqlite3
+      RUST_LOG: info
+    volumes:
+      - susd-processor-data:/var/lib/fibernuts
+    depends_on:
+      susd-fnn:
+        condition: service_healthy
+    restart: unless-stopped
+
+  susd-mintd:
+    image: cashubtc/mintd:0.18.3@sha256:83b80f8f57f2e9bdac57f50e21bbc7faed5c1f5aa4b09ae116d3cf9ce152884b
+    network_mode: service:susd-fnn
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if ! cdk-mintd --work-dir /data config show >/dev/null 2>&1; then
+          cdk-mintd --work-dir /data config init --new-mint --file /config/mintd.toml
+        fi
+        exec cdk-mintd --work-dir /data
+    volumes:
+      - susd-mintd-data:/data
+      - ./mintd.susd.toml:/config/mintd.toml:ro
+    secrets: [susd_mnemonic]
+    depends_on:
+      susd-processor:
+        condition: service_started
+    restart: unless-stopped
+
+secrets:
+  susd_mnemonic:
+    file: ${SUSD_MINT_MNEMONIC_FILE:?Provide a dedicated SUSD mint mnemonic file outside the checkout}
+
+volumes:
+  susd-fnn-data:
+  susd-processor-data:
+  susd-mintd-data:

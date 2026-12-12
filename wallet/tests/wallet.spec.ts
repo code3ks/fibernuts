@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
+  Amount,
   createBlindSignature,
   deriveKeysetId,
   getEncodedToken,
@@ -7,6 +8,8 @@ import {
   PaymentRequest,
   pointFromHex,
 } from "@cashu/cashu-ts";
+
+import { susdMintUrl, walletUrl, walletWithSusdUrl } from "./servers";
 
 const viewports = [
   { name: "mobile", width: 375, height: 812 },
@@ -17,6 +20,8 @@ const viewports = [
 const uncaughtErrors = new WeakMap<Page, string[]>();
 
 test.beforeEach(async ({ page }) => {
+  // No browser fixture may reach a real mint or the local developer proxy.
+  await page.route("**/v1/**", (route) => route.abort("connectionfailed"));
   const errors: string[] = [];
   uncaughtErrors.set(page, errors);
   page.on("pageerror", (error) => errors.push(error.message));
@@ -58,9 +63,14 @@ async function expectPublicCaptureSafe(page: Page, sensitiveValues: string[]) {
 }
 
 interface MockMintOptions {
+  issuer?: string;
+  unit?: "rusd" | "susd";
+  quoteUnit?: "rusd" | "susd";
+  otherActiveUnit?: boolean;
   meltExecution?: "PAID" | "PENDING" | "UNPAID" | "abort";
   meltStatus?: "PAID" | "PENDING" | "UNPAID";
   meltStatusDelayMs?: number;
+  restoreChange?: () => number[];
 }
 
 async function mockCompatibleMint(
@@ -69,21 +79,25 @@ async function mockCompatibleMint(
   proofState: "UNSPENT" | "PENDING" | "SPENT" = "UNSPENT",
   options: MockMintOptions = {},
 ) {
+  const unit = options.unit ?? "rusd";
+  const mintAmount = unit === "susd" ? 100 : 1000;
   const privateKeys = new Map<string, Uint8Array>();
   const keys = Object.fromEntries(Array.from({ length: 20 }, (_, index) => {
     const amount = String(2 ** index);
     const privateKey = new Uint8Array(32);
-    privateKey[31] = index + 1;
+    privateKey[31] = index + (unit === "susd" ? 31 : 1);
     privateKeys.set(amount, privateKey);
     const publicKey = Array.from(getPubKeyFromPrivKey(privateKey), (byte) => byte.toString(16).padStart(2, "0")).join("");
     return [amount, publicKey];
   }));
   const keyset = {
-    id: deriveKeysetId(keys, { unit: "rusd", input_fee_ppk: inputFeePpk }),
-    unit: "rusd",
+    id: deriveKeysetId(keys, { unit, input_fee_ppk: inputFeePpk }),
+    unit,
     keys,
   };
-  const signOutputs = (outputs: Array<{ amount: number | string; B_: string; id: string }> = []) => {
+  type BlindedOutput = { amount: number | string; B_: string; id: string };
+  let meltBlanks: BlindedOutput[] = [];
+  const signOutputs = (outputs: BlindedOutput[] = []) => {
     return outputs.map((output) => {
       const privateKey = privateKeys.get(String(output.amount));
       if (!privateKey) throw new Error(`Synthetic mint has no key for denomination ${String(output.amount)}`);
@@ -91,20 +105,20 @@ async function mockCompatibleMint(
       return { id: output.id, amount: output.amount, C_: signature.C_.toHex(true) };
     });
   };
-  await page.route("**/v1/**", async (route) => {
+  await page.route(options.issuer ? `${options.issuer}/v1/**` : "**/v1/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path === "/v1/info") {
       await route.fulfill({
         json: {
-          name: "CKB Meetup Test Mint",
+          name: unit === "susd" ? "Sapa Test Mint" : "CKB Meetup Test Mint",
           pubkey: keys["1"],
           version: "mock/1.0",
           description: "Synthetic browser-test mint",
           contact: [],
           nuts: {
-            "4": { methods: [{ method: "fiber", unit: "rusd", min_amount: 1, max_amount: 500000 }], disabled: false },
-            "5": { methods: [{ method: "fiber", unit: "rusd", min_amount: 1, max_amount: 500000 }], disabled: false },
+            "4": { methods: [{ method: "fiber", unit, min_amount: 1, max_amount: 500000 }], disabled: false },
+            "5": { methods: [{ method: "fiber", unit, min_amount: 1, max_amount: 500000 }], disabled: false },
             "7": { supported: true },
             "9": { supported: true },
             "19": {
@@ -120,7 +134,9 @@ async function mockCompatibleMint(
       return;
     }
     if (path === "/v1/keysets") {
-      await route.fulfill({ json: { keysets: [{ id: keyset.id, unit: keyset.unit, active: true, input_fee_ppk: inputFeePpk }] } });
+      const active = { id: keyset.id, unit, active: true, input_fee_ppk: inputFeePpk };
+      const other = { ...active, id: "00aaaaaaaaaaaaaa", unit: "rusd" };
+      await route.fulfill({ json: { keysets: options.otherActiveUnit ? [active, other] : [active] } });
       return;
     }
     if (path === "/v1/keys" || path.startsWith("/v1/keys/")) {
@@ -134,8 +150,8 @@ async function mockCompatibleMint(
           request: "fibt1synthetic-browser-test-invoice",
           state: "UNPAID",
           expiry: Math.floor(Date.now() / 1000) + 3600,
-          amount: 1000,
-          unit: "rusd",
+          amount: mintAmount,
+          unit: options.quoteUnit ?? unit,
         },
       });
       return;
@@ -147,9 +163,9 @@ async function mockCompatibleMint(
           request: "fibt1synthetic-browser-test-invoice",
           state: "PAID",
           expiry: Math.floor(Date.now() / 1000) + 3600,
-          amount: 1000,
-          amount_paid: 1000,
-          unit: "rusd",
+          amount: mintAmount,
+          amount_paid: mintAmount,
+          unit: options.quoteUnit ?? unit,
         },
       });
       return;
@@ -168,7 +184,7 @@ async function mockCompatibleMint(
           expiry: Math.floor(Date.now() / 1000) + 3600,
           amount: 250,
           fee_reserve: 2,
-          unit: "rusd",
+          unit: options.quoteUnit ?? unit,
         },
       });
       return;
@@ -186,18 +202,19 @@ async function mockCompatibleMint(
           amount: 250,
           fee_reserve: 2,
           payment_preimage: null,
-          unit: "rusd",
+          unit: options.quoteUnit ?? unit,
         },
       });
       return;
     }
     if (path === "/v1/melt/fiber" && request.method() === "POST") {
+      const body = request.postDataJSON() as { outputs?: BlindedOutput[] };
+      meltBlanks = body.outputs ?? [];
       if (options.meltExecution === "abort") {
         await route.abort("connectionfailed");
         return;
       }
-      const body = request.postDataJSON() as { outputs?: Array<{ amount: number | string; B_: string; id: string }> };
-      const [blank] = body.outputs ?? [];
+      const [blank] = meltBlanks;
       const state = options.meltExecution ?? "PAID";
       const change = state === "PAID" && blank
         ? signOutputs([{ ...blank, amount: 4 }])
@@ -212,9 +229,16 @@ async function mockCompatibleMint(
           fee_reserve: 2,
           payment_preimage: null,
           change,
-          unit: "rusd",
+          unit: options.quoteUnit ?? unit,
         },
       });
+      return;
+    }
+    if (path === "/v1/restore" && options.restoreChange) {
+      const { outputs } = request.postDataJSON() as { outputs: BlindedOutput[] };
+      expect(outputs).toEqual(meltBlanks);
+      const returned = options.restoreChange().map((amount, i) => ({ ...outputs[i], amount })).reverse();
+      await route.fulfill({ json: { outputs: returned, signatures: signOutputs(returned) } });
       return;
     }
     if (path === "/v1/checkstate" && request.method() === "POST") {
@@ -239,6 +263,7 @@ async function mockCompatibleMint(
 test("publishes complete branded sharing metadata", async ({ page }) => {
   await page.goto("/");
 
+  await expect(page.getByRole("group", { name: "Choose a mint" })).toHaveCount(0);
   await expect(page).toHaveTitle("FiberNuts | RUSD ecash over Fiber");
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
     "href",
@@ -305,7 +330,7 @@ test("request and pay flows validate locally on mobile", async ({ page }, testIn
 test("compatible mint exposes online add-cash and cash-out review states", async ({ page }, testInfo) => {
   const keysetId = await mockCompatibleMint(page);
   await page.addInitScript((activeKeysetId) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -355,7 +380,7 @@ test("paid Fiber quote credits balance only after blind-signature issuance", asy
 test("paid cash-out stores NUT-08 change before showing completion", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page);
   await page.addInitScript((activeKeysetId) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -382,7 +407,7 @@ test("paid cash-out stores NUT-08 change before showing completion", async ({ pa
 test("payment review covers proof fees and blocks a repeated single-use request", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page, 1000);
   await page.addInitScript((activeKeysetId) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -397,7 +422,7 @@ test("payment review covers proof fees and blocks a repeated single-use request"
     "single-use-browser-test",
     1023,
     "rusd",
-    ["http://127.0.0.1:5174"],
+    [walletUrl],
     "Meetup lunch",
     true,
   ).toEncodedRequest();
@@ -421,14 +446,14 @@ test("payment review covers proof fees and blocks a repeated single-use request"
 
 test("a returned token with the wrong net amount is rejected before swap", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page);
-  const mintUrl = "http://127.0.0.1:5174";
+  const mintUrl = walletUrl;
   const point = `02${"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`;
   const token = getEncodedToken({
     mint: mintUrl,
     unit: "rusd",
     proofs: [
-      { amount: 256, id: keysetId, secret: "underpayment-one", C: point },
-      { amount: 128, id: keysetId, secret: "underpayment-two", C: point },
+      { amount: Amount.from(256), id: keysetId, secret: "underpayment-one", C: point },
+      { amount: Amount.from(128), id: keysetId, secret: "underpayment-two", C: point },
     ],
   });
   let swapRequests = 0;
@@ -451,7 +476,7 @@ test("a returned token with the wrong net amount is rejected before swap", async
 test("a spent outgoing token shows a terminal claim instead of an unfinished preparation", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page, 0, "SPENT");
   await page.addInitScript((activeKeysetId) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -466,7 +491,7 @@ test("a spent outgoing token shows a terminal claim instead of an unfinished pre
     "spent-token-browser-test",
     1024,
     "rusd",
-    ["http://127.0.0.1:5174"],
+    [walletUrl],
     "Claimed payment",
     true,
   ).toEncodedRequest();
@@ -488,13 +513,13 @@ test("a spent outgoing token shows a terminal claim instead of an unfinished pre
 
 test("an already-spent returned token is terminal without attempting a swap", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page, 0, "SPENT");
-  const mintUrl = "http://127.0.0.1:5174";
+  const mintUrl = walletUrl;
   const point = `02${"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`;
   const token = getEncodedToken({
     mint: mintUrl,
     unit: "rusd",
     proofs: [256, 128, 64, 32, 16, 4].map((amount, index) => ({
-      amount,
+      amount: Amount.from(amount),
       id: keysetId,
       secret: `spent-payment-${index}`,
       C: point,
@@ -519,13 +544,13 @@ test("an already-spent returned token is terminal without attempting a swap", as
 
 test("an incoming token with an unknown keyset fails before network mutation", async ({ page }) => {
   await mockCompatibleMint(page);
-  const mintUrl = "http://127.0.0.1:5174";
+  const mintUrl = walletUrl;
   const mintPoint = `02${"c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"}`;
   const unknownKeysetId = deriveKeysetId({ "512": mintPoint }, { unit: "rusd" });
   const token = getEncodedToken({
     mint: mintUrl,
     unit: "rusd",
-    proofs: [{ amount: 512, id: unknownKeysetId, secret: "unknown-keyset-payment", C: mintPoint }],
+    proofs: [{ amount: Amount.from(512), id: unknownKeysetId, secret: "unknown-keyset-payment", C: mintPoint }],
   });
   let stateRequests = 0;
   let swapRequests = 0;
@@ -547,7 +572,7 @@ test("an incoming token with an unknown keyset fails before network mutation", a
   expect(stateRequests).toBe(0);
   expect(swapRequests).toBe(0);
   const stored = await page.evaluate(() => {
-    const snapshot = JSON.parse(localStorage.getItem("fibernuts:wallet:v2:http://127.0.0.1:5174") ?? "{}");
+    const snapshot = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${location.origin}`) ?? "{}");
     return snapshot.operations[0];
   });
   expect(stored.state).toBe("rejected");
@@ -556,14 +581,14 @@ test("an incoming token with an unknown keyset fails before network mutation", a
 
 test("incoming value reaches the balance only after fresh proofs are returned", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page);
-  const mintUrl = "http://127.0.0.1:5174";
+  const mintUrl = walletUrl;
   const point = `02${"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`;
   const amounts = [256, 128, 64, 32, 16, 4];
   const token = getEncodedToken({
     mint: mintUrl,
     unit: "rusd",
     proofs: amounts.map((amount, index) => ({
-      amount,
+      amount: Amount.from(amount),
       id: keysetId,
       secret: `settlement-proof-${index}`,
       C: point,
@@ -615,7 +640,7 @@ test("camera denial leaves the paste fallback available", async ({ page }) => {
 
 test("persisted unresolved payment is recoverable without exposing its token", async ({ page }) => {
   await page.addInitScript(() => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -652,7 +677,7 @@ test("persisted unresolved payment is recoverable without exposing its token", a
 
 test("an unclaimed incoming token requires confirmation before local removal", async ({ page }) => {
   await page.addInitScript(() => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -687,7 +712,7 @@ test("an unclaimed incoming token requires confirmation before local removal", a
 
   await expect(page.getByText(/locally stored bearer token was explicitly removed/i)).toBeVisible();
   await expect(page.getByText("Bearer token", { exact: true })).toHaveCount(0);
-  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("fibernuts:wallet:v2:http://127.0.0.1:5174") ?? "{}"));
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${location.origin}`) ?? "{}"));
   expect(stored.operations[0].state).toBe("discarded");
   expect(stored.operations[0].token).toBeUndefined();
 });
@@ -699,7 +724,7 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
     meltStatusDelayMs: 250,
   });
   await page.addInitScript((activeKeysetId) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     const key = `fibernuts:wallet:v2:${mintUrl}`;
     if (localStorage.getItem(key)) return;
     localStorage.setItem(
@@ -741,7 +766,7 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
   await expect(page.getByText(/selected proofs remain reserved and excluded/i)).toBeVisible();
 
   const screenshotCanaries = await page.evaluate(() => {
-    const stored = JSON.parse(localStorage.getItem("fibernuts:wallet:v2:http://127.0.0.1:5174") ?? "{}");
+    const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${location.origin}`) ?? "{}");
     const operation = stored.operations?.[0] ?? {};
     return [
       ...(stored.proofs ?? []).flatMap((proof: { secret?: string; C?: string }) => [proof.secret, proof.C]),
@@ -768,6 +793,7 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
     if (new URL(request.url()).pathname === "/v1/melt/quote/fiber/melt-quote-browser-test") statusRequests += 1;
   });
   await checkButton.evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error("Expected a status button");
     button.click();
     button.click();
   });
@@ -781,15 +807,15 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
 
 test("pending outgoing proofs stay non-spendable after reload", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page, 0, "PENDING");
-  const mintUrl = "http://127.0.0.1:5174";
+  const mintUrl = walletUrl;
   const point = `02${"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`;
   const token = getEncodedToken({
     mint: mintUrl,
     unit: "rusd",
-    proofs: [{ amount: 256, id: keysetId, secret: "pending-outgoing-proof", C: point }],
+    proofs: [{ amount: Amount.from(256), id: keysetId, secret: "pending-outgoing-proof", C: point }],
   });
   await page.addInitScript(({ outgoingToken }) => {
-    const activeMint = "http://127.0.0.1:5174";
+    const activeMint = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${activeMint}`,
       JSON.stringify({
@@ -826,7 +852,7 @@ test("pending outgoing proofs stay non-spendable after reload", async ({ page })
   await page.getByRole("button", { name: /Sent payment/i }).click();
   await expect(page.getByText("Claim in progress")).toBeVisible();
   const storedState = await page.evaluate(() => {
-    const stored = JSON.parse(localStorage.getItem("fibernuts:wallet:v2:http://127.0.0.1:5174") ?? "{}");
+    const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${location.origin}`) ?? "{}");
     return stored.operations[0].state;
   });
   expect(storedState).toBe("acceptance_pending");
@@ -835,7 +861,7 @@ test("pending outgoing proofs stay non-spendable after reload", async ({ page })
 test("stored value stays bound to its original unit when mint metadata changes", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page);
   await page.addInitScript(({ activeKeysetId }) => {
-    const mintUrl = "http://127.0.0.1:5174";
+    const mintUrl = location.origin;
     localStorage.setItem(
       `fibernuts:wallet:v2:${mintUrl}`,
       JSON.stringify({
@@ -852,4 +878,272 @@ test("stored value stays bound to its original unit when mint metadata changes",
   await expect(page.getByText(/stored wallet value is bound to SAT/i)).toBeVisible();
   await expect(page.locator(".balance-receipt__amount")).toContainText("SAT");
   await expect(page.getByRole("button", { name: "Cash out" })).toBeDisabled();
+});
+
+test.describe("optional SUSD mint", () => {
+  test.use({ baseURL: walletWithSusdUrl });
+
+  async function mockIssuers(page: Page, options: MockMintOptions = {}) {
+    await mockCompatibleMint(page, 0, "UNSPENT", { issuer: walletWithSusdUrl });
+    return mockCompatibleMint(page, 0, "UNSPENT", { issuer: susdMintUrl, unit: "susd", ...options });
+  }
+
+  const choose = (page: Page, name: "RUSD" | "SUSD") =>
+    page.getByRole("group", { name: "Choose a mint" }).getByRole("button", { name: new RegExp(name) });
+
+  for (const viewport of viewports) {
+    test(`keyboard switching keeps the issuer and script visible on ${viewport.name}`, async ({ page }, testInfo) => {
+      await page.setViewportSize(viewport);
+      await mockIssuers(page);
+      let susdRequests = 0;
+      page.on("request", (request) => { if (request.url().startsWith(susdMintUrl)) susdRequests++; });
+      await page.goto("/");
+      await expect(choose(page, "RUSD")).toHaveAttribute("aria-pressed", "true");
+      await expect(page.getByRole("button", { name: "Add cash" })).toBeEnabled();
+      expect(susdRequests).toBe(0);
+      await choose(page, "RUSD").focus();
+      await page.keyboard.press("Tab");
+      await expect(choose(page, "SUSD")).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(choose(page, "SUSD")).toHaveAttribute("aria-pressed", "true");
+      await expect(page).toHaveTitle(/SUSD on Pudge testnet/);
+      await expect(page.locator(".network-tape")).toContainText("Pudge Testnet");
+      await expect(page.locator(".balance-receipt")).toContainText("Sapa Test Mint");
+      await expect(page.getByText(/no mainnet value/)).toBeVisible();
+      await expectNoHorizontalOverflow(page);
+      await page.screenshot({ path: testInfo.outputPath(`susd-${viewport.name}.png`) });
+      await page.getByRole("button", { name: "Mint details" }).click();
+      await expect(page.locator(".settlement-script")).toContainText("0x6ff0537e5c2510e58ecf8c82766d42e8ff281c993a90189b85178ba6ee19cdc000000000");
+      await expect(page.locator(".settlement-facts")).toContainText(susdMintUrl);
+      await expectNoHorizontalOverflow(page);
+      await page.reload();
+      await expect(choose(page, "SUSD")).toHaveAttribute("aria-pressed", "true");
+      await choose(page, "RUSD").press("Space");
+      await expect(page.locator(".balance-receipt")).toContainText("CKB Meetup Test Mint");
+      await page.getByRole("button", { name: "Mint details" }).click();
+      await expect(page.locator(".settlement-script")).toContainText("22".repeat(32));
+      await expect(page.locator(".settlement-facts")).not.toContainText("Pudge");
+    });
+  }
+
+  test("independent settlement, requests and recovery survive switching and reload", async ({ page }) => {
+    await mockIssuers(page);
+    await page.goto("/");
+    const balance = page.locator(".balance-receipt__amount");
+    for (const unit of ["RUSD", "SUSD"] as const) {
+      await choose(page, unit).click();
+      await expect(balance).toContainText("0.00");
+      await expect(balance).toContainText(unit);
+      await page.getByRole("button", { name: "Add cash" }).click();
+      await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+      await expect(page.getByText("Pay from a Fiber wallet")).toBeVisible();
+      if (unit === "SUSD") {
+        await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
+        await choose(page, "RUSD").click();
+        await expect(balance).toContainText("10.00");
+        await choose(page, "SUSD").click();
+        await page.reload();
+      } else {
+        await page.getByRole("button", { name: "Check now" }).click();
+        await expect(page.getByText("Cash added")).toBeVisible();
+        await page.getByRole("button", { name: "Done" }).click();
+      }
+      await expect(balance).toContainText(unit === "SUSD" ? "1.00" : "10.00");
+      await page.locator(".desktop-nav").getByRole("button", { name: "Request" }).click();
+      await page.getByLabel("What is it for?").fill(`Synthetic ${unit} request`);
+      await page.getByRole("button", { name: "Create request" }).click();
+      await expect(page.locator(".request-ticket")).toContainText(`Synthetic ${unit} request`);
+      await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
+    }
+    await page.reload();
+    await expect(balance).toContainText("1.00");
+    await choose(page, "RUSD").click();
+    await expect(balance).toContainText("10.00");
+    await page.locator(".desktop-nav").getByRole("button", { name: "Request" }).click();
+    await expect(page.locator(".request-ticket")).toContainText("Synthetic RUSD request");
+    const identities = await page.evaluate((second) => [location.origin, second].map((url) => {
+      const snapshot = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      const [operation] = snapshot.operations;
+      return [snapshot.unit, snapshot.openRequest.unit, snapshot.openRequest.mints, operation.mintUrl, operation.state,
+        operation.context.unit.value, operation.context.network.value, operation.context.assetTypeScript.value.args.length];
+    }), susdMintUrl);
+    expect(identities).toEqual([
+      ["rusd", "rusd", [walletWithSusdUrl], walletWithSusdUrl, "settled", "RUSD", "CKB Testnet / Fiber", 66],
+      ["susd", "susd", [susdMintUrl], susdMintUrl, "settled", "SUSD", "Pudge Testnet / Fiber", 74],
+    ]);
+  });
+
+  test("an offline SUSD issuer stays labeled and isolated from RUSD", async ({ page }) => {
+    await mockCompatibleMint(page, 0, "UNSPENT", { issuer: walletWithSusdUrl });
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await expect(page.getByText("Cannot reach the mint")).toBeVisible();
+    await expect(page.locator(".balance-receipt__amount")).toContainText("SUSD");
+    await expect(page.getByRole("button", { name: "Add cash" })).toBeDisabled();
+    await page.reload();
+    await expect(page.getByText("Cannot reach the mint")).toBeVisible();
+    await expect(page.locator(".network-tape")).toContainText("Pudge Testnet");
+    await choose(page, "RUSD").click();
+    await expect(page.getByRole("button", { name: "Add cash" })).toBeEnabled();
+  });
+
+  test("lost cash-out response keeps the paid invoice until exact SUSD change can be restored", async ({ page }) => {
+    let complete = false;
+    const keysetId = await mockIssuers(page, {
+      meltExecution: "abort", meltStatus: "PAID", restoreChange: () => complete ? [4, 1] : [1],
+    });
+    const payments: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/melt/fiber")) {
+        payments.push(new URL(request.url()).origin);
+      }
+    });
+    await page.addInitScript(({ issuer, keysetId }) => {
+      const key = `fibernuts:wallet:v2:${issuer}`;
+      if (localStorage.getItem(key)) return;
+      localStorage.setItem(key, JSON.stringify({
+        version: 2, unit: "susd", operations: [],
+        proofs: [{ amount: 256, id: keysetId, secret: "synthetic-susd-input", C: `02${"66".repeat(32)}` }],
+      }));
+    }, { issuer: susdMintUrl, keysetId });
+    const result = () => page.evaluate((url) => {
+      const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      const op = stored.operations?.[0];
+      return [op?.state, op?.quote.state, Boolean(op?.reservedProofs?.length), Boolean(op?.outputData?.length)];
+    }, susdMintUrl);
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await page.getByRole("button", { name: "Cash out" }).click();
+    await page.getByLabel("External Fiber invoice").fill("fibt1external-synthetic-invoice");
+    await page.getByRole("button", { name: "Review quote" }).click();
+    await page.getByRole("button", { name: "Confirm cash-out" }).click();
+    await expect(page.getByText("Status unknown")).toBeVisible();
+    await page.reload();
+    await expect.poll(result).toEqual(["pending", "PAID", true, true]);
+    await expect(page.locator(".balance-receipt__amount")).toContainText("0.00");
+    await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
+    await page.getByRole("button", { name: /Cashed out/i }).click();
+    await expect(page.getByText("Invoice paid, change pending")).toBeVisible();
+    complete = true;
+    await page.reload();
+    await expect.poll(result).toEqual(["paid", "PAID", false, false]);
+    await expect(page.locator(".balance-receipt__amount")).toContainText("0.05");
+    await choose(page, "RUSD").click();
+    await expect(page.locator(".balance-receipt__amount")).toContainText("0.00");
+    await choose(page, "SUSD").click();
+    await page.reload();
+    await expect(page.locator(".balance-receipt__amount")).toContainText("0.05");
+    expect(payments).toEqual([susdMintUrl]);
+  });
+
+  test("switching waits for a pending quote and never stores it at the other issuer", async ({ page }) => {
+    await mockIssuers(page);
+    let finish!: () => void;
+    const reply = new Promise<void>((resolve) => { finish = resolve; });
+    await page.route(`${susdMintUrl}/v1/mint/quote/fiber`, async (route) => {
+      await reply;
+      await route.fallback();
+    });
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await page.getByRole("button", { name: "Add cash" }).click();
+    const request = page.waitForRequest(`${susdMintUrl}/v1/mint/quote/fiber`);
+    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await request;
+    await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
+    await expect(choose(page, "RUSD")).toBeDisabled();
+    await expect(page.getByText(/finish the current operation/i)).toBeVisible();
+    finish();
+    await choose(page, "RUSD").click();
+    await expect(page.locator(".balance-receipt")).toContainText("CKB Meetup Test Mint");
+    const counts = await page.evaluate((other) => [location.origin, other].map((url) => {
+      const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      return stored.operations.length;
+    }), susdMintUrl);
+    expect(counts).toEqual([0, 1]);
+  });
+
+  test("unbound legacy proofs from the wrong keyset are preserved without an SUSD valuation", async ({ page }) => {
+    await mockIssuers(page);
+    await page.addInitScript((url) => {
+      localStorage.setItem(`fibernuts:wallet:v2:${url}`, JSON.stringify({
+        version: 2,
+        proofs: [{ amount: 256, id: "00ffffffffffffff", secret: "synthetic", C: `02${"44".repeat(32)}` }],
+        operations: [],
+      }));
+    }, susdMintUrl);
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await expect(page.getByText("This mint is not compatible")).toBeVisible();
+    await expect(page.locator(".balance-receipt__amount strong")).toHaveText("—");
+    await expect(page.getByRole("button", { name: "Cash out" })).toBeDisabled();
+    const result = await page.evaluate((url) => {
+      const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      return [stored.proofs.length, Boolean(stored.unit)];
+    }, susdMintUrl);
+    expect(result).toEqual([1, false]);
+  });
+
+  for (const options of [{ unit: "rusd" }, { unit: "susd", otherActiveUnit: true }] as const) {
+    test(`rejects ${options.unit === "rusd" ? "RUSD" : "mixed"} active keysets on a declared SUSD mint`, async ({ page }) => {
+      await mockIssuers(page, options);
+      await page.goto("/");
+      await choose(page, "SUSD").click();
+      await expect(page.getByText("This mint is not compatible")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Add cash" })).toBeDisabled();
+      expect(await page.evaluate((url) => localStorage.getItem(`fibernuts:wallet:v2:${url}`) === null, susdMintUrl)).toBe(true);
+    });
+  }
+
+  test("refuses RUSD quotes and requests at the SUSD mint before touching proofs", async ({ page }) => {
+    await mockIssuers(page, { quoteUnit: "rusd" });
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await page.getByRole("button", { name: "Add cash" }).click();
+    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await expect(page.getByText(/different amount or unit/)).toBeVisible();
+    await page.locator(".desktop-nav").getByRole("button", { name: "Pay" }).click();
+    const request = new PaymentRequest(undefined, "synthetic-susd", 1, "rusd", [susdMintUrl], "Wrong unit", true);
+    await page.getByLabel("Cashu payment request").fill(request.toEncodedRequest());
+    await page.getByRole("button", { name: "Read request" }).click();
+    await expect(page.getByText(/denominated in RUSD/)).toBeVisible();
+    const counts = await page.evaluate((url) => {
+      const value = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      return [value.unit, value.operations.length, value.proofs.length];
+    }, susdMintUrl);
+    expect(counts).toEqual(["susd", 0, 0]);
+  });
+
+  test("tokens for another issuer or unit never reach the SUSD mint", async ({ page }) => {
+    const id = await mockIssuers(page);
+    const mutations: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST") mutations.push(new URL(request.url()).pathname);
+    });
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await expect(page.getByText("Mint compatible")).toBeVisible();
+    await page.locator(".desktop-nav").getByRole("button", { name: "Request" }).click();
+    await page.getByRole("button", { name: "Create request" }).click();
+    for (const [mint, unit, message] of [
+      [walletWithSusdUrl, "susd", /not the active mint/],
+      [susdMintUrl, "rusd", /denominated in RUSD/],
+    ] as const) {
+      const token = getEncodedToken({
+        mint, unit,
+        proofs: [{
+          id, amount: Amount.from(1), secret: "synthetic-mismatch",
+          C: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        }],
+      });
+      await page.getByLabel("Cashu token").fill(token);
+      await page.getByRole("button", { name: "Secure payment" }).click();
+      await expect(page.getByText(message)).toBeVisible();
+    }
+    expect(mutations).toEqual([]);
+    expect(await page.evaluate((url) => {
+      const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${url}`) ?? "{}");
+      return [stored.operations.length, stored.proofs.length, stored.openRequest.unit];
+    }, susdMintUrl)).toEqual([0, 0, "susd"]);
+  });
 });

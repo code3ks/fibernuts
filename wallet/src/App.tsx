@@ -2,16 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UnknownKeysetError, type Proof } from "@cashu/cashu-ts";
 
 import { AppShell, type MintConnectionStatus } from "./components/AppShell";
+import { MintSwitcher } from "./components/MintSwitcher";
 import { safeErrorMessage } from "./domain/errors";
 import type { AppScreen } from "./domain/navigation";
 import {
   createOperationId,
+  isChangePending,
   operationNeedsAttention,
+  recordPaidInvoice,
   type AddCashOperation,
   type CashOutOperation,
   type ReceiveOperation,
   type SendOperation,
-  type StoredMeltQuote,
   type WalletOperation,
 } from "./domain/operations";
 import {
@@ -19,6 +21,7 @@ import {
   createSettlementContext,
 } from "./domain/settlement-context";
 import { normalizeMintUrl, validatePaymentRequest, type DecodedPaymentRequest } from "./lib/payment-request";
+import { mintChoices } from "./lib/mint-profiles";
 import {
   loadActiveMint,
   loadWalletSnapshot,
@@ -30,7 +33,9 @@ import {
   DEFAULT_UNIT,
   FibernutsWallet,
   MintCompatibilityError,
+  asMeltQuote,
   mintQuoteIsPaid,
+  storeMeltQuote,
   sumProofs,
   units,
   type MeltQuote,
@@ -57,6 +62,7 @@ const OPERATOR_SETTLEMENT = createOperatorSettlementDeclaration({
   assetHashType: import.meta.env.VITE_ASSET_HASH_TYPE,
   assetArgs: import.meta.env.VITE_ASSET_ARGS,
 });
+const MINTS = mintChoices(OPERATOR_SETTLEMENT, import.meta.env.VITE_SUSD_MINT_URL);
 
 function describe(reason: unknown): string {
   return safeErrorMessage(reason);
@@ -118,34 +124,15 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
   } as unknown as MintQuote;
 }
 
-function storeMeltQuote(quote: MeltQuote): StoredMeltQuote {
-  return {
-    quote: quote.quote,
-    amount: units(quote.amount),
-    feeReserve: units(quote.fee_reserve),
-    unit: quote.unit,
-    state: quote.state,
-    expiry: quote.expiry ?? Math.floor(Date.now() / 1000) + 3600,
-    request: quote.request,
-  };
-}
-
-function asMeltQuote(stored: StoredMeltQuote, checked?: MeltQuote): MeltQuote {
-  return {
-    ...checked,
-    quote: stored.quote,
-    amount: stored.amount,
-    fee_reserve: stored.feeReserve,
-    unit: stored.unit,
-    state: checked?.state ?? stored.state,
-    expiry: checked?.expiry ?? stored.expiry,
-    request: stored.request,
-  } as unknown as MeltQuote;
-}
-
 export default function App() {
   const [mintUrl, setMintUrl] = useState(() => loadActiveMint(DEFAULT_MINT));
-  const [snapshot, setSnapshot] = useState<WalletSnapshot>(() => loadWalletSnapshot(loadActiveMint(DEFAULT_MINT)));
+  // Switch the identity, balance and all temporary payment state in the same render.
+  return <WalletSession key={mintUrl} mintUrl={mintUrl} onSelectMint={setMintUrl} />;
+}
+
+function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMint: (url: string) => void }) {
+  const choice = MINTS.choices.find((item) => item.mintUrl === mintUrl);
+  const [snapshot, setSnapshot] = useState<WalletSnapshot>(() => loadWalletSnapshot(mintUrl));
   const [wallet, setWallet] = useState<FibernutsWallet | null>(null);
   const [profile, setProfile] = useState<MintProfile | null>(null);
   const [status, setStatus] = useState<MintConnectionStatus>("connecting");
@@ -156,36 +143,41 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [inFlightOperationIds, setInFlightOperationIds] = useState<Set<string>>(() => new Set());
   const snapshotRef = useRef(snapshot);
-  const activeMintRef = useRef(mintUrl);
   const inFlightRef = useRef(new Set<string>());
 
+  const unit = wallet?.unit ?? snapshot.unit ?? choice?.unit ?? profile?.unit ?? DEFAULT_UNIT;
+  const awaitingProofUnit = Boolean(choice && !snapshot.unit && snapshot.proofs.length);
+  const metadataSource = wallet ? "mint_response" : choice && !snapshot.unit ? "operator_configuration" : "stored_operation";
   const settlementContext = useMemo(
     () => createSettlementContext({
       mintUrl,
-      mintName: profile?.name,
-      unit: wallet?.unit ?? profile?.unit ?? snapshot.unit ?? DEFAULT_UNIT,
-      operatorDeclaration: OPERATOR_SETTLEMENT,
-      metadataSource: profile ? "mint_response" : "stored_operation",
+      mintName: wallet ? profile?.name : undefined,
+      unit,
+      operatorDeclaration: choice ?? OPERATOR_SETTLEMENT,
+      metadataSource,
     }),
-    [mintUrl, profile, snapshot.unit, wallet?.unit],
+    [choice, metadataSource, mintUrl, profile, unit, wallet],
   );
+
+  useEffect(() => {
+    if (choice?.unit !== "susd") return;
+    const title = document.title;
+    document.title = "FiberNuts | SUSD on Pudge testnet";
+    return () => { document.title = title; };
+  }, [choice]);
 
   const commitSnapshot = useCallback(
     (next: WalletSnapshot) => {
       saveWalletSnapshot(mintUrl, next);
-      if (activeMintRef.current === mintUrl) {
-        snapshotRef.current = next;
-        setSnapshot(next);
-      }
+      snapshotRef.current = next;
+      setSnapshot(next);
     },
     [mintUrl],
   );
 
   const persistOperation = useCallback(
     (operation: WalletOperation, proofs?: Proof[], clearMatchingRequest = false) => {
-      const current = activeMintRef.current === mintUrl
-        ? snapshotRef.current
-        : loadWalletSnapshot(mintUrl);
+      const current = snapshotRef.current;
       const next: WalletSnapshot = {
         version: current.version,
         unit: current.unit,
@@ -199,21 +191,17 @@ export default function App() {
       commitSnapshot(next);
       return operation;
     },
-    [commitSnapshot, mintUrl],
+    [commitSnapshot],
   );
 
   useEffect(() => {
     let cancelled = false;
-    activeMintRef.current = mintUrl;
-    const stored = loadWalletSnapshot(mintUrl);
-    snapshotRef.current = stored;
-    setSnapshot(stored);
     setWallet(null);
     setProfile(null);
     setStatus("connecting");
     setConnectionError(null);
 
-    const nextWallet = new FibernutsWallet(mintUrl);
+    const nextWallet = new FibernutsWallet(mintUrl, choice?.unit);
     void nextWallet
       .load()
       .then(() => {
@@ -226,6 +214,11 @@ export default function App() {
             `Stored wallet value is bound to ${current.unit.toUpperCase()}, but this mint now advertises ${nextWallet.ticker}. No proofs or operations were changed.`,
           );
           return;
+        }
+        if (choice && !nextWallet.recognizesProofKeysets(current.proofs)) {
+          throw new MintCompatibilityError(
+            "Stored proofs do not match this mint's keysets. The original wallet data is unchanged.",
+          );
         }
         if (!current.unit) {
           const bound = {
@@ -256,7 +249,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [mintUrl, reloadKey]);
+  }, [choice, mintUrl, reloadKey]);
 
   useEffect(() => {
     if (!toast) return;
@@ -524,7 +517,8 @@ export default function App() {
   const requestAdd = useCallback(
     async (amount: number): Promise<AddCashOperation> => {
       if (!wallet) throw new Error("The mint is not reachable.");
-      const quote = await wallet.requestMint(amount);
+      const quote = await runLocked("mint-quote", () => wallet.requestMint(amount));
+      if (!quote) throw new Error("An add-cash invoice is already being requested.");
       const now = Date.now();
       const operation: AddCashOperation = {
         id: createOperationId(),
@@ -543,7 +537,7 @@ export default function App() {
       persistOperation(operation);
       return operation;
     },
-    [mintUrl, persistOperation, settlementContext, wallet],
+    [mintUrl, persistOperation, runLocked, settlementContext, wallet],
   );
 
   const refreshAdd = useCallback(
@@ -552,7 +546,7 @@ export default function App() {
       await runLocked(operation.id, async () => {
         let latest = operation;
         try {
-          const checked = await wallet.checkMintQuote(operation.quoteId);
+          const checked = await wallet.checkMintQuote(asMintQuote(operation));
           const paid = mintQuoteIsPaid(checked);
           if (!paid) {
             if (operation.expiry && operation.expiry * 1000 < Date.now()) {
@@ -626,9 +620,11 @@ export default function App() {
   const quoteCashOut = useCallback(
     async (invoice: string): Promise<MeltQuote> => {
       if (!wallet) throw new Error("The mint is not reachable.");
-      return wallet.requestMelt(invoice);
+      const quote = await runLocked("melt-quote", () => wallet.requestMelt(invoice));
+      if (!quote) throw new Error("A cash-out quote is already being requested.");
+      return quote;
     },
-    [wallet],
+    [runLocked, wallet],
   );
 
   const prepareCashOut = useCallback(
@@ -652,31 +648,19 @@ export default function App() {
     async (operation: CashOutOperation): Promise<void> => {
       if (!wallet) throw new Error("The mint is not reachable.");
       await runLocked(operation.id, async () => {
-        let latest = operation;
+        const current = snapshotRef.current.operations.find((item) => item.id === operation.id);
+        if (current?.kind !== "cashout" || !operationNeedsAttention(current)) return;
+        let latest = current;
         try {
-          const checked = await wallet.checkMeltQuote(operation.quote.quote);
+          const stored = asMeltQuote(latest.quote);
+          const checked = isChangePending(latest) ? stored : await wallet.checkMeltQuote(stored);
           if (checked.state === "PAID") {
-            if (checked.change?.length && !latest.outputData?.length) {
-              throw new Error("The mint returned change, but its stored recovery outputs are missing.");
-            }
-            const change = latest.outputData?.length
-              ? wallet.recoverMeltChange(latest.outputData, asMeltQuote(latest.quote, checked))
-              : [];
+            const change = await wallet.recoverMeltChange(checked, latest);
             persistOperation(
-              {
-                ...latest,
-                state: "paid",
-                updatedAt: Date.now(),
-                quote: { ...latest.quote, state: "PAID" },
-                reservedProofs: undefined,
-                outputData: undefined,
-                keysetId: undefined,
-                recoverySwap: undefined,
-                error: undefined,
-              },
-              [...snapshotRef.current.proofs, ...change],
+              recordPaidInvoice(latest, change, Date.now()),
+              [...snapshotRef.current.proofs, ...(change ?? [])],
             );
-            setToast("Fiber invoice reported paid");
+            if (change) setToast("Fiber invoice reported paid");
             return;
           }
 
@@ -775,16 +759,8 @@ export default function App() {
         try {
           const result = await wallet.executeMelt(quote, prepared);
           if (result.state === "PAID") {
-            const paid: CashOutOperation = {
-              ...operation,
-              state: "paid",
-              updatedAt: Date.now(),
-              quote: { ...operation.quote, state: "PAID" },
-              reservedProofs: undefined,
-              outputData: undefined,
-              keysetId: undefined,
-            };
-            persistOperation(paid, [...snapshotRef.current.proofs, ...result.change]);
+            const paid = recordPaidInvoice(operation, result.change, Date.now());
+            persistOperation(paid, [...snapshotRef.current.proofs, ...(result.change ?? [])]);
             return paid;
           }
           const unresolved: CashOutOperation = {
@@ -1001,9 +977,14 @@ export default function App() {
       setToast("Wait for the current wallet operation to finish before changing mint.");
       return;
     }
-    saveActiveMint(next);
-    activeMintRef.current = next;
-    setMintUrl(next);
+    try {
+      saveActiveMint(next);
+    } catch {
+      setToast("The mint selection could not be saved. Check browser storage and retry.");
+      return;
+    }
+    onSelectMint(next);
+    window.scrollTo({ top: 0, behavior: "auto" });
     setScreen("home");
     setSelectedOperationId(null);
   };
@@ -1011,9 +992,12 @@ export default function App() {
   const saveOpenRequest = useCallback(
     (request: DecodedPaymentRequest) => {
       const current = snapshotRef.current;
-      commitSnapshot({ ...current, openRequest: request });
+      if (status === "incompatible" || awaitingProofUnit) {
+        throw new Error("Check this mint and its unit before creating a request.");
+      }
+      commitSnapshot({ ...current, unit: current.unit ?? choice?.unit, openRequest: request });
     },
-    [commitSnapshot],
+    [awaitingProofUnit, choice, commitSnapshot, status],
   );
 
   const clearOpenRequest = useCallback(() => {
@@ -1021,7 +1005,7 @@ export default function App() {
     commitSnapshot({ ...current, openRequest: undefined });
   }, [commitSnapshot]);
 
-  const ticker = wallet?.ticker ?? snapshot.unit?.toUpperCase() ?? profile?.unit.toUpperCase() ?? snapshot.operations[0]?.unit.toUpperCase() ?? DEFAULT_UNIT.toUpperCase();
+  const ticker = unit.toUpperCase();
   const mintName = profile?.name || safeHost(mintUrl);
   const selectedOperation = snapshot.operations.find((operation) => operation.id === selectedOperationId);
   const balance = sumProofs(snapshot.proofs);
@@ -1032,7 +1016,12 @@ export default function App() {
 
   let content;
   if (screen === "home") {
-    content = <HomeScreen balance={balance} proofCount={snapshot.proofs.length} ticker={ticker} mintName={mintName} status={status} connectionError={connectionError} operations={orderedOperations} onNavigate={navigate} onOpenOperation={openOperation} onRetry={() => setReloadKey((value) => value + 1)} />;
+    content = <HomeScreen
+      balance={awaitingProofUnit ? null : balance} proofCount={snapshot.proofs.length} ticker={ticker} mintName={mintName}
+      status={status} connectionError={connectionError} operations={orderedOperations}
+      onNavigate={navigate} onOpenOperation={openOperation} onRetry={() => setReloadKey((value) => value + 1)}
+      mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint} busy={inFlightOperationIds.size > 0} />}
+    />;
   } else if (screen === "pay") {
     content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
   } else if (screen === "request") {

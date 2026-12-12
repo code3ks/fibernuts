@@ -23,7 +23,8 @@ export function AddCashScreen({
   onRefresh: (operation: AddCashOperation) => Promise<void>;
   onDone: () => void;
 }) {
-  const [amount, setAmount] = useState("10.00");
+  const quickAmounts = ticker === "SUSD" ? ["0.50", "1.00", "2.50", "5.00"] : ["5.00", "10.00", "25.00", "50.00"];
+  const [amount, setAmount] = useState(quickAmounts[1]);
   const [operationId, setOperationId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -127,7 +128,7 @@ export function AddCashScreen({
       </div>
       {!online ? <Notice tone="recoverable">The mint must be reachable to create an invoice.</Notice> : null}
       <AmountInput id="add-amount" label="Amount to add" value={amount} unit={ticker} onChange={(value) => { setAmount(value); setError(null); }} error={error ?? undefined} disabled={busy} />
-      <QuickAmounts values={["5.00", "10.00", "25.00", "50.00"]} onSelect={setAmount} />
+      <QuickAmounts values={quickAmounts} onSelect={setAmount} />
       <Notice tone="neutral">The mint controls issuance and redemption. Its unit label is not independent proof of the backing asset or reserves.</Notice>
       <Button type="submit" icon={Plus} busy={busy} disabled={!online}>Create Fiber invoice</Button>
     </form>

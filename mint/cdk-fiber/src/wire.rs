@@ -123,6 +123,14 @@ pub struct Script {
     pub args: String,
 }
 
+impl Script {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.code_hash.eq_ignore_ascii_case(&other.code_hash)
+            && self.hash_type.eq_ignore_ascii_case(&other.hash_type)
+            && self.args.eq_ignore_ascii_case(&other.args)
+    }
+}
+
 /// The invoice's network. Serialized as the bare PascalCase variant name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Currency {

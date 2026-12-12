@@ -2,17 +2,21 @@ import type { PaymentRequestPayload, Proof } from "@cashu/cashu-ts";
 
 import {
   createOperationId,
+  isChangePending,
+  recordPaidInvoice,
   type AddCashOperation,
   type CashOutOperation,
-  type StoredMeltQuote,
   type StoredSwapPreview,
 } from "@wallet-domain/operations";
 import { normalizeMintUrl, paymentRequestLock } from "@wallet-lib/payment-request";
 import {
+  asMeltQuote,
   mintQuoteIsPaid,
+  storeMeltQuote,
   sumProofs,
   units,
   type LockedMintQuote,
+  type MeltExecution,
   type MeltQuote,
   type MintProfile,
   type MintQuote,
@@ -65,14 +69,10 @@ export interface MarketWallet {
   prepareMint(quote: MintQuote, quotePrivateKey?: string): Promise<PreparedMint>;
   completeMint(quote: MintQuote, prepared: PreparedMint): Promise<Proof[]>;
   requestMelt(invoice: string): Promise<MeltQuote>;
-  checkMeltQuote(quote: string): Promise<MeltQuote>;
+  checkMeltQuote(quote: MeltQuote): Promise<MeltQuote>;
   prepareMelt(quote: MeltQuote, proofs: Proof[]): Promise<PreparedMelt>;
-  executeMelt(quote: MeltQuote, prepared: Omit<PreparedMelt, "keep">): Promise<{
-    state: "UNPAID" | "PENDING" | "PAID";
-    change: Proof[];
-    outputData: PreparedMelt["outputData"];
-  }>;
-  recoverMeltChange(outputData: PreparedMelt["outputData"], quote: MeltQuote): Proof[];
+  executeMelt(quote: MeltQuote, prepared: Omit<PreparedMelt, "keep">): Promise<MeltExecution>;
+  recoverMeltChange(quote: MeltQuote, reservation: CashOutOperation): Promise<Proof[] | null>;
   checkProofsState(proofs: Proof[]): Promise<TokenSpendState>;
 }
 
@@ -176,31 +176,6 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
     unit: operation.unit,
     ...(operation.quotePubkey ? { pubkey: operation.quotePubkey } : {}),
   } as unknown as MintQuote;
-}
-
-function storeMeltQuote(quote: MeltQuote): StoredMeltQuote {
-  return {
-    quote: quote.quote,
-    amount: units(quote.amount),
-    feeReserve: units(quote.fee_reserve),
-    unit: quote.unit,
-    state: quote.state,
-    expiry: quote.expiry ?? Math.floor(Date.now() / 1000) + 3600,
-    request: quote.request,
-  };
-}
-
-function asMeltQuote(stored: StoredMeltQuote, checked?: MeltQuote): MeltQuote {
-  return {
-    ...checked,
-    quote: stored.quote,
-    amount: stored.amount,
-    fee_reserve: stored.feeReserve,
-    unit: stored.unit,
-    state: checked?.state ?? stored.state,
-    expiry: checked?.expiry ?? stored.expiry,
-    request: stored.request,
-  } as unknown as MeltQuote;
 }
 
 function orderDescription(items: OrderItem[]): string {
@@ -1063,7 +1038,7 @@ export class MarketRuntime {
       throw new Error("The ecash balance changed. Review the recalculated maximum debit before cashing out.");
     }
     const timestamp = this.now();
-    let operation = this.commitCashOut({
+    const operation = this.commitCashOut({
       id: createOperationId(),
       kind: "cashout",
       state: "dispatching",
@@ -1082,17 +1057,10 @@ export class MarketRuntime {
     try {
       const result = await this.wallet.executeMelt(review.quote, review.prepared);
       if (result.state === "PAID") {
-        operation = this.commitCashOut({
-          ...operation,
-          state: "paid",
-          quote: { ...operation.quote, state: "PAID" },
-          reservedProofs: undefined,
-          outputData: undefined,
-          keysetId: undefined,
-          updatedAt: this.now(),
-          error: undefined,
-        }, [...this.getSnapshot().proofs, ...result.change]);
-        return operation;
+        return this.commitCashOut(
+          recordPaidInvoice(operation, result.change, this.now()),
+          [...this.getSnapshot().proofs, ...(result.change ?? [])],
+        );
       }
       return this.commitCashOut({
         ...operation,
@@ -1109,24 +1077,16 @@ export class MarketRuntime {
 
   async refreshCashOut(input: CashOutOperation): Promise<CashOutOperation> {
     let operation = this.getSnapshot().cashOut.find((item) => item.id === input.id) ?? input;
+    if (operation.state === "paid" || operation.state === "failed") return operation;
     try {
-      const checked = await this.wallet.checkMeltQuote(operation.quote.quote);
+      const stored = asMeltQuote(operation.quote);
+      const checked = isChangePending(operation) ? stored : await this.wallet.checkMeltQuote(stored);
       if (checked.state === "PAID") {
-        if (checked.change?.length && !operation.outputData?.length) throw new Error("Stored change recovery outputs are missing.");
-        const change = operation.outputData?.length
-          ? this.wallet.recoverMeltChange(operation.outputData, asMeltQuote(operation.quote, checked))
-          : [];
-        return this.commitCashOut({
-          ...operation,
-          state: "paid",
-          quote: { ...operation.quote, state: "PAID" },
-          reservedProofs: undefined,
-          outputData: undefined,
-          keysetId: undefined,
-          recoverySwap: undefined,
-          updatedAt: this.now(),
-          error: undefined,
-        }, [...this.getSnapshot().proofs, ...change]);
+        const change = await this.wallet.recoverMeltChange(checked, operation);
+        return this.commitCashOut(
+          recordPaidInvoice(operation, change, this.now()),
+          [...this.getSnapshot().proofs, ...(change ?? [])],
+        );
       }
       if (checked.state === "PENDING") {
         return this.commitCashOut({ ...operation, state: "pending", quote: { ...operation.quote, state: "PENDING" }, updatedAt: this.now(), error: undefined });

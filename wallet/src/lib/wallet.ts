@@ -1,14 +1,15 @@
 import {
+  Amount,
   CheckStateEnum,
   getPubKeyFromPrivKey,
   getTokenMetadata,
   hasValidDleq,
   parseP2PKSecret,
+  MeltChangeError,
   Mint,
   OutputData,
   Wallet,
   getEncodedToken,
-  type Amount,
   type GetInfoResponse,
   type MeltPreview,
   type MeltQuoteBaseResponse,
@@ -23,7 +24,7 @@ import {
   type SwapPreview,
 } from "@cashu/cashu-ts";
 
-import type { StoredSwapPreview } from "../domain/operations";
+import type { CashOutOperation, StoredMeltQuote, StoredSwapPreview } from "../domain/operations";
 
 /** The Cashu payment method fibernuts serves. */
 export const METHOD = "fiber";
@@ -44,6 +45,59 @@ export type MeltQuote = MeltQuoteBaseResponse & {
   fee_reserve: Amount;
   request: string;
 };
+
+export function storeMeltQuote(quote: MeltQuote): StoredMeltQuote {
+  return {
+    quote: quote.quote,
+    amount: units(quote.amount),
+    feeReserve: units(quote.fee_reserve),
+    unit: quote.unit,
+    state: quote.state,
+    expiry: quote.expiry ?? Math.floor(Date.now() / 1000) + 3600,
+    request: quote.request,
+  };
+}
+
+export function asMeltQuote(stored: StoredMeltQuote): MeltQuote {
+  return {
+    quote: stored.quote,
+    amount: Amount.from(stored.amount),
+    fee_reserve: Amount.from(stored.feeReserve),
+    unit: stored.unit,
+    state: stored.state,
+    expiry: stored.expiry,
+    request: stored.request,
+  };
+}
+
+/** A status from a different quote must never settle or release the stored proofs. */
+function assertQuoteIdentity(
+  expected: string | MintQuote | MeltQuote,
+  received: MintQuote | MeltQuote,
+  unit: string,
+) {
+  const id = typeof expected === "string" ? expected : expected.quote;
+  if (
+    !id || received.quote !== id || received.unit?.toLowerCase() !== unit ||
+    (typeof expected !== "string" && (
+      expected.unit?.toLowerCase() !== unit ||
+      received.request !== expected.request ||
+      units(received.amount) !== units(expected.amount) ||
+      ("fee_reserve" in expected && (
+        !("fee_reserve" in received) || units(received.fee_reserve) !== units(expected.fee_reserve)
+      ))
+    ))
+  ) {
+    throw new Error("The mint returned a different quote. Keep the stored payment for recovery.");
+  }
+}
+
+function assertMeltQuote(expected: string | MeltQuote, received: MeltQuote, unit: string) {
+  assertQuoteIdentity(expected, received, unit);
+  if (!["PAID", "PENDING", "UNPAID"].includes(received.state)) {
+    throw new Error("The mint returned an unknown cash-out status.");
+  }
+}
 
 export interface MintProfile {
   name: string;
@@ -102,7 +156,8 @@ export interface LockedMintQuote {
 
 export interface MeltExecution {
   state: "UNPAID" | "PENDING" | "PAID";
-  change: Proof[];
+  /** null keeps the original reservation while change is unresolved. */
+  change: Proof[] | null;
   outputData: SerializedOutputData[];
 }
 
@@ -178,16 +233,16 @@ export function explainMeltError(message: string): string {
   return message;
 }
 
-/** A wallet bound to one mint. Its unit is whatever the mint advertises — RUSD, or any other
- * asset the operator's Fiber node settles. */
+/** One issuer per wallet. Configured profiles pin the unit before any proofs are loaded. */
 export class FibernutsWallet {
   readonly mintUrl: string;
   /** The mint's unit, lowercase (e.g. `rusd`, `fnut`). Resolved by `load()`. */
   unit = DEFAULT_UNIT;
   private wallet: Wallet;
 
-  constructor(mintUrl: string) {
+  constructor(mintUrl: string, private readonly expectedUnit?: string) {
     this.mintUrl = mintUrl;
+    this.unit = expectedUnit ?? DEFAULT_UNIT;
     this.wallet = new Wallet(new Mint(mintUrl), { unit: this.unit, requireSigDleq: true });
   }
 
@@ -226,12 +281,19 @@ export class FibernutsWallet {
   }
 
   async load(): Promise<void> {
-    const detected = await this.detectUnit();
+    const detected = this.expectedUnit ?? await this.detectUnit();
     if (detected && detected !== this.unit) {
       this.unit = detected.toLowerCase();
       this.wallet = new Wallet(new Mint(this.mintUrl), { unit: this.unit, requireSigDleq: true });
     }
     await this.wallet.loadMint();
+    if (this.expectedUnit) {
+      // getKeysets() filters by unit. Inspect the complete cached response for mixed issuers.
+      const active = this.wallet.keyChain.cache.keysets.filter((keyset) => keyset.active);
+      if (!active.length || active.some((keyset) => keyset.unit !== this.expectedUnit)) {
+        throw new MintCompatibilityError(`This mint must have active keysets for ${this.ticker} only.`);
+      }
+    }
     const profile = this.profile;
     if (
       !profile.supportsFiberMint ||
@@ -247,6 +309,10 @@ export class FibernutsWallet {
         `This server does not advertise ${missing} for unit ${this.ticker}. No wallet operation is available.`,
       );
     }
+  }
+
+  recognizesProofKeysets(proofs: Proof[]): boolean {
+    return proofs.every((proof) => this.wallet.keyChain.isUnitKeyset(proof.id));
   }
 
   /** Read the mint's advertised unit from its keysets, so the wallet labels amounts correctly. */
@@ -299,8 +365,10 @@ export class FibernutsWallet {
     return mintQuoteIsPaid(state);
   }
 
-  async checkMintQuote(quote: string): Promise<MintQuote> {
-    return this.wallet.checkMintQuote<MintQuote>(METHOD, quote);
+  async checkMintQuote(quote: string | MintQuote): Promise<MintQuote> {
+    const checked = await this.wallet.checkMintQuote<MintQuote>(METHOD, quote);
+    assertQuoteIdentity(quote, checked, this.unit);
+    return checked;
   }
 
   /** Prepare mint outputs so their secrets can be stored before issuance. */
@@ -374,8 +442,10 @@ export class FibernutsWallet {
     return quote;
   }
 
-  async checkMeltQuote(quote: string): Promise<MeltQuote> {
-    return this.wallet.checkMeltQuote<MeltQuote>(METHOD, quote);
+  async checkMeltQuote(quote: string | MeltQuote): Promise<MeltQuote> {
+    const checked = await this.wallet.checkMeltQuote<MeltQuote>(METHOD, quote);
+    assertMeltQuote(quote, checked, this.unit);
+    return checked;
   }
 
   /** Reserve the proofs for a melt and prepare serializable NUT-08 change outputs. */
@@ -405,19 +475,63 @@ export class FibernutsWallet {
       keysetId: prepared.keysetId,
       quote,
     };
-    const result = await this.wallet.completeMelt(preview);
+    const result = await this.wallet.completeMelt(preview).catch((reason: unknown) => {
+      if (!(reason instanceof MeltChangeError) || reason.quote.state !== "PAID") throw reason;
+      return { quote: reason.quote as MeltQuote, change: null };
+    });
+    assertMeltQuote(quote, result.quote, this.unit);
     return {
       state: result.quote.state,
-      change: result.change.map(normalizeProof),
-      outputData: result.outputData.map(OutputData.serialize),
+      change: result.quote.state === "PAID" && result.change
+        ? await this.recoverMeltChange(result.quote, { ...prepared, cashuFee: prepared.inputFee }, result.change)
+        : null,
+      outputData: prepared.outputData,
     };
   }
 
-  recoverMeltChange(outputData: SerializedOutputData[], quote: MeltQuote): Proof[] {
-    if (!quote.change?.length) return [];
-    return this.wallet
-      .createMeltChangeProofs(outputData.map(OutputData.deserialize), quote.change)
-      .map(normalizeProof);
+  /** CDK can omit change on a paid custom-method status check. Only retry NUT-09, never the melt. */
+  async recoverMeltChange(
+    quote: MeltQuote,
+    reservation: Pick<CashOutOperation, "reservedProofs" | "outputData" | "cashuFee">,
+    directChange?: Proof[],
+  ): Promise<Proof[] | null> {
+    try {
+      const { reservedProofs, outputData = [], cashuFee } = reservation;
+      if (quote.state !== "PAID" || quote.unit !== this.unit || !reservedProofs?.length ||
+          !this.recognizesProofKeysets(reservedProofs)) return null;
+      const reserved = sumProofs(reservedProofs);
+      const amount = units(quote.amount);
+      const reserve = units(quote.fee_reserve);
+      const fee = cashuFee ?? units(this.wallet.getFeesForProofs(reservedProofs));
+      const max = reserved - amount - fee;
+      const min = max - reserve;
+      if (![reserved, amount, reserve, fee].every(Number.isSafeInteger) ||
+          amount <= 0 || fee < 0 || reserve < 0 || min < 0) return null;
+
+      let change: Proof[];
+      if (directChange?.length) {
+        change = directChange;
+      } else if (quote.change?.length) {
+        change = this.wallet.createMeltChangeProofs(outputData.map(OutputData.deserialize), quote.change);
+      } else if (max === 0) {
+        return [];
+      } else {
+        if (!outputData.length) return null;
+        const blanks = outputData.map(OutputData.deserialize);
+        const response = await this.wallet.mint.restore({ outputs: blanks.map((blank) => blank.blindedMessage) });
+        const matched = matchMeltBlanks(blanks, response);
+        if (!matched) return null;
+        change = this.wallet.createMeltChangeProofs(matched, response.signatures);
+      }
+      const total = sumProofs(change);
+      if (!Number.isSafeInteger(total) || total < min || total > max ||
+          !this.recognizesProofKeysets(change) || new Set(change.map((proof) => proof.secret)).size !== change.length) {
+        return null;
+      }
+      return change.map(normalizeProof);
+    } catch {
+      return null;
+    }
   }
 
   /** Prepare an outgoing split, using a no-network exact selection whenever possible. */
@@ -643,7 +757,25 @@ function createQuoteKeyPair(): { privateKey: string; publicKey: string } {
   throw new Error("A one-time quote key could not be generated.");
 }
 
-/** Match NUT-09's sparse, mint-ordered response back to the exact locally stored outputs. */
+/** NUT-08 permits unused blanks. NUT-09 may return the signed subset in any order. */
+function matchMeltBlanks(blanks: OutputData[], response: PostRestoreResponse): OutputData[] | null {
+  const available = new Map(blanks.map((blank) => [blank.blindedMessage.B_, blank]));
+  if (available.size !== blanks.length || response.outputs.length !== response.signatures.length) return null;
+  const matched: OutputData[] = [];
+  for (const [index, output] of response.outputs.entries()) {
+    const blank = available.get(output.B_);
+    const signature = response.signatures[index];
+    const amount = units(signature.amount);
+    if (!blank || units(blank.blindedMessage.amount) !== 0 || blank.blindedMessage.id !== output.id ||
+        signature.id !== output.id || !Number.isSafeInteger(amount) || amount <= 0 ||
+        (units(output.amount) !== 0 && units(output.amount) !== amount)) return null;
+    available.delete(output.B_);
+    matched.push(blank);
+  }
+  return matched;
+}
+
+/** Issuance and swap require every prepared output at the original denomination. */
 export function matchRestoredSignatures(
   expected: SerializedOutputData[],
   response: PostRestoreResponse,

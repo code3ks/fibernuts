@@ -1,17 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  Amount,
   createBlindSignature,
   createNewMintKeys,
   createP2PKsecret,
   createRandomSecretKey,
   getEncodedToken,
   getPubKeyFromPrivKey,
+  Mint,
   OutputData,
   pointFromHex,
   serializeMintKeys,
+  Wallet,
+  type Proof,
 } from "@cashu/cashu-ts";
 
 import {
+  asMeltQuote,
   explainMeltError,
   FibernutsWallet,
   fmt,
@@ -20,7 +25,126 @@ import {
   parseAmount,
   sumProofs,
   units,
+  type MeltQuote,
+  type MintQuote,
 } from "./wallet";
+
+describe("SUSD quote recovery", () => {
+  const stored = { quote: "synthetic", request: "fibt1synthetic", unit: "susd", amount: 100 };
+
+  it.each([
+    { unit: "rusd" }, { quote: "other" }, { amount: 99 }, { request: "fibt1other" },
+  ])("refuses mismatched mint and melt responses (%o)", async (change) => {
+    const wallet = new FibernutsWallet("https://susd.example", "susd");
+    const checked = { ...stored, state: "PAID", ...change };
+    Object.assign(wallet, { wallet: {
+      checkMintQuote: async () => checked,
+      checkMeltQuote: async () => ({ ...checked, fee_reserve: 1 }),
+    } });
+    await expect(wallet.checkMintQuote(stored as unknown as MintQuote)).rejects.toThrow(/different quote/);
+    await expect(wallet.checkMeltQuote({ ...stored, fee_reserve: 1 } as unknown as MeltQuote)).rejects.toThrow(/different quote/);
+  });
+
+  it("never treats an unrecognized melt state as an unpaid invoice", async () => {
+    const wallet = new FibernutsWallet("https://susd.example", "susd");
+    Object.assign(wallet, { wallet: {
+      checkMeltQuote: async () => ({ ...stored, fee_reserve: 1, state: "WAIT" }),
+    } });
+    await expect(wallet.checkMeltQuote(stored.quote)).rejects.toThrow(/unknown cash-out status/);
+  });
+
+  it("keeps the original reservation if the fee ceiling changes", async () => {
+    const wallet = new FibernutsWallet("https://susd.example", "susd");
+    Object.assign(wallet, { wallet: {
+      checkMeltQuote: async () => ({ ...stored, fee_reserve: 2, state: "UNPAID" }),
+    } });
+    await expect(wallet.checkMeltQuote({ ...stored, fee_reserve: 1 } as unknown as MeltQuote)).rejects.toThrow(/different quote/);
+  });
+});
+
+describe("cash-out change recovery", () => {
+  const mintUrl = "https://susd.example";
+  const pair = createNewMintKeys(6, new Uint8Array(32).fill(19), { unit: "susd", input_fee_ppk: 1 });
+  const id = pair.keysetId;
+  const quote = asMeltQuote({
+    quote: "synthetic", request: "fibt1synthetic", state: "PAID", unit: "susd",
+    amount: 25, feeReserve: 2, expiry: 2_000_000_000,
+  });
+
+  function fixture() {
+    const wallet = new FibernutsWallet(mintUrl, "susd");
+    const cashu = new Wallet(new Mint(mintUrl), { unit: "susd", requireSigDleq: true });
+    const method = { methods: [{ unit: "susd", method: "fiber", min_amount: 1, max_amount: 500 }], disabled: false };
+    cashu.loadMintFromCache({
+      name: "Synthetic", pubkey: serializeMintKeys(pair.pubKeys)["1"], version: "mock/1.0", contact: [],
+      nuts: { "4": method, "5": method, "9": { supported: true } },
+    }, {
+      mintUrl, savedAt: Date.now(),
+      keysets: [{ id, unit: "susd", active: true, input_fee_ppk: 1, keys: serializeMintKeys(pair.pubKeys) }],
+    });
+    Object.assign(wallet, { wallet: cashu });
+    const blanks = Array.from({ length: 3 }, () => OutputData.createSingleRandomData(0, id));
+    const reservation = {
+      cashuFee: 1, outputData: blanks.map(OutputData.serialize),
+      reservedProofs: [{ id, amount: Amount.from(32), secret: "synthetic-reservation", C: "synthetic" }] as Proof[],
+    };
+    const sign = (index: number, amount: number) => {
+      const point = pointFromHex(blanks[index].blindedMessage.B_);
+      const signature = createBlindSignature(point, pair.privKeys[String(amount)], id);
+      return { id, amount: Amount.from(amount), C_: signature.C_.toHex(true) };
+    };
+    const response = {
+      outputs: [blanks[2].blindedMessage, { ...blanks[0].blindedMessage, amount: Amount.from(4) }],
+      signatures: [sign(2, 1), sign(0, 4)],
+    };
+    const restore = vi.spyOn(cashu.mint, "restore").mockResolvedValue(response);
+    return { wallet, reservation, blanks, sign, response, restore };
+  }
+
+  it("unblinds sparse and reordered NUT-09 pairs against the exact stored blanks", async () => {
+    const { wallet, reservation, blanks, restore } = fixture();
+    const change = await wallet.recoverMeltChange(quote, reservation);
+    expect(restore).toHaveBeenCalledOnce();
+    expect(change?.map((proof) => units(proof.amount))).toEqual([1, 4]);
+    expect(change?.map((proof) => proof.secret)).toEqual([2, 0].map((i) => new TextDecoder().decode(blanks[i].secret)));
+  });
+
+  it("accepts valid paid status signatures without another request and bounds change by both fees", async () => {
+    const { wallet, reservation, sign, restore } = fixture();
+    for (const [amount, valid] of [[2, false], [4, true], [8, false]] as const) {
+      const checked = { ...quote, change: [sign(0, amount)] };
+      const change = await wallet.recoverMeltChange(checked, reservation);
+      expect(change !== null).toBe(valid);
+    }
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("allows zero change only when the quoted fees can account for it", async () => {
+    const { wallet, reservation, restore } = fixture();
+    restore.mockResolvedValue({ outputs: [], signatures: [] });
+    expect(await wallet.recoverMeltChange(quote, reservation)).toBeNull();
+    expect(await wallet.recoverMeltChange({ ...quote, amount: Amount.from(29) }, reservation)).toEqual([]);
+    expect(await wallet.recoverMeltChange(quote, { ...reservation, outputData: [] })).toBeNull();
+    expect(await wallet.recoverMeltChange(quote, { ...reservation, reservedProofs: [] })).toBeNull();
+    expect(restore).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["missing", "duplicate", "unrequested", "keyset", "amount", "zero", "offline"] as const)(
+    "preserves the reservation for a %s restore response",
+    async (failure) => {
+      const { wallet, reservation, response, restore } = fixture();
+      if (failure === "missing") response.signatures.pop();
+      if (failure === "duplicate") response.outputs[0] = response.outputs[1];
+      if (failure === "unrequested") response.outputs[0] = OutputData.createSingleRandomData(0, id).blindedMessage;
+      if (failure === "keyset") response.signatures[0].id = "other";
+      if (failure === "amount") response.outputs[0].amount = Amount.from(2);
+      if (failure === "zero") response.signatures[0].amount = Amount.from(0);
+      if (failure === "offline") restore.mockRejectedValue(new Error("offline"));
+      expect(await wallet.recoverMeltChange(quote, reservation)).toBeNull();
+      expect(reservation.outputData).toHaveLength(3);
+    },
+  );
+});
 
 describe("wallet amount helpers", () => {
   it("parses decimal currency without accepting zero or excess precision", () => {

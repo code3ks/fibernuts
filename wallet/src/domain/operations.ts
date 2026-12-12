@@ -113,6 +113,29 @@ export interface CashOutOperation extends BaseOperation {
   recoverySwap?: StoredSwapPreview;
 }
 
+export function isChangePending(operation: CashOutOperation): boolean {
+  return operation.state === "pending" && operation.quote.state === "PAID";
+}
+
+/** A paid invoice can still have unresolved change. Keep the exact reservation until it is recovered. */
+export function recordPaidInvoice(operation: CashOutOperation, change: Proof[] | null, updatedAt: number): CashOutOperation {
+  const quote = { ...operation.quote, state: "PAID" as const };
+  if (change === null) {
+    return {
+      ...operation, quote, updatedAt, state: "pending",
+      error: "The invoice is paid. Keep this wallet data and check again to recover your change.",
+    };
+  }
+  return {
+    ...operation, quote, updatedAt, state: "paid",
+    reservedProofs: undefined,
+    outputData: undefined,
+    keysetId: undefined,
+    recoverySwap: undefined,
+    error: undefined,
+  };
+}
+
 export type WalletOperation = AddCashOperation | SendOperation | ReceiveOperation | CashOutOperation;
 
 export interface OperationPresentation {
@@ -164,6 +187,12 @@ const PRESENTATION: Record<WalletOperation["kind"], Record<string, Omit<Operatio
 };
 
 export function presentOperation(operation: WalletOperation): OperationPresentation {
+  if (operation.kind === "cashout" && isChangePending(operation)) {
+    return {
+      title: "Cashed out", stateLabel: "Invoice paid, change pending", stateShort: "Change pending",
+      tone: "recoverable", phase: "recoverable", direction: "out",
+    };
+  }
   const item = PRESENTATION[operation.kind][operation.state];
   return { ...item, direction: operation.kind === "add" || operation.kind === "receive" ? "in" : "out" };
 }
@@ -295,6 +324,11 @@ export function operationGuidance(operation: WalletOperation): OperationGuidance
     known: "The mint returned a terminal unpaid result and released its proof reservation.",
     valueStatus: "The wallet recovered the reserved value into fresh spendable proofs.",
     nextAction: "Create a new cash-out only after reviewing a new quote.",
+  };
+  if (isChangePending(operation)) return {
+    known: "The mint reports the Fiber invoice paid. Your change is still pending.",
+    valueStatus: "The wallet has kept the recovery data. No change has been credited yet.",
+    nextAction: "Check again to recover change from the same mint. Do not pay the invoice again.",
   };
   if (operation.state === "pending") return {
     known: "The mint reports the same Fiber payment still pending.",

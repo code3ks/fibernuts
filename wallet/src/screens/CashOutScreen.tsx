@@ -3,7 +3,7 @@ import { useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Button, FormTextarea, Notice, ProgressSteps, StatusBadge } from "../components/Primitives";
 import { QrScanner } from "../components/QrScanner";
-import type { CashOutOperation, WalletOperation } from "../domain/operations";
+import { isChangePending, type CashOutOperation, type WalletOperation } from "../domain/operations";
 import type { SettlementContext } from "../domain/settlement-context";
 import { explainMeltError, fmt, units, type MeltQuote, type PreparedMelt } from "../lib/wallet";
 import { SettlementFacts } from "../components/SettlementFacts";
@@ -133,14 +133,15 @@ export function CashOutScreen({
   if (view === "status" && operation) {
     const paid = operation.state === "paid";
     const failed = operation.state === "failed";
+    const changePending = isChangePending(operation);
     return (
       <div className="flow-column flow-enter">
         <section className="result-receipt">
           <StatusBadge tone={paid ? "settled" : failed ? "failed" : operation.state === "unknown" ? "recoverable" : "pending"}>
-            {paid ? "Invoice paid" : failed ? "Payment failed" : operation.state === "unknown" ? "Status unknown" : "Payment pending"}
+            {paid || changePending ? "Invoice paid" : failed ? "Payment failed" : operation.state === "unknown" ? "Status unknown" : "Payment pending"}
           </StatusBadge>
           <div className="result-receipt__amount"><strong>{fmt(operation.amount)}</strong><span>{ticker}</span></div>
-          <h2>{paid ? "Cash-out complete" : failed ? "Proofs recovered" : "Waiting for a definitive result"}</h2>
+          <h2>{paid ? "Cash-out complete" : changePending ? "Change pending" : failed ? "Proofs recovered" : "Waiting for a definitive result"}</h2>
         </section>
         <ProgressSteps
           steps={[
@@ -152,10 +153,12 @@ export function CashOutScreen({
                 : "The mint returned an authoritative state for this request.",
               state: operation.state === "unknown" ? "active" : failed ? "failed" : "done",
             },
-            { label: "Final result", detail: paid ? "The invoice is paid and change is stored." : failed ? "The mint confirmed failure and value was recovered." : "The mint has not returned a final state.", state: paid ? "done" : failed ? "failed" : "active" },
+            { label: "Final result", detail: paid ? "The invoice is paid and change is stored." : changePending ? "Waiting for the mint to return your change." : failed ? "The mint confirmed failure and value was recovered." : "The mint has not returned a final state.", state: paid ? "done" : failed ? "failed" : "active" },
           ]}
         />
-        {operation.state === "unknown" ? (
+        {changePending ? (
+          <Notice tone="recoverable" title="Do not pay again">Your recovery data is stored on this device. You can leave this page and check again from Activity.</Notice>
+        ) : operation.state === "unknown" ? (
           <Notice tone="recoverable" title="Do not pay again yet">The operation and reserved proofs remain stored. Check the same quote until the mint reports paid or safely failed.</Notice>
         ) : operation.state === "pending" ? (
           <Notice tone="pending">A pending mint response is not payment confirmation.</Notice>
