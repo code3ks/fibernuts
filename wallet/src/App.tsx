@@ -6,12 +6,13 @@ import { safeErrorMessage } from "./domain/errors";
 import type { AppScreen } from "./domain/navigation";
 import {
   createOperationId,
+  isChangePending,
   operationNeedsAttention,
+  recordPaidInvoice,
   type AddCashOperation,
   type CashOutOperation,
   type ReceiveOperation,
   type SendOperation,
-  type StoredMeltQuote,
   type WalletOperation,
 } from "./domain/operations";
 import {
@@ -30,7 +31,9 @@ import {
   DEFAULT_UNIT,
   FibernutsWallet,
   MintCompatibilityError,
+  asMeltQuote,
   mintQuoteIsPaid,
+  storeMeltQuote,
   sumProofs,
   units,
   type MeltQuote,
@@ -116,31 +119,6 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
     amount: operation.amount,
     unit: operation.unit,
   } as unknown as MintQuote;
-}
-
-function storeMeltQuote(quote: MeltQuote): StoredMeltQuote {
-  return {
-    quote: quote.quote,
-    amount: units(quote.amount),
-    feeReserve: units(quote.fee_reserve),
-    unit: quote.unit,
-    state: quote.state,
-    expiry: quote.expiry ?? Math.floor(Date.now() / 1000) + 3600,
-    request: quote.request,
-  };
-}
-
-function asMeltQuote(stored: StoredMeltQuote, checked?: MeltQuote): MeltQuote {
-  return {
-    ...checked,
-    quote: stored.quote,
-    amount: stored.amount,
-    fee_reserve: stored.feeReserve,
-    unit: stored.unit,
-    state: checked?.state ?? stored.state,
-    expiry: checked?.expiry ?? stored.expiry,
-    request: stored.request,
-  } as unknown as MeltQuote;
 }
 
 export default function App() {
@@ -552,7 +530,7 @@ export default function App() {
       await runLocked(operation.id, async () => {
         let latest = operation;
         try {
-          const checked = await wallet.checkMintQuote(operation.quoteId);
+          const checked = await wallet.checkMintQuote(asMintQuote(operation));
           const paid = mintQuoteIsPaid(checked);
           if (!paid) {
             if (operation.expiry && operation.expiry * 1000 < Date.now()) {
@@ -652,31 +630,19 @@ export default function App() {
     async (operation: CashOutOperation): Promise<void> => {
       if (!wallet) throw new Error("The mint is not reachable.");
       await runLocked(operation.id, async () => {
-        let latest = operation;
+        const current = snapshotRef.current.operations.find((item) => item.id === operation.id);
+        if (current?.kind !== "cashout" || !operationNeedsAttention(current)) return;
+        let latest = current;
         try {
-          const checked = await wallet.checkMeltQuote(operation.quote.quote);
+          const stored = asMeltQuote(latest.quote);
+          const checked = isChangePending(latest) ? stored : await wallet.checkMeltQuote(stored);
           if (checked.state === "PAID") {
-            if (checked.change?.length && !latest.outputData?.length) {
-              throw new Error("The mint returned change, but its stored recovery outputs are missing.");
-            }
-            const change = latest.outputData?.length
-              ? wallet.recoverMeltChange(latest.outputData, asMeltQuote(latest.quote, checked))
-              : [];
+            const change = await wallet.recoverMeltChange(checked, latest);
             persistOperation(
-              {
-                ...latest,
-                state: "paid",
-                updatedAt: Date.now(),
-                quote: { ...latest.quote, state: "PAID" },
-                reservedProofs: undefined,
-                outputData: undefined,
-                keysetId: undefined,
-                recoverySwap: undefined,
-                error: undefined,
-              },
-              [...snapshotRef.current.proofs, ...change],
+              recordPaidInvoice(latest, change, Date.now()),
+              [...snapshotRef.current.proofs, ...(change ?? [])],
             );
-            setToast("Fiber invoice reported paid");
+            if (change) setToast("Fiber invoice reported paid");
             return;
           }
 
@@ -775,16 +741,8 @@ export default function App() {
         try {
           const result = await wallet.executeMelt(quote, prepared);
           if (result.state === "PAID") {
-            const paid: CashOutOperation = {
-              ...operation,
-              state: "paid",
-              updatedAt: Date.now(),
-              quote: { ...operation.quote, state: "PAID" },
-              reservedProofs: undefined,
-              outputData: undefined,
-              keysetId: undefined,
-            };
-            persistOperation(paid, [...snapshotRef.current.proofs, ...result.change]);
+            const paid = recordPaidInvoice(operation, result.change, Date.now());
+            persistOperation(paid, [...snapshotRef.current.proofs, ...(result.change ?? [])]);
             return paid;
           }
           const unresolved: CashOutOperation = {

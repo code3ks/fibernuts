@@ -2,7 +2,7 @@ import type { PaymentRequestPayload, Proof } from "@cashu/cashu-ts";
 import { describe, expect, it, vi } from "vitest";
 
 import type { StoredSwapPreview } from "@wallet-domain/operations";
-import { sumProofs, type MintQuote } from "@wallet-lib/wallet";
+import { asMeltQuote, sumProofs, type MintQuote } from "@wallet-lib/wallet";
 
 import { EVENT } from "../event/manifest";
 import { RelayError } from "./relay";
@@ -136,6 +136,43 @@ async function setupDeliveredPayment(options: {
 }
 
 describe("market runtime persistence boundaries", () => {
+  it("recovers RUSD change exactly once when a paid custom quote omits signatures", async () => {
+    const input = proof(256, "synthetic-cash-out");
+    const store = state("attendee", [input]);
+    const quote = asMeltQuote({
+      quote: "synthetic-quote", request: "fibt1syntheticinvoice", unit: "rusd", amount: 250,
+      feeReserve: 2, expiry: 2_000_000_000, state: "UNPAID",
+    });
+    const recover = vi.fn<MarketWallet["recoverMeltChange"]>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce([proof(5, "synthetic-change")]);
+    const issuer = wallet({
+      prepareMelt: vi.fn(async () => ({
+        reservedProofs: [input], keep: [], inputFee: 0, outputData: [], keysetId: input.id,
+      })),
+      executeMelt: vi.fn(async () => { throw new Error("Response lost"); }),
+      checkMeltQuote: vi.fn(async () => ({ ...quote, state: "PAID" as const })),
+      recoverMeltChange: recover,
+    });
+    const runtime = new MarketRuntime({
+      manifest: EVENT, vendor: EVENT.vendors[0], wallet: issuer, relay: relay(),
+      getSnapshot: store.get, commit: store.commit,
+    });
+    const result = await runtime.confirmCashOut(await runtime.reviewCashOut(quote));
+    expect(result.state).toBe("unknown");
+    const pending = await runtime.refreshCashOut(result);
+    expect(pending).toMatchObject({ state: "pending", quote: { state: "PAID" }, reservedProofs: [input] });
+    expect(store.get().proofs).toEqual([]);
+    const recovered = await runtime.refreshCashOut(pending);
+    expect(recovered.state).toBe("paid");
+    expect(recovered.reservedProofs).toBeUndefined();
+    await runtime.refreshCashOut(pending);
+    expect(sumProofs(store.get().proofs)).toBe(5);
+    expect(issuer.executeMelt).toHaveBeenCalledOnce();
+    expect(issuer.checkMeltQuote).toHaveBeenCalledOnce();
+    expect(recover).toHaveBeenCalledTimes(2);
+  });
+
   it("persists a browser-locked faucet quote before issuance and clears the raw key after signing", async () => {
     const store = state("attendee");
     const privateKey = "11".repeat(32);

@@ -185,6 +185,10 @@ If a melt remains pending after the request ends, the durable payment hash is re
 restart. Terminal success or failure is reported once with the original quote ID; successful
 accounting uses the original principal plus Fiber's authoritative actual fee.
 
+If the invoice was paid but the custom Fiber status response omits change, the wallet uses
+NUT-09 to recover signatures for the original NUT-08 outputs. It keeps the reservation until
+the change fits the quoted fees. Checking again never submits another payment.
+
 Invoices are **standard**, never hold invoices. Omitting both `payment_preimage` and `payment_hash`
 is what makes the node generate a preimage and auto-settle; supplying only a hash would create a
 hold invoice whose TLC stalls until manually settled.

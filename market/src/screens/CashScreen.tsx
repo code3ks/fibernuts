@@ -1,7 +1,7 @@
 import { ArrowRight, CheckCircle2, Circle, HandCoins, Landmark, LoaderCircle, Plus, RefreshCw, WalletCards } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
-import type { CashOutOperation } from "@wallet-domain/operations";
+import { isChangePending, type CashOutOperation } from "@wallet-domain/operations";
 import { explainMeltError, fmt, parseAmount, units, type MeltQuote } from "@wallet-lib/wallet";
 
 import { AmountField, Button, Notice, QrPanel, ScreenHeading, StatusBadge, TextArea } from "../components/Primitives";
@@ -27,6 +27,7 @@ function cashLabel(operation: MarketController["snapshot"]["addCash"][number] | 
     if (operation.state === "payment_observed") return "Payment observed";
     if (operation.state === "issuing") return "Issuing ecash";
   } else {
+    if (isChangePending(operation)) return "Change pending";
     if (operation.state === "paid") return "Paid";
     if (operation.state === "dispatching") return "Dispatching";
   }
@@ -306,12 +307,13 @@ function CashOut({ market, mintName, initialOperationId, onBack }: { market: Mar
   };
   if (operation) {
     const terminal = operation.state === "paid" || operation.state === "failed";
+    const changePending = isChangePending(operation);
     return (
       <div className="flow-column flow-enter">
-        <ScreenHeading eyebrow="Fiber out" title={operation.state === "paid" ? "Invoice paid" : operation.state === "failed" ? "Value recovered" : "Awaiting a final result"}>Timeouts and unknown responses never restore reserved ecash by themselves.</ScreenHeading>
+        <ScreenHeading eyebrow="Fiber out" title={changePending ? "Invoice paid, change pending" : operation.state === "paid" ? "Invoice paid" : operation.state === "failed" ? "Value recovered" : "Awaiting a final result"}>Timeouts and unknown responses never restore reserved ecash by themselves.</ScreenHeading>
         <section className="payment-result"><StatusBadge tone={operation.state === "paid" ? "settled" : operation.state === "failed" ? "failed" : operation.state === "unknown" ? "recoverable" : "pending"}>{operation.state}</StatusBadge><div className="payment-result__amount"><strong>{fmt(operation.amount)}</strong><span>RUSD</span></div></section>
         {operation.error ? <Notice tone={operation.state === "failed" ? "failed" : "recoverable"}>{operation.error}</Notice> : null}
-        {!terminal ? <Notice tone="pending">Reserved proofs stay outside the spendable balance until the mint reports paid or authoritatively unpaid.</Notice> : null}
+        {!terminal && !changePending ? <Notice tone="pending">Reserved proofs stay outside the spendable balance until the mint reports paid or authoritatively unpaid.</Notice> : null}
         {error ? <Notice tone="failed">{error}</Notice> : null}
         <div className="split-actions"><Button variant="secondary" onClick={onBack}>Back to cash</Button>{terminal ? <Button icon={CheckCircle2} onClick={onBack}>Done</Button> : <Button icon={RefreshCw} busy={market.busy} onClick={() => void refresh(operation)}>Check status</Button>}</div>
       </div>
