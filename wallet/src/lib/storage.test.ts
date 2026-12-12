@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { createPaymentRequest } from "./payment-request";
 import { loadActiveMint, loadWalletSnapshot, saveActiveMint, saveWalletSnapshot } from "./storage";
 
 class MemoryStorage implements Storage {
@@ -65,15 +66,7 @@ describe("wallet storage", () => {
           },
         },
       ],
-      openRequest: {
-        id: "request-1",
-        amount: 2,
-        unit: "rusd",
-        mints: [mintUrl],
-        description: "Coffee",
-        singleUse: true,
-        encoded: "creqAsynthetic",
-      },
+      openRequest: createPaymentRequest(2, "rusd", mintUrl, "Coffee", { id: "request-1" }),
     };
 
     saveWalletSnapshot(mintUrl, snapshot, storage);
@@ -99,6 +92,26 @@ describe("wallet storage", () => {
     expect(restored.proofs).toHaveLength(1);
     expect(restored.operations).toEqual([]);
     expect(storage.getItem(`fibernuts:wallet:v2:${mintUrl}`)).not.toBeNull();
+  });
+
+  it("checks the encoded request against its stored issuer and unit on reload", () => {
+    const storage = new MemoryStorage();
+    const mintUrl = "https://susd.example";
+    const request = createPaymentRequest(25, "susd", mintUrl, "Coffee", { id: "synthetic" });
+    for (const other of [
+      createPaymentRequest(25, "rusd", mintUrl, "Coffee", { id: request.id }),
+      createPaymentRequest(25, "susd", "https://other.example", "Coffee", { id: request.id }),
+      createPaymentRequest(26, "susd", mintUrl, "Coffee", { id: request.id }),
+    ]) {
+      saveWalletSnapshot(mintUrl, {
+        version: 2,
+        unit: "susd",
+        proofs: [],
+        operations: [],
+        openRequest: { ...request, encoded: other.encoded },
+      }, storage);
+      expect(loadWalletSnapshot(mintUrl, storage).openRequest).toBeUndefined();
+    }
   });
 
   it("drops malformed requests and snapshot entries instead of crashing", () => {

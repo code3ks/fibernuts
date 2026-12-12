@@ -3,7 +3,7 @@ import { deserializeProofs, type Proof, type ProofLike } from "@cashu/cashu-ts";
 import type { CashOutOperation, StoredSwapPreview, WalletOperation } from "../domain/operations";
 import { safeErrorMessage } from "../domain/errors";
 import { normalizeSettlementContext } from "../domain/settlement-context";
-import { normalizeMintUrl, type DecodedPaymentRequest } from "./payment-request";
+import { decodePaymentRequest, normalizeMintUrl, type DecodedPaymentRequest } from "./payment-request";
 
 const STATE_VERSION = 2;
 const ACTIVE_MINT_KEY = "fibernuts:active-mint";
@@ -156,23 +156,20 @@ function normalizeSwap(value: unknown): StoredSwapPreview | undefined {
   };
 }
 
-function normalizeOpenRequest(value: unknown): DecodedPaymentRequest | undefined {
+function normalizeOpenRequest(value: unknown, mintUrl: string): DecodedPaymentRequest | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const request = value as Partial<DecodedPaymentRequest>;
-  if (
-    !Number.isSafeInteger(request.amount) ||
-    (request.amount ?? 0) <= 0 ||
-    typeof request.unit !== "string" ||
-    !Array.isArray(request.mints) ||
-    !request.mints.every((mint) => typeof mint === "string") ||
-    typeof request.description !== "string" ||
-    typeof request.singleUse !== "boolean" ||
-    typeof request.encoded !== "string" ||
-    !/^creq[ab]/i.test(request.encoded)
-  ) {
+  const stored = value as Partial<DecodedPaymentRequest>;
+  if (typeof stored.encoded !== "string") return undefined;
+  try {
+    const request = decodePaymentRequest(stored.encoded);
+    if (
+      request.mints.length !== 1 || request.mints[0] !== normalizeMintUrl(mintUrl) ||
+      request.unit !== stored.unit || request.amount !== stored.amount || request.id !== stored.id
+    ) return undefined;
+    return request;
+  } catch {
     return undefined;
   }
-  return request as DecodedPaymentRequest;
 }
 
 function normalizeUnit(value: unknown): string | undefined {
@@ -210,7 +207,7 @@ export function loadWalletSnapshot(mintUrl: string, storage: Storage = localStor
           ? normalizedOperations.filter((operation) => operation.unit.toLowerCase() === unit)
           : normalizedOperations,
         openRequest: (() => {
-          const request = normalizeOpenRequest(parsed.openRequest);
+          const request = normalizeOpenRequest(parsed.openRequest, mintUrl);
           return !unit || request?.unit.toLowerCase() === unit ? request : undefined;
         })(),
       };

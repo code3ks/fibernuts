@@ -165,6 +165,30 @@ bounded jittered backoff and bounded concurrency; a timed-out value-moving call 
 its durable payment hash and is never blindly repeated. Settlement records are bound to the mint
 URL, unit, network, scale, and exact asset; only old terminal records are pruned.
 
+### Optional Sapa USD mint on Pudge testnet
+
+RUSD stays the default. The wallet can also use a separate, experimental SUSD mint. Sapa USD
+has no mainnet value. Switching mints selects a different balance, request and activity history.
+There is no conversion between them. The Community Market and sponsored claims remain RUSD-only.
+
+The [SUSD Compose project](deploy/compose.susd.yaml) runs its own Fiber node, processor, settlement
+journal and [stock CDK mint](deploy/mintd.susd.toml). Set `SUSD_PUBLIC_IP` to the node's public IPv4
+address and `SUSD_MINT_MNEMONIC_FILE` to a protected file outside the checkout containing a new,
+dedicated mint mnemonic. Run this project separately from the RUSD stack. It publishes Fiber P2P
+on port 8248 and the Cashu API on host loopback only. It opens no channels and requires manual
+acceptance of incoming SUSD channels. Payments need separately provisioned SUSD liquidity.
+
+```sh
+docker compose -p fibernuts-susd -f deploy/compose.susd.yaml up -d --build
+curl -fsS http://127.0.0.1:8086/v1/info | jq '.nuts["4"].methods, .nuts["5"].methods'
+VITE_SUSD_MINT_URL=http://127.0.0.1:8086 npm --prefix wallet run dev
+```
+
+Set `VITE_SUSD_MINT_URL` only to the second Cashu issuer. The wallet accepts HTTPS or a loopback
+URL and keeps the selector hidden when unset. The SUSD processor requires the exact Pudge xUDT
+and 1,000,000 base units per ecash unit (0.01 SUSD). The example mint accepts quotes from 0.01
+through 5.00 SUSD. Mint metadata and the wallet's operator declaration cannot prove reserves.
+
 ## Money safety
 
 A mint that mishandles an ambiguous payment loses money. Five rules, each a named test:

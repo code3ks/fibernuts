@@ -1,4 +1,5 @@
 import { ArrowDownLeft, ArrowUpRight, Landmark, Plus, RefreshCw, WalletCards } from "lucide-react";
+import type { ReactNode } from "react";
 
 import type { AppScreen } from "../domain/navigation";
 import { operationNeedsAttention, type WalletOperation } from "../domain/operations";
@@ -12,6 +13,7 @@ export function HomeScreen({
   proofCount,
   ticker,
   mintName,
+  mintSwitcher,
   status,
   connectionError,
   operations,
@@ -19,10 +21,11 @@ export function HomeScreen({
   onOpenOperation,
   onRetry,
 }: {
-  balance: number;
+  balance: number | null;
   proofCount: number;
   ticker: string;
   mintName: string;
+  mintSwitcher: ReactNode;
   status: MintConnectionStatus;
   connectionError?: string | null;
   operations: WalletOperation[];
@@ -36,6 +39,7 @@ export function HomeScreen({
   return (
     <div className="home-layout">
       <div className="home-layout__primary">
+        {mintSwitcher}
         {status === "offline" || status === "incompatible" ? (
           <Notice
             tone="recoverable"
@@ -61,11 +65,13 @@ export function HomeScreen({
             <WalletCards size={23} aria-hidden="true" />
           </div>
           <div className="balance-receipt__amount">
-            <strong>{fmt(balance)}</strong>
+            <strong>{balance === null ? "—" : fmt(balance)}</strong>
             <span>{ticker}</span>
           </div>
           <p className="balance-receipt__units">
-            {balance} ecash units - {proofCount} {proofCount === 1 ? "proof" : "proofs"} - 1 unit = 0.01 {ticker}
+            {balance === null
+              ? "The mint must confirm the unit of the stored proofs."
+              : `${balance} ecash units - ${proofCount} ${proofCount === 1 ? "proof" : "proofs"} - 1 unit = 0.01 ${ticker}`}
           </p>
           <div className="balance-receipt__issuer">
             <p>

@@ -40,7 +40,7 @@ export function normalizeMintUrl(value: string): string {
   if (url.username || url.password) {
     throw new Error("Mint URLs must not contain credentials.");
   }
-  if (url.search || url.hash) {
+  if (url.href.includes("?") || url.href.includes("#")) {
     throw new Error("Mint URLs must not contain query parameters or fragments.");
   }
   if (/%[0-9a-f]{2}/i.test(url.pathname)) {
