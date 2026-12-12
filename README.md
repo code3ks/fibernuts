@@ -31,7 +31,7 @@ wallet ──HTTP──▶ cdk-mintd ──gRPC──▶ fibernuts-processor ─
 |---|---|
 | `mint/cdk-fiber/` | the core protocol adapter: CDK's `MintPayment` over Fiber JSON-RPC |
 | `mint/processor/` | `fibernuts-processor`, serving the adapter over CDK's gRPC protocol |
-| `wallet/` | a reference wallet for minting, sending, receiving, and melting RUSD ecash |
+| `wallet/` | a reference wallet for RUSD and optional SUSD ecash, with separate issuers and balances |
 | `market/` | the Community Market reference application for attendee and vendor payments |
 | `relay/` | capability-scoped delivery for vendor-locked payment requests |
 | `faucet/` | a bounded testnet service that pays fixed, browser-locked mint quotes |
@@ -83,15 +83,15 @@ with zero external dependencies (the asset is a dev UDT standing in for RUSD), a
 **`deploy/testnet.md`** does it on public testnet with the real Stable++ RUSD — honest about the one
 hard part, which is acquiring testnet RUSD.
 
-## Try the live mint
+## Try the testnet wallet
 
-A reference mint is live on public testnet at **https://mint.fibernuts.xyz**, with the wallet at
-**https://fibernuts.xyz** and the Community Market at **https://market.fibernuts.xyz**. The wallet
-is already pointed at the reference mint. Holding, sending, and receiving ecash needs nothing but
-the wallet. The Market can offer one bounded testnet claim when the operator-funded quote payer is
-available; the normal mint and melt paths still require a routable RUSD channel.
+Open [FiberNuts](https://fibernuts.xyz) to use the default [RUSD mint](https://mint.fibernuts.xyz)
+or select [SUSD on Pudge testnet](#optional-sapa-usd-mint-on-pudge-testnet). Each mint has its own
+balance. You can send ecash between wallets using the same mint. The recipient must settle it with
+that mint. Add cash and cash out require a Fiber route for the selected asset.
 
-The reference mint's public coordinates are:
+The [Community Market](https://market.fibernuts.xyz) uses RUSD and can offer a bounded testnet
+claim when its operator-funded payer is available. Use these public settings for the RUSD mint.
 
 ```sh
 MINT_URL="https://mint.fibernuts.xyz"
@@ -167,9 +167,21 @@ URL, unit, network, scale, and exact asset; only old terminal records are pruned
 
 ### Optional Sapa USD mint on Pudge testnet
 
-RUSD stays the default. The wallet can also use a separate, experimental SUSD mint. Sapa USD
-has no mainnet value. Switching mints selects a different balance, request and activity history.
-There is no conversion between them. The Community Market and sponsored claims remain RUSD-only.
+Select **SUSD · Testnet** in the [wallet](https://fibernuts.xyz) to use
+[the Sapa USD mint](https://susd.fibernuts.xyz/v1/info). SUSD has no mainnet value. Switching
+issuers preserves each balance, request and activity history. It does not convert ecash.
+
+1. Choose **Add cash** and create a Fiber invoice. Use a Pudge SUSD wallet with a route to the
+   mint, or copy the invoice into **Test Receive** on the [Sapa USD hub](https://susd.fibernuts.xyz/hub).
+   The hub has rate limits. Opening the link sends no invoice or wallet data.
+2. After payment, return to the wallet and choose **Check now**. Wait for **Cash added**.
+3. To cash out, use a fresh invoice from your receiving SUSD wallet and review the fee reserve.
+   For a round trip with test funds, the hub's **Test Send** creates a 1.00 SUSD invoice payable
+   to the hub. Start with more than 1.00 SUSD to cover the reserve.
+
+Routing through the hub requires enough liquidity in the payment direction. A direct channel
+to FiberNuts is optional. The hosted mint's Fiber address is
+`/ip4/157.230.15.176/tcp/8248/p2p/QmVjwdwBZvgUTS9fHiVt3qUR5zAfonmJyMGGLVx669dvVs`.
 
 The [SUSD Compose project](deploy/compose.susd.yaml) runs its own Fiber node, processor, settlement
 journal and [stock CDK mint](deploy/mintd.susd.toml). Set `SUSD_PUBLIC_IP` to the node's public IPv4
@@ -184,9 +196,11 @@ curl -fsS http://127.0.0.1:8086/v1/info | jq '.nuts["4"].methods, .nuts["5"].met
 VITE_SUSD_MINT_URL=http://127.0.0.1:8086 npm --prefix wallet run dev
 ```
 
-Set `VITE_SUSD_MINT_URL` only to the second Cashu issuer. The wallet accepts HTTPS or a loopback
-URL and keeps the selector hidden when unset. The SUSD processor requires the exact Pudge xUDT
-and 1,000,000 base units per ecash unit (0.01 SUSD). The example mint accepts quotes from 0.01
+Only the wallet at `https://fibernuts.xyz` with the default RUSD issuer enables
+`https://susd.fibernuts.xyz` automatically. Other deployments opt in with `VITE_SUSD_MINT_URL`
+set to a separate HTTPS or loopback Cashu issuer. An explicit empty value disables the selector.
+The SUSD processor requires the exact Pudge xUDT and 1,000,000 base units per ecash unit
+(0.01 SUSD). The example mint accepts quotes from 0.01
 through 5.00 SUSD. Mint metadata and the wallet's operator declaration cannot prove reserves.
 
 ## Money safety

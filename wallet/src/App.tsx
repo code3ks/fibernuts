@@ -21,7 +21,7 @@ import {
   createSettlementContext,
 } from "./domain/settlement-context";
 import { normalizeMintUrl, validatePaymentRequest, type DecodedPaymentRequest } from "./lib/payment-request";
-import { mintChoices } from "./lib/mint-profiles";
+import { mintChoices, PUBLIC_RUSD_MINT } from "./lib/mint-profiles";
 import {
   loadActiveMint,
   loadWalletSnapshot,
@@ -54,7 +54,7 @@ import { RequestScreen } from "./screens/RequestScreen";
 
 const DEFAULT_MINT =
   import.meta.env.VITE_MINT_URL ??
-  (window.location.port === "5174" ? window.location.origin : "https://mint.fibernuts.xyz");
+  (window.location.port === "5174" ? window.location.origin : PUBLIC_RUSD_MINT);
 const OPERATOR_SETTLEMENT = createOperatorSettlementDeclaration({
   mintUrl: DEFAULT_MINT,
   network: import.meta.env.VITE_NETWORK_LABEL,
@@ -62,7 +62,7 @@ const OPERATOR_SETTLEMENT = createOperatorSettlementDeclaration({
   assetHashType: import.meta.env.VITE_ASSET_HASH_TYPE,
   assetArgs: import.meta.env.VITE_ASSET_ARGS,
 });
-const MINTS = mintChoices(OPERATOR_SETTLEMENT, import.meta.env.VITE_SUSD_MINT_URL);
+const MINTS = mintChoices(OPERATOR_SETTLEMENT, import.meta.env.VITE_SUSD_MINT_URL, window.location.origin);
 
 function describe(reason: unknown): string {
   return safeErrorMessage(reason);
@@ -1027,7 +1027,11 @@ function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMin
   } else if (screen === "request") {
     content = <RequestScreen ticker={ticker} mintUrl={mintUrl} mintName={mintName} online={status === "online"} operations={orderedOperations} savedRequest={snapshot.openRequest} onSaveRequest={saveOpenRequest} onClearRequest={clearOpenRequest} onReceive={receiveToken} onDone={() => navigate("home")} />;
   } else if (screen === "add") {
-    content = <AddCashScreen ticker={ticker} mintName={mintName} online={status === "online"} operations={orderedOperations} onRequest={requestAdd} onRefresh={refreshAdd} onDone={() => navigate("home")} />;
+    content = <AddCashScreen
+      ticker={ticker} mintName={mintName} mintRange={profile?.mintRange} testHubUrl={choice?.testHubUrl}
+      online={status === "online"} operations={orderedOperations}
+      onRequest={requestAdd} onRefresh={refreshAdd} onDone={() => navigate("home")}
+    />;
   } else if (screen === "cashout") {
     content = <CashOutScreen balance={balance} ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} online={status === "online"} operations={orderedOperations} onQuote={quoteCashOut} onPrepare={prepareCashOut} onConfirm={confirmCashOut} onRefresh={refreshCashOut} onDone={() => navigate("home")} />;
   } else if (screen === "activity") {

@@ -1,14 +1,16 @@
-import { CheckCircle2, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import { CheckCircle2, ExternalLink, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 
 import { AmountInput, Button, Notice, ProgressSteps, QrPanel, QuickAmounts, StatusBadge } from "../components/Primitives";
 import { safeErrorMessage } from "../domain/errors";
 import type { AddCashOperation, WalletOperation } from "../domain/operations";
-import { fmt, parseAmount } from "../lib/wallet";
+import { fmt, parseAmount, type MintProfile } from "../lib/wallet";
 
 export function AddCashScreen({
   ticker,
   mintName,
+  mintRange,
+  testHubUrl,
   online,
   operations,
   onRequest,
@@ -17,6 +19,8 @@ export function AddCashScreen({
 }: {
   ticker: string;
   mintName: string;
+  mintRange?: MintProfile["mintRange"];
+  testHubUrl?: string;
   online: boolean;
   operations: WalletOperation[];
   onRequest: (amount: number) => Promise<AddCashOperation>;
@@ -24,7 +28,7 @@ export function AddCashScreen({
   onDone: () => void;
 }) {
   const quickAmounts = ticker === "SUSD" ? ["0.50", "1.00", "2.50", "5.00"] : ["5.00", "10.00", "25.00", "50.00"];
-  const [amount, setAmount] = useState(quickAmounts[1]);
+  const [amount, setAmount] = useState(testHubUrl ? "2.50" : quickAmounts[1]);
   const [operationId, setOperationId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,6 +93,19 @@ export function AddCashScreen({
           <div className="invoice-ticket__amount"><strong>{fmt(operation.amount)}</strong><span>{ticker}</span></div>
           {!settled && !failed ? <QrPanel value={operation.invoice} label="Fiber invoice" size={196} /> : null}
         </section>
+        {testHubUrl && operation.state === "awaiting_payment" ? (
+          <Notice
+            title="Need test SUSD?"
+            action={
+              <a className="button button--secondary" href={testHubUrl} target="_blank" rel="noopener noreferrer">
+                Open Sapa USD hub <ExternalLink size={16} aria-hidden="true" />
+              </a>
+            }
+          >
+            Copy the invoice into <strong>Test Receive</strong> on the hub. Choose <strong>Pay test invoice</strong> once,
+            then return here and select <strong>Check now</strong>.
+          </Notice>
+        ) : null}
         <ProgressSteps
           steps={[
             { label: "Invoice created", detail: `${mintName} created a Fiber invoice.`, state: "done" },
@@ -124,11 +141,17 @@ export function AddCashScreen({
     <form className="flow-column" onSubmit={(event) => void request(event)} noValidate>
       <div className="intro-copy">
         <h2>Turn a Fiber payment into ecash</h2>
-        <p>{mintName} issues fresh {ticker} proofs only after its Fiber invoice is paid.</p>
+        <p>{testHubUrl
+          ? "Pay with a Pudge SUSD wallet or use the Sapa USD test hub on the next screen. A direct channel to FiberNuts is optional."
+          : `${mintName} issues fresh ${ticker} proofs only after its Fiber invoice is paid.`}</p>
       </div>
       {!online ? <Notice tone="recoverable">The mint must be reachable to create an invoice.</Notice> : null}
-      <AmountInput id="add-amount" label="Amount to add" value={amount} unit={ticker} onChange={(value) => { setAmount(value); setError(null); }} error={error ?? undefined} disabled={busy} />
-      <QuickAmounts values={quickAmounts} onSelect={setAmount} />
+      <AmountInput
+        id="add-amount" label="Amount to add" value={amount} unit={ticker}
+        hint={mintRange ? `This mint accepts ${fmt(mintRange.min)} to ${fmt(mintRange.max)} ${ticker} per invoice.` : undefined}
+        onChange={(value) => { setAmount(value); setError(null); }} error={error ?? undefined} disabled={busy}
+      />
+      <QuickAmounts values={quickAmounts} onSelect={(value) => { setAmount(value); setError(null); }} />
       <Notice tone="neutral">The mint controls issuance and redemption. Its unit label is not independent proof of the backing asset or reserves.</Notice>
       <Button type="submit" icon={Plus} busy={busy} disabled={!online}>Create Fiber invoice</Button>
     </form>

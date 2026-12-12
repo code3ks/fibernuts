@@ -108,6 +108,7 @@ export interface MintProfile {
   supportedNuts: number[];
   unit: string;
   supportsFiberMint: boolean;
+  mintRange?: { min: number; max: number };
   supportsFiberMelt: boolean;
   supportsRestore: boolean;
   supportsReplaySafeMint: boolean;
@@ -253,10 +254,13 @@ export class FibernutsWallet {
 
   get profile(): MintProfile {
     const info = this.wallet.getMintInfo();
-    const supports = (entry: GetInfoResponse["nuts"]["4"] | GetInfoResponse["nuts"]["5"] | undefined) =>
-      Boolean(entry && !entry.disabled && Array.isArray(entry.methods) && entry.methods.some(
+    const fiberMethod = (entry: GetInfoResponse["nuts"]["4"] | GetInfoResponse["nuts"]["5"] | undefined) =>
+      entry && !entry.disabled && Array.isArray(entry.methods) ? entry.methods.find(
         (method) => method.method.toLowerCase() === METHOD && method.unit.toLowerCase() === this.unit.toLowerCase(),
-      ));
+      ) : undefined;
+    const mint = fiberMethod(info.nuts["4"]);
+    const min = Math.max(1, Number(mint?.min_amount ?? 1));
+    const max = Number(mint?.max_amount);
     const cachedEndpoints = info.nuts["19"]?.cached_endpoints ?? [];
     const caches = (path: string) => cachedEndpoints.some(
       (endpoint) => endpoint.method === "POST" && endpoint.path.replace(/\/$/, "") === path,
@@ -272,8 +276,9 @@ export class FibernutsWallet {
         .filter(Number.isFinite)
         .sort((a, b) => a - b),
       unit: this.unit,
-      supportsFiberMint: supports(info.nuts["4"]),
-      supportsFiberMelt: supports(info.nuts["5"]),
+      supportsFiberMint: Boolean(mint),
+      mintRange: Number.isSafeInteger(min) && Number.isSafeInteger(max) && max >= min ? { min, max } : undefined,
+      supportsFiberMelt: Boolean(fiberMethod(info.nuts["5"])),
       supportsRestore: info.nuts["9"]?.supported === true,
       supportsReplaySafeMint: caches(`/v1/mint/${METHOD}`),
       supportsReplaySafeSwap: caches("/v1/swap"),
@@ -345,6 +350,10 @@ export class FibernutsWallet {
 
   private async createMintQuote(amount: number, pubkey?: string): Promise<MintQuote> {
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("Add-cash amount must be a positive integer.");
+    const range = this.profile.mintRange;
+    if (range && (amount < range.min || amount > range.max)) {
+      throw new Error(`Enter an amount from ${fmt(range.min)} to ${fmt(range.max)} ${this.ticker}.`);
+    }
     const quote = await this.wallet.createMintQuote<MintQuote>(METHOD, {
       amount,
       unit: this.unit,

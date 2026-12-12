@@ -1,7 +1,7 @@
 {
   "name": "FiberNuts",
   "short_name": "FiberNuts",
-  "description": "A Cashu wallet for RUSD bearer payments, with mint funding and redemption settled through CKB's Fiber Network.",
+  "description": "A Cashu wallet for RUSD and optional SUSD on CKB testnet. Add cash and cash out through Fiber.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
