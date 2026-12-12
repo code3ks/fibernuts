@@ -1,0 +1,37 @@
+# Import only into the dedicated SUSD mint database. Compose publishes HTTP on host loopback.
+[info]
+url = "http://127.0.0.1:8086"
+listen_host = "0.0.0.0"
+listen_port = 8086
+mnemonic = "file:/run/secrets/susd_mnemonic"
+
+[info.quote_ttl]
+mint_ttl = 600
+melt_ttl = 120
+
+[info.http_cache]
+backend = "memory"
+ttl = 60
+tti = 60
+
+[mint_info]
+name = "FiberNuts SUSD"
+description = "Experimental Sapa USD ecash on Pudge testnet. No mainnet value."
+
+[database]
+engine = "sqlite"
+
+[payment_backend]
+backend = "grpcprocessor"
+unit = "susd"
+# 0.01 to 5.00 SUSD per quote. The operator must provide liquidity separately.
+min_mint = 1
+max_mint = 500
+min_melt = 1
+max_melt = 500
+
+[grpc_processor]
+address = "127.0.0.1"
+port = 50051
+allow_insecure = true
+supported_units = ["susd"]

@@ -42,6 +42,21 @@ const PACKED_RUSD_SCRIPT: &str = concat!(
     "878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"
 );
 
+const PACKED_SUSD_SCRIPT: &str = concat!(
+    "0x59000000100000003000000031000000",
+    "25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb",
+    "0124000000",
+    "6ff0537e5c2510e58ecf8c82766d42e8ff281c993a90189b85178ba6ee19cdc000000000"
+);
+
+fn susd_invoice() -> CkbInvoice {
+    invoice_with(
+        cdk_fiber::wire::Currency::Fibt,
+        Some(AMOUNT_BASE),
+        vec![serde_json::json!({ "udt_script": PACKED_SUSD_SCRIPT })],
+    )
+}
+
 /// The invoice amount used throughout: 100 ecash units == 1.00 RUSD.
 const AMOUNT_ECASH: u64 = 100;
 const AMOUNT_BASE: u128 = AMOUNT_ECASH as u128 * SCALE as u128;
@@ -99,6 +114,7 @@ fn payment_with_preimage(status: PaymentStatus, fee: u128) -> PaymentResult {
 
 #[derive(Default)]
 struct Script {
+    created_invoice: Option<CkbInvoice>,
     invoice_status: Option<CkbInvoiceStatus>,
     invoice_result: Option<GetInvoiceResult>,
     invoice_error: bool,
@@ -147,7 +163,13 @@ impl FiberRpc for MockNode {
         self.recorded.lock().await.new_invoices.push(params.clone());
         Ok(InvoiceResult {
             invoice_address: INVOICE.to_string(),
-            invoice: invoice(Some(params.amount)),
+            invoice: self
+                .script
+                .lock()
+                .await
+                .created_invoice
+                .clone()
+                .unwrap_or_else(|| invoice(Some(params.amount))),
         })
     }
 
@@ -476,6 +498,135 @@ async fn settings_advertise_the_fiber_method_and_the_configured_unit() {
     assert!(settings.custom.contains_key("fiber"));
     assert!(settings.bolt11.is_none());
     assert!(settings.onchain.is_none());
+}
+
+#[tokio::test]
+async fn susd_issues_only_for_the_complete_pudge_script() {
+    let config = FiberConfig::susd_testnet();
+    let node = MockNode::new(Script {
+        created_invoice: Some(susd_invoice()),
+        invoice_result: Some(GetInvoiceResult {
+            invoice: susd_invoice(),
+            status: CkbInvoiceStatus::Paid,
+        }),
+        ..Script::default()
+    });
+    let (backend, node) = backend_with_config(
+        node,
+        Arc::new(SettlementJournal::in_memory().unwrap()),
+        config.clone(),
+    );
+    assert_eq!(backend.get_settings().await.unwrap().unit, "susd");
+    assert!(backend
+        .create_incoming_payment_request(incoming(100, rusd()))
+        .await
+        .is_err());
+    backend
+        .create_incoming_payment_request(incoming(100, config.unit.clone()))
+        .await
+        .unwrap();
+    let recorded = node.recorded.lock().await;
+    assert_eq!(recorded.new_invoices.len(), 1);
+    let params = &recorded.new_invoices[0];
+    assert_eq!(params.currency, cdk_fiber::wire::Currency::Fibt);
+    assert_eq!(params.amount, 100_000_000);
+    assert_eq!(params.udt_type_script, config.udt_type_script);
+    drop(recorded);
+    let paid = backend
+        .check_incoming_payment_status(&hash_id())
+        .await
+        .unwrap();
+    assert_eq!(paid[0].payment_amount, Amount::new(100, config.unit));
+}
+
+#[tokio::test]
+async fn susd_only_quotes_the_exact_asset_and_never_probes_rusd() {
+    let config = FiberConfig::susd_testnet();
+    let (backend, node) = backend_with_config(
+        MockNode::new(Script::default()),
+        Arc::new(SettlementJournal::in_memory().unwrap()),
+        config.clone(),
+    );
+    // The node defaults to returning RUSD for both invoice calls.
+    assert!(backend
+        .create_incoming_payment_request(incoming(100, config.unit.clone()))
+        .await
+        .is_err());
+    assert!(backend
+        .get_payment_quote(&config.unit, outgoing(None))
+        .await
+        .is_err());
+    let mut different_flags = susd_invoice();
+    different_flags.data.attrs = vec![serde_json::json!({
+        "udt_script": format!("{}01", &PACKED_SUSD_SCRIPT[..PACKED_SUSD_SCRIPT.len() - 2])
+    })];
+    node.script.lock().await.parsed_invoice = Some(different_flags);
+    assert!(backend
+        .make_payment(&config.unit, outgoing(None))
+        .await
+        .is_err());
+    assert!(node.recorded.lock().await.sends.is_empty());
+    node.script.lock().await.parsed_invoice = Some(susd_invoice());
+    let quote = backend
+        .get_payment_quote(&config.unit, outgoing(None))
+        .await
+        .unwrap();
+    assert_eq!(quote.amount, Amount::new(100, config.unit));
+    assert_eq!(node.recorded.lock().await.sends[0].dry_run, Some(true));
+}
+
+#[tokio::test]
+async fn rusd_rejects_susd_invoices_and_never_shares_a_journal() {
+    let journal = Arc::new(SettlementJournal::in_memory().unwrap());
+    let node = MockNode::new(Script {
+        parsed_invoice: Some(susd_invoice()),
+        ..Script::default()
+    });
+    let (backend, node) = backend_with_journal(node, journal.clone());
+    assert!(backend
+        .get_payment_quote(&rusd(), outgoing(None))
+        .await
+        .is_err());
+    assert!(node.recorded.lock().await.sends.is_empty());
+    assert!(FiberBackend::new(node, FiberConfig::susd_testnet(), journal).is_err());
+}
+
+#[test]
+fn susd_rejects_a_mislabeled_script_network_or_scale_at_startup() {
+    let susd = FiberConfig::susd_testnet();
+    for invalid in [
+        FiberConfig {
+            unit: rusd(),
+            ..susd.clone()
+        },
+        FiberConfig {
+            udt_type_script: None,
+            ..susd.clone()
+        },
+        FiberConfig {
+            udt_type_script: config().udt_type_script,
+            ..susd.clone()
+        },
+        FiberConfig {
+            currency: cdk_fiber::wire::Currency::Fibb,
+            ..susd.clone()
+        },
+        FiberConfig {
+            currency: cdk_fiber::wire::Currency::Fibd,
+            ..susd.clone()
+        },
+        FiberConfig {
+            unit_scale: 100,
+            ..susd
+        },
+    ] {
+        let result = FiberBackend::new(
+            MockNode::new(Script::default()),
+            invalid,
+            Arc::new(SettlementJournal::in_memory().unwrap()),
+        );
+        assert!(matches!(result, Err(Error::InvalidConfiguration { .. })));
+    }
 }
 
 #[tokio::test]

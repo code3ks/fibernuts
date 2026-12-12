@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use cdk_common::payment::MintPayment;
 use cdk_common::CurrencyUnit;
-use cdk_fiber::config::rusd_testnet_script;
 use cdk_fiber::wire::{Currency, Script};
 use cdk_fiber::{FiberBackend, FiberConfig, SettlementJournal};
 use cdk_payment_processor::PaymentProcessorServer;
@@ -43,9 +42,8 @@ fn currency_from(raw: &str) -> Result<Currency> {
     }
 }
 
-/// The UDT invoices are denominated in. Unset falls back to RUSD on testnet; `native` settles in
-/// CKB instead.
-fn udt_script() -> Result<Option<Script>> {
+/// A complete override takes precedence over the selected testnet profile.
+fn udt_script(default: Option<Script>) -> Result<Option<Script>> {
     match std::env::var("FIBERNUTS_UDT_CODE_HASH") {
         Ok(code_hash) if code_hash.eq_ignore_ascii_case("native") => Ok(None),
         Ok(code_hash) => Ok(Some(Script {
@@ -54,7 +52,15 @@ fn udt_script() -> Result<Option<Script>> {
             args: std::env::var("FIBERNUTS_UDT_ARGS")
                 .context("FIBERNUTS_UDT_ARGS is required alongside FIBERNUTS_UDT_CODE_HASH")?,
         })),
-        Err(_) => Ok(Some(rusd_testnet_script())),
+        Err(std::env::VarError::NotPresent) => {
+            anyhow::ensure!(
+                std::env::var_os("FIBERNUTS_UDT_ARGS").is_none()
+                    && std::env::var_os("FIBERNUTS_UDT_HASH_TYPE").is_none(),
+                "a custom UDT requires FIBERNUTS_UDT_CODE_HASH and FIBERNUTS_UDT_ARGS"
+            );
+            Ok(default)
+        }
+        Err(error) => Err(error).context("invalid FIBERNUTS_UDT_CODE_HASH"),
     }
 }
 
@@ -65,12 +71,16 @@ fn load_config() -> Result<FiberConfig> {
         "FIBERNUTS_UNIT must use its canonical lowercase spelling without surrounding whitespace"
     );
 
+    let profile = match unit.as_str() {
+        "susd" => FiberConfig::susd_testnet(),
+        _ => FiberConfig::rusd_testnet(),
+    };
     Ok(FiberConfig {
-        mint_url: env_or("FIBERNUTS_MINT_URL", "http://127.0.0.1:8085"),
+        mint_url: env_or("FIBERNUTS_MINT_URL", &profile.mint_url),
         unit: CurrencyUnit::custom(unit),
         currency: currency_from(&env_or("FIBERNUTS_NETWORK", "testnet"))?,
-        udt_type_script: udt_script()?,
-        unit_scale: env_parse("FIBERNUTS_UNIT_SCALE", 1_000_000u64)?,
+        udt_type_script: udt_script(profile.udt_type_script)?,
+        unit_scale: env_parse("FIBERNUTS_UNIT_SCALE", profile.unit_scale)?,
         invoice_expiry: Duration::from_secs(env_parse("FIBERNUTS_INVOICE_EXPIRY_SECS", 3600u64)?),
         fee_percent: env_parse("FIBERNUTS_FEE_PERCENT", 1u8)?,
         min_fee_reserve: env_parse("FIBERNUTS_MIN_FEE_RESERVE", 1u64)?,

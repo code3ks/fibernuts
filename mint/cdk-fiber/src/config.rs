@@ -16,6 +16,15 @@ pub fn rusd_testnet_script() -> Script {
     }
 }
 
+/// Sapa USD on Pudge. The xUDT flags are part of the 36-byte arguments.
+pub fn susd_testnet_script() -> Script {
+    Script {
+        code_hash: "0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb".into(),
+        hash_type: "type".into(),
+        args: "0x6ff0537e5c2510e58ecf8c82766d42e8ff281c993a90189b85178ba6ee19cdc000000000".into(),
+    }
+}
+
 /// How the backend talks to its Fiber node and prices what it settles.
 #[derive(Clone)]
 pub struct FiberConfig {
@@ -33,7 +42,7 @@ pub struct FiberConfig {
     /// The UDT to denominate invoices in. `None` settles in native CKB.
     pub udt_type_script: Option<Script>,
 
-    /// Base units per ecash unit. For RUSD (8 decimals) at cent granularity this is `1_000_000`.
+    /// Base units per ecash unit. RUSD and SUSD both use `1_000_000` at cent granularity.
     pub unit_scale: u64,
 
     /// How long a mint invoice stays payable.
@@ -98,6 +107,16 @@ impl fmt::Debug for FiberConfig {
 }
 
 impl FiberConfig {
+    /// A separate Sapa USD mint on Pudge testnet, with one ecash unit per SUSD cent.
+    pub fn susd_testnet() -> Self {
+        Self {
+            mint_url: "http://127.0.0.1:8086".into(),
+            unit: CurrencyUnit::custom("susd"),
+            udt_type_script: Some(susd_testnet_script()),
+            ..Self::rusd_testnet()
+        }
+    }
+
     /// The defaults fibernuts ships: RUSD on testnet, one ecash unit per RUSD cent.
     pub fn rusd_testnet() -> Self {
         Self {

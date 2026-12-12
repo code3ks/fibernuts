@@ -378,15 +378,7 @@ impl FiberBackend {
         let invoice_asset = invoice.data.udt_type_script()?;
         let asset_matches = match (&invoice_asset, &config.udt_type_script) {
             (None, None) => true,
-            (Some(invoice), Some(configured)) => {
-                invoice
-                    .code_hash
-                    .eq_ignore_ascii_case(&configured.code_hash)
-                    && invoice
-                        .hash_type
-                        .eq_ignore_ascii_case(&configured.hash_type)
-                    && invoice.args.eq_ignore_ascii_case(&configured.args)
-            }
+            (Some(invoice), Some(configured)) => invoice.matches(configured),
             _ => false,
         };
         if !asset_matches {
@@ -1119,6 +1111,30 @@ impl FiberBackend {
 }
 
 fn validate_config(config: &FiberConfig) -> Result<(), Error> {
+    // Check both directions before binding the journal or accepting any payment requests.
+    let susd_unit = config.unit.to_string() == "susd";
+    let susd_asset = config
+        .udt_type_script
+        .as_ref()
+        .is_some_and(|script| script.matches(&config::susd_testnet_script()));
+    if susd_unit != susd_asset {
+        return Err(Error::InvalidConfiguration {
+            field: "udt_type_script",
+            reason: "the susd unit and the full Sapa USD testnet script must be used together",
+        });
+    }
+    if susd_unit && config.currency != wire::Currency::Fibt {
+        return Err(Error::InvalidConfiguration {
+            field: "currency",
+            reason: "Sapa USD requires Pudge testnet",
+        });
+    }
+    if susd_unit && config.unit_scale != 1_000_000 {
+        return Err(Error::InvalidConfiguration {
+            field: "unit_scale",
+            reason: "one SUSD ecash unit must equal 1000000 base units",
+        });
+    }
     let positive_durations = [
         ("poll_interval", config.poll_interval),
         ("rpc_connect_timeout", config.rpc_connect_timeout),
