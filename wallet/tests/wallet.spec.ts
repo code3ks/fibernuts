@@ -117,7 +117,7 @@ async function mockCompatibleMint(
           description: "Synthetic browser-test mint",
           contact: [],
           nuts: {
-            "4": { methods: [{ method: "fiber", unit, min_amount: 1, max_amount: 500000 }], disabled: false },
+            "4": { methods: [{ method: "fiber", unit, min_amount: 1, max_amount: unit === "susd" ? 500 : 500000 }], disabled: false },
             "5": { methods: [{ method: "fiber", unit, min_amount: 1, max_amount: 500000 }], disabled: false },
             "7": { supported: true },
             "9": { supported: true },
@@ -891,6 +891,26 @@ test.describe("optional SUSD mint", () => {
   const choose = (page: Page, name: "RUSD" | "SUSD") =>
     page.getByRole("group", { name: "Choose a mint" }).getByRole("button", { name: new RegExp(name) });
 
+  test("respects the selected mint's add-cash range before asking for an invoice", async ({ page }) => {
+    await mockIssuers(page);
+    let quotes = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/mint/quote/fiber")) quotes++;
+    });
+    await page.goto("/");
+    await choose(page, "SUSD").click();
+    await page.getByRole("button", { name: "Add cash" }).click();
+    await expect(page.getByText("This mint accepts 0.01 to 5.00 SUSD per invoice.")).toBeVisible();
+    await page.getByLabel("Amount to add").fill("5.01");
+    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await expect(page.getByText("Enter an amount from 0.01 to 5.00 SUSD.")).toBeVisible();
+    expect(quotes).toBe(0);
+    await page.getByRole("button", { name: "1.00", exact: true }).click();
+    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await expect(page.getByText("Pay from a Fiber wallet")).toBeVisible();
+    expect(quotes).toBe(1);
+  });
+
   for (const viewport of viewports) {
     test(`keyboard switching keeps the issuer and script visible on ${viewport.name}`, async ({ page }, testInfo) => {
       await page.setViewportSize(viewport);
@@ -937,6 +957,7 @@ test.describe("optional SUSD mint", () => {
       await page.getByRole("button", { name: "Add cash" }).click();
       await page.getByRole("button", { name: "Create Fiber invoice" }).click();
       await expect(page.getByText("Pay from a Fiber wallet")).toBeVisible();
+      await expect(page.getByRole("link", { name: "Open Sapa USD hub" })).toHaveCount(0);
       if (unit === "SUSD") {
         await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
         await choose(page, "RUSD").click();

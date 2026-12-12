@@ -212,7 +212,7 @@ export function CashOutScreen({
       <div className="intro-copy">
         <Landmark size={29} aria-hidden="true" />
         <h2>Pay an external Fiber invoice</h2>
-        <p>The active mint pays the invoice and consumes your ecash. An invoice from this same mint cannot be paid here.</p>
+        <p>Use an invoice for {ticker} from the receiving Fiber wallet. This mint cannot pay its own invoices. Leave room in your balance for the fee reserve.</p>
       </div>
       <QrScanner label="Scan an external Fiber invoice" onResult={(value) => { setInvoice(value); setError(null); }} />
       <div className="or-divider"><span>or paste</span></div>
