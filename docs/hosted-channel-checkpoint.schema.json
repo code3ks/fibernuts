@@ -4,9 +4,13 @@
   "description": "Client-side index of durable evidence for one testnet opening. The referenced signer and wallet records remain private.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "operation", "profile", "tenant", "stage"],
+  "required": ["version", "revision", "operation", "profile", "tenant", "stage"],
   "properties": {
     "version": { "const": 1 },
+    "revision": {
+      "description": "Monotonic local compare-and-swap revision for this operation, independent of SDK signer revisions.",
+      "type": "integer", "minimum": 0, "maximum": 9007199254740991
+    },
     "operation": { "type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32 },
     "profile": {
       "description": "Immutable local profile identifier, binding both service origins, Public T, the genesis hash and the exact RUSD script.",
@@ -17,7 +21,7 @@
       "enum": [
         "Unregistered", "CredentialIssued", "SignerRestored", "FundingReview",
         "ProposalVerified", "AwaitingWalletSignature", "FundingDispatchRecorded",
-        "FundingSubmitted", "ChannelReady", "Closing", "Closed"
+        "FundingSubmitted", "ChannelPending", "ChannelReady", "Closing", "Closed"
       ]
     },
     "binding": {
@@ -30,43 +34,66 @@
       }
     },
     "problem": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "reason"],
-          "properties": {
-            "status": { "const": "Recoverable" },
-            "reason": {
-              "enum": ["AuthExpired", "ScopeMismatch", "UnknownData", "SignerUnavailable",
-                "SignerConflict", "StorageFailure", "UnknownOutcome", "ChainConflict", "ProtectionUnavailable"]
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "reason"],
-          "properties": {
-            "status": { "const": "Failed" },
-            "reason": { "enum": ["UserDeclined", "OpeningRejected"] }
-          }
-        }
-      ]
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["Recoverable", "Failed"] },
+        "reason": { "type": "string" }
+      }
     }
   },
   "$defs": {
     "hash": { "type": "string", "pattern": "^0x[0-9a-f]{64}$", "maxLength": 66 }
   },
-  "allOf": [
-    {
-      "if": { "properties": { "stage": { "enum": ["Unregistered", "CredentialIssued", "SignerRestored", "FundingReview"] } } },
-      "then": { "not": { "required": ["binding"] } },
-      "else": { "required": ["binding"] }
-    },
-    {
-      "if": { "properties": { "stage": { "enum": ["FundingDispatchRecorded", "FundingSubmitted", "ChannelReady", "Closing", "Closed"] } } },
-      "then": { "properties": { "problem": { "properties": { "status": { "const": "Recoverable" } } } } }
+  "if": {
+    "properties": { "stage": { "enum": ["Unregistered", "CredentialIssued", "SignerRestored", "FundingReview"] } }
+  },
+  "then": { "properties": { "binding": false } },
+  "else": { "properties": { "binding": true }, "required": ["binding"] },
+  "dependentSchemas": {
+    "problem": {
+      "oneOf": [
+        {
+          "properties": {
+            "stage": { "not": { "const": "Closed" } },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Recoverable" },
+                "reason": {
+                  "enum": ["AuthExpired", "ScopeMismatch", "UnknownData", "SignerUnavailable",
+                    "SignerConflict", "StorageFailure", "UnknownOutcome", "ChainConflict", "ProtectionUnavailable"]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "stage": { "enum": ["FundingReview", "ProposalVerified", "AwaitingWalletSignature"] },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Failed" },
+                "reason": { "enum": ["UserDeclined", "OpeningRejected"] }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "stage": { "enum": ["FundingDispatchRecorded", "FundingSubmitted"] },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Failed" },
+                "reason": { "const": "FundingAborted" }
+              }
+            }
+          }
+        }
+      ]
     }
-  ]
+  }
 }
