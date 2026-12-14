@@ -1,5 +1,5 @@
 import init, { transition } from "../../signer/target/browser/fibernuts_signer.js";
-import { check, hex, randomId, sha256, SignerError, utf8, type HostedProfile } from "./profile";
+import { check, hex, randomId, sha256, SignerError, utf8, type HostedProfile, type PublicIdentity } from "./profile";
 
 interface Cursor {
   head: string | null;
@@ -26,10 +26,32 @@ interface Stored extends RecordHeader {
   ciphertext: ArrayBuffer;
 }
 
+const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
 function aad(d: Device, h: RecordHeader) {
+  // JSON arrays encode absent fields and non-finite numbers as null, a valid initial cursor.
+  check(Number.isSafeInteger(h.revision) && h.revision > 0 && digest(h.tag) &&
+    (h.head === null || digest(h.head)) && (h.pending === null || (digest(h.pending) && h.pending !== h.head)) &&
+    (h.checkedAt === null || (h.pending === null && Number.isSafeInteger(h.checkedAt) && h.checkedAt > 0)),
+    "SignerConflict");
   return utf8.encode(JSON.stringify([
     "fiber-signer-v1", d.id, d.context, d.publicKey, h.revision, h.tag, h.head, h.pending, h.checkedAt,
   ]));
+}
+
+async function verifyDevice({ seal, signer, publicKey }: Device) {
+  check(seal instanceof CryptoKey && !seal.extractable && seal.algorithm.name === "AES-GCM" &&
+    (seal.algorithm as AesKeyAlgorithm).length === 256 && seal.usages.includes("encrypt") && seal.usages.includes("decrypt") &&
+    signer instanceof CryptoKey && !signer.extractable && signer.type === "private" &&
+    signer.algorithm.name === "ECDSA" && (signer.algorithm as EcKeyAlgorithm).namedCurve === "P-256" &&
+    signer.usages.includes("sign") && typeof publicKey === "string" && /^04[0-9a-f]{128}$/.test(publicKey), "SignerConflict");
+  // IDB clones CryptoKeys separately from the authenticated public identity.
+  const bytes = Uint8Array.from(publicKey.match(/../g)!, pair => parseInt(pair, 16));
+  const expected = await crypto.subtle.importKey("raw", bytes, signer.algorithm, false, ["verify"]);
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const algorithm = { name: "ECDSA", hash: "SHA-256" };
+  const signature = await crypto.subtle.sign(algorithm, signer, challenge);
+  check(await crypto.subtle.verify(algorithm, expected, signature, challenge), "SignerConflict");
 }
 
 function database(): Promise<IDBDatabase> {
@@ -89,28 +111,31 @@ export class Vault {
     private readonly release: () => void, private current?: Stored,
   ) {}
 
-  static async open(profile: HostedProfile, existing?: string): Promise<Vault> {
-    check(window.isSecureContext && navigator.locks && indexedDB && crypto.subtle, "StorageFailure");
-    const context = await sha256(JSON.stringify(profile));
-    const release = await acquire(context);
+  static async open(profile: HostedProfile, existing?: string) {
+    let release: (() => void) | undefined;
     let db: IDBDatabase | undefined;
     try {
+      check(window.isSecureContext && navigator.locks && indexedDB && crypto.subtle, "StorageFailure");
+      const context = await sha256(JSON.stringify(profile));
+      release = await acquire(context);
       await init();
       db = await database();
       const current = await access(db, context);
       if (existing !== undefined) {
-        check(current && current.device.id === existing && current.device.context === context, "SignerConflict");
-        check(!current.device.seal.extractable && !current.device.signer.extractable, "SignerConflict");
+        check(current && digest(existing) && current.device?.id === existing && current.device.context === context, "SignerConflict");
+        await verifyDevice(current.device);
       } else {
-        check(!current, "SignerConflict");
+        check(current === undefined, "SignerConflict");
       }
       const device = current?.device ?? await newDevice(context);
       const vault = new Vault(device, profile.node, db, release, current);
-      if (!current) await vault.step({ type: "create" }, { head: null, pending: null, checkedAt: null });
-      return vault;
+      const identity = current
+        ? await vault.step<PublicIdentity>({ type: "inspect" })
+        : await vault.step<PublicIdentity>({ type: "create" }, { head: null, pending: null, checkedAt: null });
+      return { vault, identity };
     } catch (error) {
       db?.close();
-      release();
+      release?.();
       throw error instanceof SignerError ? error : new SignerError("StorageFailure");
     }
   }
@@ -134,13 +159,17 @@ export class Vault {
     try {
       if (old) {
         const latest = await access(this.db, device.context);
-        check(latest && latest.tag === old.tag && latest.revision === old.revision, "SignerConflict");
+        check(latest && latest.tag === old.tag && latest.revision === old.revision &&
+          latest.device?.id === device.id && latest.device.context === device.context &&
+          latest.device.publicKey === device.publicKey && latest.iv instanceof Uint8Array && latest.iv.length === 12 &&
+          latest.ciphertext instanceof ArrayBuffer, "SignerConflict");
         plain = new Uint8Array(await crypto.subtle.decrypt(
           { name: "AES-GCM", iv: latest.iv, additionalData: aad(device, latest) }, device.seal, latest.ciphertext,
         ));
       }
       result = await transition(plain ?? new Uint8Array(), device.context, this.node,
         JSON.stringify(command), BigInt(Date.now()));
+      const reply = JSON.parse(result.take_reply()) as T;
       if (update) {
         const header: RecordHeader = {
           head: old?.head ?? null, pending: old?.pending ?? null, checkedAt: old?.checkedAt ?? null, ...update,
@@ -163,7 +192,7 @@ export class Vault {
       } else {
         check(["inspect", "access", "channels"].includes(command.type), "SignerConflict");
       }
-      return JSON.parse(result.take_reply()) as T;
+      return reply;
     } catch (error) {
       if (error instanceof SignerError) throw error;
       if (error === "Credential expired") throw new SignerError("AuthExpired");

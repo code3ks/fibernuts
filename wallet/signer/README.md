@@ -51,14 +51,16 @@ It checks for zero open and pending channels and removes the disposable installa
    credential only on loopback. The browser checks tenant, root, invoice key continuity
    and expiry before saving access. If the reply is lost, call `register()` again with
    the same signer. Each attempt gets a fresh request ID. Use `needsRenewal()` to renew
-   before expiry.
+   before expiry. An `AuthExpired` session may register again. A signed-out session
+   waits for explicit sign-in.
 4. After reload, use `HostedSigner.restore(profile, profileId)` and `resume()`.
    Both renewal and resume query the tenant's channel inventory and poll channel and
    watchtower signing status for every binding. Unknown channels, inconsistent evidence
    and unresolved signatures block new work. `SignerReady` describes the signer alone.
-5. `logout()` aborts pending network work and clears local access. `close()` releases
-   writer ownership. Both invalidate review tickets. Neither operation revokes an
-   already issued Fiber token or deletes recovery material.
+5. `logout()` aborts pending network work and clears local access. Any outstanding
+   cursor check waits for an explicit `register()`. `close()` releases writer ownership.
+   Both invalidate review tickets. Neither operation revokes an already issued Fiber
+   token or deletes recovery material.
 
 The private [gateway](../../deploy/lsp/tenant-gateway.mjs) binds to loopback at the
 approved HTTPS port and expects the RC2 RPC and [identity service](../../deploy/lsp/README.md)
@@ -66,11 +68,15 @@ in the same network namespace. Keep `PROVIDER_DIR` outside the checkout, mode 07
 Provide the reviewed `approval.json`, exact `wallet-origin`, `tls.crt`, `tls.key` and a
 short-lived operator `registration.token` with Fiber's `write("lsp")` permission. Run
 `node deploy/lsp/tenant-gateway.mjs enroll` once, then use the `serve` subcommand.
-The service requires its original SQLite file and matching approval on restart.
+The service requires its original SQLite file and matching approval on restart. On first
+open, a ledger from the earlier private gateway gains a nullable `bearer_expires` column.
+The existing device, cursor, replay history, hold and opening reservation remain intact.
+The device must register again because the old ledger did not store credential expiry.
 
 For suspected token theft, use the `suspend` subcommand and revoke the tenant token epoch
-at Fiber. An upstream tenant authentication rejection also suspends this device. Verify
-ownership and current storage before using `reapprove`, then obtain a fresh proof.
+at Fiber. If Fiber rejects an unexpired tenant credential, the gateway suspends the
+device and the browser reports `ReapprovalRequired`. Normal expiry permits renewal.
+Verify ownership and current storage before using `reapprove`, then obtain a fresh proof.
 Reapproval retains the original device, replay cursor and pending opening. A compromised
 root, device or untrusted snapshot requires separate recovery. Keep the hold in place.
 
@@ -79,19 +85,23 @@ root, device or untrusted snapshot requires separate recovery. Keep the hold in 
 - The browser uses HTTPS polling with a short-lived [ES256 JWS](https://www.rfc-editor.org/rfc/rfc7518#section-3.4)
   signed by the enrolled device. It covers the full method and parameters, scope, previous
   cursor, request ID, times and tenant token digest when present. The gateway verifies and
-  records the request before RPC dispatch. Fiber receives only its declared parameters.
+  records the request before RPC dispatch. A delayed reply cannot reserve opening material
+  after the signed deadline or a suspension. Fiber receives only its declared parameters.
   The tenant Biscuit travels in the authorization header. Registration uses the SDK's
   separate secp256k1 proof and can run without an existing token.
 - A Web Lock serializes one origin. A strict IndexedDB transaction compares the previous
   revision and random tag, then commits the entire AES-GCM snapshot, including opaque SDK
   records, registration attempt, nonce pool, authorization and replay cursor. Only then
-  may the vault release output. The provider recognizes only the last local cursor or
+  may the vault release output. Restore validates the cursor and proves that the device
+  key matches the enrolled public key. The provider recognizes only the last local cursor or
   its recorded in-flight successor after a lost response.
 - `prepareOpening(intent)` locks one operation, peer, amount in RUSD base units, asset,
   tenant, chain and expiry to the allocated V2 material. The provider records an intent
   and material fingerprint. This operation cannot request funding or open a channel.
 - `reviewOpening(channel)` and `confirmOpening(ticket)` require an independently verified
-  local funding binding. The SDK checks the two initial commitments in manual mode.
+  local funding binding. Both channel listings must agree on the opening. For the RC2
+  external funder, complete the incoming commitment first. Signing the peer's commitment
+  requires the SDK's verified local exit and a matching transaction hash in the listing.
   Confirmation rechecks the request and persists the exact response before another
   authenticated poll. An identical outstanding request can reuse the saved response.
   A changed request, elapsed authorization or missing acknowledgement blocks progress.

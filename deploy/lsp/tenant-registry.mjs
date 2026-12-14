@@ -126,7 +126,7 @@ export function enroll(path, approval) {
   try {
     db.exec(`CREATE TABLE device (
       id INTEGER PRIMARY KEY CHECK(id=1), approval TEXT NOT NULL, head TEXT, bearer TEXT, opening TEXT,
-      suspended INTEGER NOT NULL DEFAULT 0, enabled_at INTEGER NOT NULL DEFAULT 0
+      suspended INTEGER NOT NULL DEFAULT 0, enabled_at INTEGER NOT NULL DEFAULT 0, bearer_expires INTEGER
     ) STRICT;
     CREATE TABLE requests (id TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;`);
     db.prepare("INSERT INTO device(id, approval) VALUES(1, ?)").run(JSON.stringify(approval));
@@ -141,6 +141,12 @@ function openLedger(path, approval) {
   try {
     db.exec("PRAGMA synchronous = FULL");
     requireThat(equal(approval, JSON.parse(db.prepare("SELECT approval FROM device WHERE id=1").get().approval)));
+    // Older private ledgers have no reliable expiry. Preserve their cursor,
+    // suspension and reservation, and require a fresh proof for access.
+    const fields = db.prepare("PRAGMA table_info(device)").all().map(column => column.name);
+    const original = ["id", "approval", "head", "bearer", "opening", "suspended", "enabled_at"];
+    if (equal(fields, original)) db.exec("ALTER TABLE device ADD COLUMN bearer_expires INTEGER");
+    else requireThat(equal(fields, [...original, "bearer_expires"]), 503);
     return db;
   } catch (error) {
     db.close();
@@ -154,7 +160,10 @@ export function setSuspended(path, approval, suspended) {
   requireThat(typeof suspended === "boolean");
   const db = openLedger(path, approval);
   try {
-    const update = db.prepare("UPDATE device SET bearer=NULL, suspended=?, enabled_at=? WHERE id=1 AND suspended!=?");
+    // A suspend/reapprove cycle must fence old callbacks even within one clock tick.
+    const update = db.prepare(`UPDATE device SET bearer=NULL, bearer_expires=NULL, suspended=?,
+      enabled_at=CASE WHEN suspended=1 THEN max(enabled_at+1, ?) ELSE enabled_at END
+      WHERE id=1 AND suspended!=?`);
     requireThat(update.run(Number(suspended), Date.now(), Number(suspended)).changes === 1, 409);
   } finally {
     db.close();
@@ -169,8 +178,12 @@ export function registry(path, expected, rpc) {
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
   const prune = db.prepare("DELETE FROM requests WHERE expires <= ?");
   const advance = db.prepare("UPDATE device SET head=? WHERE id=1 AND head IS ?");
-  const rotate = db.prepare("UPDATE device SET bearer=? WHERE id=1 AND head=? AND suspended=0 AND enabled_at=?");
-  const reserve = db.prepare("UPDATE device SET opening=? WHERE id=1 AND head=? AND (opening IS NULL OR opening=?)");
+  const rotate = db.prepare(`UPDATE device SET bearer=?, bearer_expires=?
+    WHERE id=1 AND head=? AND suspended=0 AND enabled_at=?`);
+  const reserve = db.prepare(`UPDATE device SET opening=? WHERE id=1 AND head=? AND suspended=0
+    AND enabled_at=? AND bearer=? AND (opening IS NULL OR opening=?)`);
+  const suspend = db.prepare(`UPDATE device SET suspended=1, bearer=NULL, bearer_expires=NULL
+    WHERE id=1 AND head=? AND suspended=0 AND enabled_at=? AND bearer=?`);
 
   function claim(p, now) {
     db.exec("BEGIN IMMEDIATE");
@@ -183,14 +196,17 @@ export function registry(path, expected, rpc) {
         // If the original request was delayed, it must never advance this cursor
         // after the client has reconciled it as absent.
         if (state.head === p.previous) remember.run(p.params.pending, now + 300_001);
+      } else if (state.suspended) {
+        // Consume even a rejected proof. Reapproval may happen within its validity window.
+        if (p.method === "register") remember.run(p.params.request_id, Number(p.params.signed_at) + 300_001);
       } else {
-        requireThat(!state.suspended && p.issued >= state.enabled_at, 401);
+        requireThat(p.issued >= state.enabled_at, 401);
         if (p.method === "register") {
           const at = Number(p.params.signed_at);
           requireThat(at >= state.enabled_at, 401);
           requireThat(remember.run(p.params.request_id, at + 300_001).changes === 1, 409);
         } else {
-          requireThat(p.bearer === state.bearer, 401);
+          requireThat(p.bearer === state.bearer && state.bearer_expires > now, 401);
         }
         requireThat(advance.run(p.id, p.previous).changes === 1, 409);
       }
@@ -202,12 +218,15 @@ export function registry(path, expected, rpc) {
     }
   }
 
-  async function read(method, params, token, head) {
+  async function read(method, params, token, p, state) {
     try {
-      return await rpc(method, params, token);
+      const result = await rpc(method, params, token);
+      requireThat(Date.now() < state.bearer_expires, 401);
+      return result;
     } catch (error) {
-      if (error instanceof Denied && error.status === 401) {
-        db.prepare("UPDATE device SET suspended=1, bearer=NULL WHERE id=1 AND head=?").run(head);
+      if (error instanceof Denied && error.status === 401 && Date.now() < state.bearer_expires &&
+          suspend.run(p.id, state.enabled_at, p.bearer).changes === 1) {
+        throw new Denied(423);
       }
       throw error;
     }
@@ -223,22 +242,28 @@ export function registry(path, expected, rpc) {
       if (p.method === "head") {
         return { id: p.id, result: state.head === p.previous ? "before" : "after" };
       }
+      requireThat(!state.suspended, 423);
       let result;
       if (p.method === "register") {
         const registered = await rpc("lsp_register_tenant", p.params, null);
         requireThat(registered?.tenant?.root_signer_pubkey === approval.root &&
-          registered.tenant.tenant_id === approval.tenant && bearer(registered.access_token));
-        requireThat(rotate.run(digest(registered.access_token), p.id, state.enabled_at).changes === 1, 409);
+          registered.tenant.tenant_id === approval.tenant && bearer(registered.access_token) &&
+          equal(Object.keys(registered).sort(), ["access_token", "expires_at_ms", "tenant"]), 502);
+        const expires = Number(registered.expires_at_ms);
+        requireThat(typeof registered.expires_at_ms === "string" && Number.isSafeInteger(expires) &&
+          registered.expires_at_ms === "0x" + expires.toString(16) && Date.now() < expires, 502);
+        requireThat(Date.now() < p.expires &&
+          rotate.run(digest(registered.access_token), expires, p.id, state.enabled_at).changes === 1, 409);
         result = JSON.stringify(registered);
       } else if (p.method === "reserve_opening") {
         // Check the actual Biscuit and epoch with FNN. No funding RPC exists at this boundary.
-        const list = await read("list_channels", { only_pending: true }, token, p.id);
-        requireThat(equal(list, { channels: [] }) && p.params.intent.expires > Date.now(), 409);
+        const list = await read("list_channels", { only_pending: true }, token, p, state);
+        requireThat(equal(list, { channels: [] }) && Date.now() < Math.min(p.expires, p.params.intent.expires), 409);
         const intent = digest(JSON.stringify(p.params));
-        requireThat(reserve.run(intent, p.id, intent).changes === 1, 409);
+        requireThat(reserve.run(intent, p.id, state.enabled_at, p.bearer, intent).changes === 1, 409);
         result = p.params.fingerprint;
       } else {
-        result = JSON.stringify(await read(p.method, p.params, token, p.id));
+        result = JSON.stringify(await read(p.method, p.params, token, p, state));
       }
       const current = get.get();
       requireThat(current.head === p.id && !current.suspended &&

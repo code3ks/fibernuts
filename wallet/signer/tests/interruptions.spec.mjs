@@ -1,6 +1,33 @@
 import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 
+test("a tab resuming after the request deadline discards the reply and reconciles first", async ({ baseURL }) => {
+  await withProvider(baseURL, async ({ page, restore, control }) => {
+    const result = await page.evaluate(async () => {
+      const clock = Date.now;
+      const send = window.fetch;
+      window.fetch = async (...args) => {
+        const reply = await send(...args);
+        Date.now = () => clock() + 31_000;
+        window.fetch = send;
+        return reply;
+      };
+      try {
+        const fault = await window.client.register().then(() => "accepted", e => e.reason);
+        return [fault, window.client.status.expires];
+      } finally {
+        Date.now = clock;
+        window.fetch = send;
+      }
+    });
+    expect(result).toEqual(["Unavailable", null]);
+    await restore();
+    expect(await page.evaluate(() => window.client.status.phase)).toBe("RegistrationPending");
+    await page.evaluate(() => window.client.register());
+    expect(control.registered).toBe(2);
+  });
+});
+
 test("a lost registration reply requires a fresh proof under the original root", async ({ baseURL }) => {
   test.setTimeout(60_000);
   await withProvider(baseURL, async ({ page, restore, approval, control }) => {
@@ -49,7 +76,19 @@ test("signing out aborts a delayed response, rejects duplicate work and retains 
     expect(outcome).toEqual(["SignedOut", "Busy", "SignedOut"]);
     expect(await restore()).toEqual(approval);
     expect(await page.evaluate(() => window.client.status.expires)).toBeNull();
+    const offline = await page.evaluate(async () => {
+      const send = window.fetch;
+      let dispatched = false;
+      window.fetch = () => { dispatched = true; throw new Error("offline"); };
+      try {
+        const resume = await window.client.resume().then(() => "allowed", e => e.reason);
+        const prepare = await window.client.prepareOpening(window.intent).then(() => "allowed", e => e.reason);
+        return [resume, prepare, dispatched, window.client.status.phase, window.client.needsRenewal()];
+      } finally { window.fetch = send; }
+    });
+    expect(offline).toEqual(["SignedOut", "SignedOut", false, "SignedOut", false]);
     await page.evaluate(() => window.client.register());
+    expect(await page.evaluate(() => window.client.status.phase)).toBe("SignerReady");
   });
 });
 

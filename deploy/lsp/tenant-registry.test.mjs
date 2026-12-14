@@ -3,7 +3,9 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { fiberRpc } from "./tenant-gateway.mjs";
 import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-registry.mjs";
 
 // Synthetic enrollment. FNN checks the inner secp256k1 proof in the opt-in drill.
@@ -18,7 +20,7 @@ const asset = {
   args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
 };
 
-function fixture(t) {
+function fixture(t, onRead) {
   const dir = mkdtempSync(join(tmpdir(), "fibernuts-device-"));
   const path = join(dir, "test.sqlite");
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -34,9 +36,11 @@ function fixture(t) {
     if (method === "lsp_register_tenant") {
       assert.equal(credential, null);
       assert.deepEqual(Object.keys(params).sort(), ["request_id", "root_signer_pubkey", "signature", "signed_at"]);
-      return { tenant: { root_signer_pubkey: root, tenant_id: tenant }, access_token: token };
+      return { tenant: { root_signer_pubkey: root, tenant_id: tenant }, access_token: token,
+        expires_at_ms: "0x" + (Date.now() + 3_600_000).toString(16) };
     }
     assert.ok(credential === token);
+    await onRead?.();
     return { channels: [] };
   };
   enroll(path, approval);
@@ -54,11 +58,93 @@ function fixture(t) {
       params: { root_signer_pubkey: root, request_id: "0x" + hash(),
         signature: hash() + hash(), signed_at: "0x" + issued.toString(16) }, ...overrides };
   };
-  return { path, approval, calls, token, message,
+  const reserve = (previous, params) => message(previous, {
+    method: "reserve_opening", bearer: digest(token),
+    params: params ?? { intent: { chain, asset, tenant, operation: hash().slice(0, 32),
+      counterparty: node, amount: "1000000", expires: Date.now() + 60_000 }, fingerprint: hash() },
+  });
+  return { path, approval, calls, token, message, reserve,
     send: (p, auth = null) => db.handle(signBody(p), auth),
-    restart() { db.close(); db = registry(path, approval, rpc); },
+    restart({ legacy = false } = {}) {
+      db.close();
+      if (legacy) {
+        const old = new DatabaseSync(path);
+        try {
+          old.exec("ALTER TABLE device DROP COLUMN bearer_expires");
+        } finally {
+          old.close();
+        }
+      }
+      db = registry(path, approval, rpc);
+    },
   };
 }
+
+test("registration credential failures belong to the provider, tenant failures to the device", async t => {
+  for (const response of [
+    new Response(null, { status: 401 }), new Response(null, { status: 403 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32999 } }),
+  ]) {
+    const fetch = t.mock.method(globalThis, "fetch", async () => response.clone());
+    await assert.rejects(fiberRpc("lsp_register_tenant", {}, null, "synthetic"), denied(503));
+    await assert.rejects(fiberRpc("list_channels", {}, "synthetic", null), denied(401));
+    fetch.mock.restore();
+  }
+});
+
+test("registration never relays the operator credential to the tenant", async t => {
+  const operator = "synthetic-operator-only==";
+  let reply;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    assert.ok(init.headers.Authorization === "Bearer " + operator);
+    return Response.json({ jsonrpc: "2.0", id: 1, result: reply });
+  });
+  for (const echo of [
+    { access_token: operator }, { access_token: operator.slice(0, -2) },
+    { access_token: "synthetic-tenant", tenant: { details: "Bearer " + operator } },
+  ]) {
+    reply = echo;
+    await assert.rejects(fiberRpc("lsp_register_tenant", {}, null, operator), denied(502));
+  }
+});
+
+test("an older ledger retains the replay cursor, approval, hold and reservation across renewal", async t => {
+  const { path, approval, message, reserve, send, token, restart, calls } = fixture(t);
+  const p = message();
+  await send(p);
+  const locked = reserve(p.id);
+  await send(locked, token);
+  restart({ legacy: true });
+  await assert.rejects(send(reserve(locked.id, locked.params), token), denied(401));
+  await assert.rejects(send(message()), denied(409));
+  await assert.rejects(send(message(locked.id, { params: p.params })), denied(409));
+  assert.throws(() => registry(path, { ...approval, profile: hash() }), denied(403));
+  setSuspended(path, approval, true);
+  restart({ legacy: true });
+  await assert.rejects(send(message(locked.id)), denied(423));
+  assert.deepEqual(calls, ["lsp_register_tenant", "list_channels"]);
+  setSuspended(path, approval, false);
+  const fresh = message(locked.id);
+  await send(fresh);
+  const changed = reserve(fresh.id, { ...locked.params, fingerprint: hash() });
+  await assert.rejects(send(changed, token), denied(409));
+  assert.equal((await send(reserve(changed.id, locked.params), token)).result, locked.params.fingerprint);
+});
+
+test("a proof rejected on hold cannot become valid on reapproval in the same clock tick", async t => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { path, approval, message, send, restart, calls } = fixture(t);
+  setSuspended(path, approval, true);
+  const blocked = message();
+  await assert.rejects(send(blocked), denied(423));
+  setSuspended(path, approval, false);
+  restart();
+  await assert.rejects(send(blocked), denied(409));
+  await assert.rejects(send(message(null, { params: blocked.params })), denied(409));
+  assert.deepEqual(calls, []);
+  await send(message());
+});
 
 test("device identity and ledger cannot be silently replaced or recreated", t => {
   const { approval, path } = fixture(t);
@@ -114,7 +200,7 @@ test("one-use proofs, rollback protection and operator suspension survive a prov
   assert.equal((await send(recover(p.id))).result, "after");
   setSuspended(path, approval, true);
   restart();
-  await assert.rejects(send(message(p.id)), denied(401));
+  await assert.rejects(send(message(p.id)), denied(423));
   assert.deepEqual(calls, ["lsp_register_tenant"]);
   setSuspended(path, approval, false);
   await send(message(p.id));
@@ -134,14 +220,11 @@ test("a negative cursor check fences a delayed registration even across restart"
 });
 
 test("a new device signature cannot substitute different terms or nonces on a pending opening", async t => {
-  const { message, send, token, approval, restart } = fixture(t);
+  const { message, send, token, reserve, restart } = fixture(t);
   const p = message();
   await send(p);
-  const intent = { chain, asset, tenant: approval.tenant, operation: hash().slice(0, 32),
-    counterparty: approval.node, amount: "1000000", expires: Date.now() + 60_000 };
-  const fingerprint = hash();
-  const reserve = (id, params) => message(id, { method: "reserve_opening", params, bearer: digest(token) });
-  const first = reserve(p.id, { intent, fingerprint });
+  const first = reserve(p.id);
+  const { intent, fingerprint } = first.params;
   assert.equal((await send(first, token)).result, fingerprint);
   restart();
   const changed = reserve(first.id, { intent: { ...intent, amount: "2000000" }, fingerprint });
@@ -150,4 +233,69 @@ test("a new device signature cannot substitute different terms or nonces on a pe
   await assert.rejects(send(other, token), denied(409));
   const retry = reserve(other.id, { intent, fingerprint });
   assert.equal((await send(retry, token)).result, fingerprint);
+});
+
+test("suspending an in-flight reservation prevents any later write from that approval", async t => {
+  const delayed = Promise.withResolvers();
+  const { path, approval, token, send, message, restart, reserve } = fixture(t, () => delayed.promise);
+  const enrollment = message();
+  await send(enrollment);
+  const first = reserve(enrollment.id);
+  const pending = send(first, token);
+  setSuspended(path, approval, true);
+  delayed.resolve();
+  await assert.rejects(pending, denied(409));
+  restart();
+  setSuspended(path, approval, false);
+  const next = message(first.id);
+  await send(next);
+  const fresh = reserve(next.id);
+  assert.equal((await send(fresh, token)).result, fresh.params.fingerprint);
+});
+
+test("a late authentication error cannot suspend a reapproved device", async t => {
+  const delayed = Promise.withResolvers();
+  const { path, approval, token, send, message } = fixture(t, () => delayed.promise);
+  const first = message();
+  await send(first);
+  const read = message(first.id, { method: "list_channels", params: { include_closed: true }, bearer: digest(token) });
+  const rejected = send(read, token);
+  setSuspended(path, approval, true);
+  setSuspended(path, approval, false);
+  delayed.reject(new Denied(401));
+  await assert.rejects(rejected, denied(401));
+  await send(message(read.id));
+});
+
+test("normal expiry during a tenant RPC still permits renewal without operator intervention", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const delayed = Promise.withResolvers();
+  const { token, send, message, restart } = fixture(t, () => delayed.promise);
+  const first = message();
+  await send(first);
+  restart();
+  now += 3_599_500;
+  const read = message(first.id, { method: "list_channels", params: { include_closed: true }, bearer: digest(token) });
+  const result = send(read, token);
+  now += 500;
+  delayed.reject(new Denied(401));
+  await assert.rejects(result, denied(401));
+  await send(message(read.id));
+});
+
+test("a reservation RPC that returns after the signed request expires does not bind an opening", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const delayed = Promise.withResolvers();
+  const { token, send, message, reserve } = fixture(t, () => delayed.promise);
+  const first = message();
+  await send(first);
+  const expired = reserve(first.id);
+  const late = send(expired, token);
+  now = expired.expires;
+  delayed.resolve();
+  await assert.rejects(late, denied(409));
+  const next = reserve(expired.id);
+  assert.equal((await send(next, token)).result, next.params.fingerprint);
 });

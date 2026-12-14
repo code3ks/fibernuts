@@ -77,21 +77,30 @@ export class Transport {
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
     try {
-      signal.throwIfAborted();
+      const request = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      // A suspended tab can resume with a completed fetch and a paused timer.
+      // Enforce the signed wall-clock window at both ends of the durable write.
+      const fresh = () => {
+        const time = Date.now();
+        check(!request.aborted && time >= payload.issued && time < payload.expires, "Unavailable");
+      };
+      fresh();
       const response = await fetch(profile.origin + "/v1/tenant", {
         method: "POST", headers, body: signingInput + "." + base64url(new Uint8Array(signature)),
         cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        signal: request,
       });
-      signal.throwIfAborted();
+      fresh();
       if (response.status === 401) throw new SignerError("AuthExpired");
+      if (response.status === 423) throw new SignerError("ReapprovalRequired");
+      if (response.status === 502) throw new SignerError("UnknownData");
       if (response.status === 409) throw new SignerError("SignerConflict");
       if (response.status === 403) throw new SignerError("ScopeMismatch");
       check(response.status === 200, "Unavailable");
       const result = await read(response, id);
-      signal.throwIfAborted();
+      fresh();
       if (method !== "head") await vault.step({ type: "inspect" }, { head: id, pending: null });
-      signal.throwIfAborted();
+      fresh();
       return result;
     } catch (error) {
       if (signal.aborted) throw new SignerError("SignedOut");

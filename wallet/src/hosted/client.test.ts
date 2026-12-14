@@ -6,7 +6,10 @@ import { PUDGE, RUSD, type PublicIdentity } from "./profile";
 // The Rust tests verify real RC2 signatures separately.
 const mock = vi.hoisted(() => ({ step: vi.fn(), send: vi.fn() }));
 vi.mock("./vault", () => ({
-  Vault: { open: () => ({ device: { id: "device", context: "profile", publicKey: "public" }, step: mock.step }) },
+  Vault: { open: async () => ({
+    vault: { device: { id: "device", context: "profile", publicKey: "public" }, step: mock.step },
+    identity: await mock.step({ type: "inspect" }),
+  }) },
 }));
 vi.mock("./transport", () => ({
   Transport: class { send = mock.send; async recover() {} },
@@ -18,7 +21,8 @@ const profile = {
   mint: "https://mint.fibernuts.xyz", unit: "rusd" as const, asset: RUSD, wallet: RUSD, shutdown: RUSD,
 };
 const idle = { type: "NoSignatureRequired" };
-const request = { type: "SignatureRequired", request_id: "0x" + "cc".repeat(32) };
+const request = { type: "SignatureRequired", request_id: "0x" + "cc".repeat(32),
+  transition: "CompleteReceivedCommitment", settlement: { remote_amount: "0x0" } };
 
 describe("bound opening recovery", () => {
   let identity: PublicIdentity;
@@ -35,9 +39,9 @@ describe("bound opening recovery", () => {
       expect(args).toEqual({ channel_id: id });
       return JSON.stringify({ channel_id: id, status: method === "get_channel_signing_status" ? channel : tower });
     });
-    mock.step.mockReset().mockImplementation(async ({ type, result, approval }, update) => {
+    mock.step.mockReset().mockImplementation(async ({ type, approval }, update) => {
       if (type === "inspect") return structuredClone(identity);
-      if (type === "channels") return JSON.parse(result).channels;
+      if (type === "channels") return { ready: true, opening: { transition: request.transition, remoteAmount: "0x0" } };
       if (type === "clear") return { ...identity, expires: null };
       if (type === "review") {
         expect(update).toBeDefined();
@@ -75,6 +79,14 @@ describe("bound opening recovery", () => {
     expect(mock.send).not.toHaveBeenCalled();
     tower = { type: "ExternalFundingRequired" };
     await expect(client.reviewOpening(id)).rejects.toMatchObject({ reason: "RecoveryRequired" });
+    expect(mock.step.mock.calls.some(([cmd]) => cmd.type === "review")).toBe(false);
+  });
+
+  it("requires the opening phase and both balance views to agree with the signing request", async () => {
+    for (const change of [{ transition: "SendCommitmentSigned" }, { settlement: { remote_amount: "0x1" } }]) {
+      channel = { ...request, ...change };
+      await expect(client.reviewOpening(id)).rejects.toMatchObject({ reason: "RecoveryRequired" });
+    }
     expect(mock.step.mock.calls.some(([cmd]) => cmd.type === "review")).toBe(false);
   });
 

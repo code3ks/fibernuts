@@ -6,7 +6,7 @@ import { Transport } from "./transport";
 import { Vault } from "./vault";
 
 export type Phase = "SignedOut" | "RegistrationPending" | "CredentialIssued" |
-  "Checking" | "SignerReady" | "ConfirmationRequired" | "AuthExpired" | "RecoveryRequired";
+  "Checking" | "SignerReady" | "ConfirmationRequired" | "AuthExpired" | "ReapprovalRequired" | "RecoveryRequired";
 
 interface Proof {
   request_id: string;
@@ -29,6 +29,11 @@ interface ChannelSignature {
   next_material: Record<string, unknown> | null;
 }
 
+interface Inventory {
+  ready: boolean;
+  opening: { transition: Review["transition"]; remoteAmount: string } | null;
+}
+
 function decoded(raw: string) {
   let value;
   try { value = JSON.parse(raw); } catch { throw new SignerError("UnknownData"); }
@@ -40,22 +45,20 @@ async function reconcile(
   vault: Vault, channels: readonly string[], rpc: Transport, signal: AbortSignal, requested?: string,
 ) {
   if (requested !== undefined) check(channels.includes(requested));
-  const seen = new Set<string>();
-  for (const filter of [{ include_closed: true }, { only_pending: true }]) {
-    const result = await rpc.send("list_channels", filter, signal);
-    const ids = await vault.step<string[]>({ type: "channels", result });
-    for (const id of ids) seen.add(id);
-  }
-  check(seen.size === channels.length && channels.every(id => seen.has(id)), "RecoveryRequired");
+  const all = await rpc.send("list_channels", { include_closed: true }, signal);
+  const openings = await rpc.send("list_channels", { only_pending: true }, signal);
+  const { ready, opening } = await vault.step<Inventory>({ type: "channels", all, pending: openings, requested });
   let pending: string | undefined;
-  let blocked = false;
+  let blocked = !ready;
   for (const channel_id of channels) {
     for (const method of ["get_channel_signing_status", "get_watchtower_signing_status"] as const) {
       const raw = await rpc.send(method, { channel_id }, signal);
       const result = decoded(raw);
       check(result.channel_id === channel_id && Object.keys(result).length === 2);
       if (method === "get_channel_signing_status" && channel_id === requested &&
-          result.status?.type === "SignatureRequired") {
+          result.status?.type === "SignatureRequired" && opening &&
+          result.status.transition === opening.transition &&
+          result.status.settlement?.remote_amount === opening.remoteAmount) {
         pending = raw;
       } else if (result.status?.type !== "NoSignatureRequired" || Object.keys(result.status).length !== 1) {
         // Continue polling both sources, even when one already requires recovery.
@@ -104,14 +107,8 @@ export class HostedSigner {
   }
 
   static async #open(profile: HostedProfile, id?: string) {
-    const vault = await Vault.open(profile, id);
-    try {
-      const identity = await vault.step<PublicIdentity>({ type: "inspect" });
-      return new HostedSigner(profile, vault, identity);
-    } catch (error) {
-      vault.close();
-      throw error;
-    }
+    const { vault, identity } = await Vault.open(profile, id);
+    return new HostedSigner(profile, vault, identity);
   }
 
   get status() {
@@ -125,10 +122,17 @@ export class HostedSigner {
     return structuredClone(this.#identity.pending);
   }
 
-  #run<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  #run<T>(operation: (signal: AbortSignal) => Promise<T>, access: "session" | "register" = "session"): Promise<T> {
     check(!this.#closed, "SignedOut");
     check(!this.#active && !this.#ending, "Busy");
     this.#review = undefined;
+    // A lost reply can leave a pending cursor after logout. Even the recovery
+    // query identifies this device, so defer it until explicit registration.
+    if (access === "session" && (this.#identity.registering || this.#identity.expires === null)) {
+      const reason = this.#phase === "ReapprovalRequired" || this.#phase === "AuthExpired"
+        ? this.#phase : "SignedOut";
+      return Promise.reject(new SignerError(reason));
+    }
     const signal = this.#controller.signal;
     const work = (async () => {
       try {
@@ -140,9 +144,11 @@ export class HostedSigner {
       } catch (error) {
         if (signal.aborted) throw new SignerError("SignedOut");
         this.#phase = "RecoveryRequired";
-        if (error instanceof SignerError && error.reason === "AuthExpired") {
+        if (error instanceof SignerError && (error.reason === "AuthExpired" || error.reason === "ReapprovalRequired")) {
           this.#identity = await this.#vault.step<PublicIdentity>({ type: "clear" }, { checkedAt: null });
-          this.#phase = "AuthExpired";
+          this.#phase = error.reason;
+        } else if (error instanceof SignerError && error.reason === "SignedOut") {
+          this.#phase = this.#identity.registering ? "RegistrationPending" : "SignedOut";
         }
         throw error instanceof SignerError ? error : new SignerError("UnknownData");
       } finally {
@@ -166,11 +172,14 @@ export class HostedSigner {
       );
       this.#phase = "CredentialIssued";
       await this.#check(signal);
-    });
+    }, "register");
   }
 
   needsRenewal(advanceMs = 300_000) {
     check(Number.isSafeInteger(advanceMs) && advanceMs >= 0);
+    if (this.#closed || this.#ending || this.#phase === "SignedOut" || this.#phase === "ReapprovalRequired") {
+      return false;
+    }
     return this.#identity.registering || (this.#identity.expires ?? 0) - Date.now() <= advanceMs;
   }
 

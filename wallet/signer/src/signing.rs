@@ -27,6 +27,25 @@ pub(super) struct Review {
     response: Option<SubmitChannelSignatureParams>,
 }
 
+const REMOTE: usize = 0;
+const LOCAL: usize = 1;
+
+impl BoundOpening {
+    pub(super) fn local_signed(&self) -> bool {
+        self.lanes[LOCAL]
+            .as_ref()
+            .is_some_and(|r| r.response.is_some())
+    }
+
+    pub(super) fn remote_started(&self) -> bool {
+        self.lanes[REMOTE].is_some()
+    }
+
+    pub(super) fn unresolved(&self) -> bool {
+        self.lanes.iter().any(Option::is_some)
+    }
+}
+
 // Only the first private-channel commitment in each direction belongs to the
 // opening. Later TLCs, revocations and closes need separate authorizations.
 pub(super) async fn process(
@@ -56,13 +75,18 @@ pub(super) async fn process(
         return Err(INVALID);
     };
     let lane = match transition {
-        ChannelSigningTransition::SendCommitmentSigned => 0,
-        ChannelSigningTransition::CompleteReceivedCommitment => 1,
+        ChannelSigningTransition::SendCommitmentSigned => REMOTE,
+        ChannelSigningTransition::CompleteReceivedCommitment => LOCAL,
         _ => return Err(INVALID),
     };
+    // An externally funded opener receives the peer commitment first. Never go
+    // backwards once the other lane has begun, including after a restart.
+    if (lane == REMOTE && !bound.local_signed()) || (lane == LOCAL && bound.remote_started()) {
+        return Err(CONFLICT);
+    }
     if content.v2.as_ref().is_none_or(|v| v.channel_id != channel)
         || !settlement.tlcs.is_empty()
-        || settlement.for_remote != (lane == 0)
+        || settlement.for_remote != (lane == REMOTE)
         || settlement.local_amount.to_string() != bound.terms.amount
     {
         return Err(INVALID);
@@ -115,7 +139,7 @@ pub(super) async fn process(
     if commitment.version != 1
         || commitment.has_outbound_changes
         || !review.warnings.is_empty()
-        || commitment.for_remote != (lane == 0)
+        || commitment.for_remote != (lane == REMOTE)
         || commitment.local_amount.to_string() != bound.terms.amount
         || commitment.previous_local_amount != commitment.local_amount
         || commitment.remote_amount != settlement.remote_amount
@@ -144,6 +168,16 @@ pub(super) async fn process(
         return Err(CONFLICT);
     };
     if response.channel_id != channel || response.request_id.0 != request {
+        return Err(CONFLICT);
+    }
+    if !session
+        .channel_signer(channel.into())
+        .await
+        .map_err(|_| CONFLICT)?
+        .has_verified_opening_exit()
+        .await
+        .map_err(|_| CONFLICT)?
+    {
         return Err(CONFLICT);
     }
     let reply = serde_json::to_value(&response).map_err(|_| CONFLICT)?;

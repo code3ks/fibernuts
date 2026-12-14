@@ -37,7 +37,8 @@ test("Chrome commits and recovers both V2 commitment signatures against native M
   test.setTimeout(120_000);
   const fixture = await syntheticChannel();
   await page.goto("/signer/tests/browser.html");
-  const outcome = await page.evaluate(async ({ snapshot, row, vectors, now }) => {
+  const outcome = await page.evaluate(async ({ snapshot, vectors, now }) => {
+    let row = vectors[0].row;
     const { HostedSigner } = await import("/src/hosted/client.ts");
     const { RUSD, PUDGE, utf8 } = await import("/src/hosted/profile.ts");
     const lock = { codeHash: "0x" + "aa".repeat(32), hashType: "type", args: "0x1234" };
@@ -78,7 +79,7 @@ test("Chrome commits and recovers both V2 commitment signatures against native M
       if (url !== profile.origin + "/v1/tenant") throw new Error("Unexpected destination");
       const body = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
       let result;
-      if (body.method === "list_channels") result = { channels: body.params.only_pending ? [] : [row] };
+      if (body.method === "list_channels") result = { channels: [row] };
       else if (body.method === "get_channel_signing_status") {
         result = hideAfter && --hideAfter === 0
           ? { channel_id: channel, status: { type: "NoSignatureRequired" } } : status;
@@ -91,7 +92,14 @@ test("Chrome commits and recovers both V2 commitment signatures against native M
     let client = await HostedSigner.restore(profile, id);
     const results = [];
     for (const [index, vector] of vectors.entries()) {
+      row = vector.row;
       status = vector.status;
+      const stale = await client.reviewOpening(channel);
+      row = { ...row, remote_balance: "0x1" };
+      const changed = await client.confirmOpening(stale.ticket).then(() => "released", e => e.reason);
+      row = vector.row;
+      const reused = await Promise.resolve().then(() => client.confirmOpening(stale.ticket))
+        .then(() => "released", e => e.reason);
       const interrupted = await client.reviewOpening(channel);
       const save = IDBObjectStore.prototype.put;
       if (index === 0) {
@@ -119,14 +127,19 @@ test("Chrome commits and recovers both V2 commitment signatures against native M
       client = await HostedSigner.restore(profile, id);
       const retry = await client.reviewOpening(channel);
       const saved = await client.confirmOpening(retry.ticket);
-      results.push({ failure, savedBeforeRetry: review.signed,
+      results.push({ failure, changed, reused, savedBeforeRetry: review.signed,
         matches: response.partial_signature === vector.partial, signed: retry.signed,
         identical: JSON.stringify(response) === JSON.stringify(saved) });
     }
-    return results;
+    row = vectors[0].row;
+    status = vectors[0].status;
+    const rewind = await client.reviewOpening(channel).then(() => "allowed", e => e.reason);
+    await client.close();
+    return { results, rewind };
   }, fixture);
-  const verified = { matches: true, signed: true, identical: true };
-  expect(outcome).toEqual([
+  expect(outcome.rewind).toBe("RecoveryRequired");
+  const verified = { matches: true, signed: true, identical: true, changed: "RecoveryRequired", reused: "SignerConflict" };
+  expect(outcome.results).toEqual([
     { failure: "StorageFailure", savedBeforeRetry: false, ...verified },
     { failure: "RecoveryRequired", savedBeforeRetry: true, ...verified },
   ]);

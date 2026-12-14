@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod inventory;
 mod signing;
 mod store;
 #[cfg(test)]
 mod tests;
 
-use fiber_json_types::{ChannelState, ListChannelsResult, RegisterLspTenantResult};
+use fiber_json_types::RegisterLspTenantResult;
 use fiber_lsp_sdk::{
     json::open_material_to_rpc, HostedSession, HostedSessionState, RootKey, RootSigner,
     SigningPolicy,
@@ -87,13 +88,27 @@ enum Command {
     Create,
     Inspect,
     Begin,
-    Finish { id: String, result: String },
+    Finish {
+        id: String,
+        result: String,
+    },
     Clear,
     Access,
-    Channels { result: String },
-    Allocate { intent: Opening },
-    Review { status: String },
-    Confirm { status: String, approval: String },
+    Channels {
+        all: String,
+        pending: String,
+        requested: Option<String>,
+    },
+    Allocate {
+        intent: Opening,
+    },
+    Review {
+        status: String,
+    },
+    Confirm {
+        status: String,
+        approval: String,
+    },
 }
 
 // The browser vault seals and commits the complete write set before releasing any output.
@@ -133,26 +148,6 @@ fn decode_rpc<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T
 
 fn asset_script() -> Value {
     json!({"code_hash": RUSD_CODE, "hash_type": "type", "args": RUSD_ARGS})
-}
-
-fn channels(state: &State, raw: &str) -> Result<Value> {
-    let list: ListChannelsResult = decode_rpc(raw)?;
-    let mut ids = std::collections::BTreeSet::new();
-    for row in list.channels {
-        let id = hex::encode(row.channel_id.0);
-        let bound = state.bound.get(&id).ok_or(CONFLICT)?;
-        if !ids.insert(format!("0x{id}"))
-            || row.pubkey.0 != state.provider.0
-            || row.is_public
-            || row.channel_features.0 != 1
-            || matches!(row.state, ChannelState::Stale)
-            || json!(row.funding_udt_type_script) != asset_script()
-            || json!(row)["channel_outpoint"] != bound.outpoint
-        {
-            return Err(CONFLICT);
-        }
-    }
-    Ok(json!(ids))
 }
 
 fn finish(
@@ -207,7 +202,7 @@ fn info(state: &State, session: &HostedSession<Transaction>) -> Value {
         "registering": state.attempt.is_some(),
         "pending": state.opening,
         "channels": state.bound.keys().map(|id| format!("0x{id}")).collect::<Vec<_>>(),
-        "unresolved": state.bound.values().any(|binding| binding.lanes.iter().any(Option::is_some)),
+        "unresolved": state.bound.values().any(signing::BoundOpening::unresolved),
     })
 }
 
@@ -250,7 +245,11 @@ async fn execute(
             return Err(EXPIRED);
         }
         Command::Access => json!(session.tenant_token().ok_or(EXPIRED)?),
-        Command::Channels { result } => channels(state, &result)?,
+        Command::Channels {
+            all,
+            pending,
+            requested,
+        } => inventory::check(state, &session, &all, &pending, requested.as_deref()).await?,
         Command::Review { status } => {
             signing::process(state, &mut session, &status, None, now).await?
         }
@@ -341,7 +340,8 @@ async fn run(
     let session = HostedSession::new(root)
         .with_policy(SigningPolicy::Manual)
         .with_state(std::mem::take(&mut state.session));
-    let reply = execute(&mut state, session, command, now).await?;
+    // Keep the SDK's large signing futures off the caller's stack.
+    let reply = Box::pin(execute(&mut state, session, command, now)).await?;
     state.records = store.finish()?;
     Ok(Transition {
         private: Zeroizing::new(serde_json::to_vec(&state).map_err(|_| CONFLICT)?),

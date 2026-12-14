@@ -31,12 +31,16 @@ test("private tenant lifecycle, revocation and exact V2 opening recovery", async
     expect(changed).toBe("SignerConflict");
     await revoke();
     const denied = await page.evaluate(() => window.client.resume().then(() => "allowed", e => e.reason));
-    expect(denied).toBe("AuthExpired");
+    expect(denied).toBe("ReapprovalRequired");
+    expect(await page.evaluate(() => window.client.resume().then(() => "allowed", e => e.reason)))
+      .toBe("ReapprovalRequired");
+    expect(await page.evaluate(() => window.client.needsRenewal())).toBe(false);
     await page.evaluate(() => window.client.logout());
     expect(await restore()).toEqual(approval);
     expect(await page.evaluate(() => window.client.status.phase)).toBe("SignedOut");
     await restart();
-    expect(await page.evaluate(() => window.client.register().then(() => "allowed", e => e.reason))).toBe("AuthExpired");
+    expect(await page.evaluate(() => window.client.needsRenewal())).toBe(false);
+    expect(await page.evaluate(() => window.client.register().then(() => "allowed", e => e.reason))).toBe("ReapprovalRequired");
     expect(control.registered).toBe(2);
     reapprove();
     await page.evaluate(() => window.client.register());

@@ -7,17 +7,23 @@ import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-
 export async function fiberRpc(method, params, token, operator) {
   const registration = method === "lsp_register_tenant";
   if (registration !== (token === null)) throw new Denied(403);
+  const credential = registration ? operator : token;
+  if (typeof credential !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(credential)) {
+    throw new Denied(registration ? 503 : 401);
+  }
   const response = await fetch("http://127.0.0.1:8227", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (registration ? operator : token) },
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + credential },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [params] }),
   });
-  if (response.status === 401 || response.status === 403) throw new Denied(401);
+  if (response.status === 401 || response.status === 403) throw new Denied(registration ? 503 : 401);
   if (!response.ok) throw new Denied(503);
   const raw = await response.text();
+  // Never forward the registration credential, including its unpadded Biscuit encoding.
+  if (registration && raw.includes(credential.replace(/=+$/, ""))) throw new Denied(502);
   const data = JSON.parse(raw);
   if (JSON.stringify(data) !== raw || data.id !== 1 || data.jsonrpc !== "2.0") throw new Denied(502);
-  if (data.error?.code === -32999 && !registration) throw new Denied(401);
+  if (data.error?.code === -32999) throw new Denied(registration ? 503 : 401);
   if (data.error || !data.result) throw new Denied(403);
   return data.result;
 }

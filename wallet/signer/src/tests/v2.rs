@@ -7,8 +7,9 @@ use ckb_types::{
     prelude::*,
 };
 use fiber_json_types::{
-    ChannelSigningStatus, ChannelSigningTransition, GetChannelSigningStatusResult,
-    SigningSettlement, SubmitChannelSignatureParams,
+    ChannelSigningStatus, ChannelSigningTransition, ChannelState, GetChannelSigningStatusResult,
+    NegotiatingFundingFlags, SigningCommitmentFlags, SigningSettlement,
+    SubmitChannelSignatureParams,
 };
 use fiber_lsp_sdk::{
     json::{musig2_to_rpc, session_evidence_to_rpc},
@@ -27,35 +28,103 @@ fn lock_prefix(keys: [Pubkey; 2]) -> Vec<u8> {
     blake2b_hash_with_salt(&point.serialize_xonly(), &[])[..20].to_vec()
 }
 
-fn check_inventory(state: &State, channel: [u8; 32]) -> Value {
+fn channel_row(state: &State, channel: [u8; 32]) -> Value {
     let id = hex::encode(channel);
-    let row = json!({
+    json!({
         "channel_id":format!("0x{id}"),"pubkey":node(),"is_public":false,
         "is_acceptor":false,"is_one_way":false,"channel_outpoint":state.bound[&id].outpoint,
-        "funding_udt_type_script":asset_script(),"channel_features":"0x1","state":{"state_name":"ChannelReady"},
+        "funding_udt_type_script":asset_script(),"channel_features":"0x1",
+        "state": ChannelState::NegotiatingFunding(NegotiatingFundingFlags(NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING)),
         "local_balance":"0xf4240","remote_balance":"0x0","received_tlc_balance":"0x0","offered_tlc_balance":"0x0",
         "pending_tlcs":[],"latest_commitment_transaction_hash":null,"created_at":"0x1","enabled":true,
         "tlc_expiry_delta":"0x0","tlc_fee_proportional_millionths":"0x0","shutdown_transaction_hash":null,
         "failure_detail":null
-    });
-    let check = |rows: Value| channels(state, &json!({"channels":rows}).to_string());
-    assert_eq!(check(json!([row])).unwrap(), json!([row["channel_id"]]));
-    assert!(check(json!([row, row])).is_err());
+    })
+}
+
+async fn inventory(private: &[u8], row: &Value, pending: Value) -> Result<Value> {
+    let result = apply(
+        private,
+        json!({
+            "type":"channels", "requested":row["channel_id"],
+            "all":json!({"channels":[row]}).to_string(),
+            "pending":json!({"channels":pending}).to_string(),
+        }),
+    )
+    .await?;
+    Ok(output(&result)["opening"].clone())
+}
+
+async fn check_inventory(private: &[u8], row: &Value) {
+    assert!(inventory(private, row, json!([])).await.is_err());
+    assert!(inventory(private, row, json!([row, row])).await.is_err());
     for (key, value) in [
         ("pubkey", json!(Privkey::from(&[3; 32]).pubkey())),
         ("channel_id", json!(format!("0x{}", "55".repeat(32)))),
         ("channel_outpoint", json!(format!("0x{}", "55".repeat(36)))),
         ("funding_udt_type_script", Value::Null),
         ("is_public", json!(true)),
+        ("is_acceptor", json!(true)),
+        ("is_one_way", json!(true)),
         ("channel_features", json!("0x0")),
-        ("state", json!({"state_name":"Stale"})),
         ("extra", json!(false)),
     ] {
         let mut changed = row.clone();
         changed[key] = value;
-        assert!(check(json!([changed])).is_err(), "{key}");
+        assert!(
+            inventory(private, &changed, json!([changed]))
+                .await
+                .is_err(),
+            "{key}"
+        );
     }
-    row
+    for (key, value) in [
+        ("local_balance", json!("0x10")),
+        ("offered_tlc_balance", json!("0x1")),
+        ("received_tlc_balance", json!("0x1")),
+        ("failure_detail", json!("failed")),
+        (
+            "latest_commitment_transaction_hash",
+            json!(format!("0x{}", "99".repeat(32))),
+        ),
+    ] {
+        let mut changed = row.clone();
+        changed[key] = value;
+        assert!(
+            inventory(private, row, json!([changed])).await.is_err(),
+            "{key}"
+        );
+        assert!(
+            inventory(private, &changed, json!([changed]))
+                .await
+                .unwrap()
+                .is_null(),
+            "{key}"
+        );
+    }
+    for stage in [
+        ChannelState::ChannelReady,
+        ChannelState::Closed(fiber_json_types::CloseFlags(
+            fiber_json_types::CloseFlags::COOPERATIVE,
+        )),
+        ChannelState::ShuttingDown(fiber_json_types::ShuttingDownFlags(0)),
+        ChannelState::Stale,
+        ChannelState::SigningCommitment(SigningCommitmentFlags(
+            SigningCommitmentFlags::COMMITMENT_SIGNED_SENT,
+        )),
+    ] {
+        let mut changed = row.clone();
+        changed["state"] = json!(stage);
+        let pending = if stage.is_pending() {
+            json!([changed])
+        } else {
+            json!([])
+        };
+        assert!(inventory(private, &changed, pending)
+            .await
+            .unwrap()
+            .is_null());
+    }
 }
 
 #[tokio::test]
@@ -154,11 +223,14 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
     drop(signer);
     drop(root);
     state.records = store.finish().unwrap();
-    let row = check_inventory(&state, channel);
+    let mut row = channel_row(&state, channel);
     let mut vectors = Vec::new();
     let mut restored = serde_json::to_vec(&state).unwrap();
     let aggregate = KeyAggContext::new(participants).unwrap();
-    for (index, remote) in [true, false].into_iter().enumerate() {
+    let initial = restored.clone();
+    for (index, remote) in [false, true].into_iter().enumerate() {
+        check_inventory(&restored, &row).await;
+        let expected = inventory(&restored, &row, json!([row])).await.unwrap();
         let mut args = lock_prefix(if remote {
             [keys.funding_pubkey, remote_key]
         } else {
@@ -194,6 +266,7 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
             .output_data(funding.raw().outputs_data().get(0).unwrap())
             .build()
             .data();
+        let tx_hash = format!("0x{}", hex::encode(commitment.calc_tx_hash().as_slice()));
         let content = Musig2SignableContent::CommitmentTransaction(commitment);
         let message = content.signing_message();
         let nonce = material.v2_nonces[index].clone();
@@ -256,6 +329,10 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         };
         let raw = serde_json::to_string(&status).unwrap();
         let review = json!({"type":"review","status":raw});
+        assert_eq!(expected["transition"], json!(status.status)["transition"]);
+        if remote {
+            assert!(apply(&initial, review.clone()).await.is_err());
+        }
         assert!(apply(&pending.private, review.clone()).await.is_err());
         let prepared = apply(&restored, review.clone()).await.unwrap();
         let confirm =
@@ -318,7 +395,19 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
             message,
         )
         .unwrap();
-        vectors.push(json!({"status":status,"partial":output(&signed)["partial_signature"]}));
+        vectors.push(
+            json!({"row":row,"status":status,"partial":output(&signed)["partial_signature"]}),
+        );
+        if !remote {
+            row["state"] = json!(ChannelState::SigningCommitment(SigningCommitmentFlags(
+                SigningCommitmentFlags::THEIR_COMMITMENT_SIGNED_SENT
+            ),));
+            row["latest_commitment_transaction_hash"] = json!(tx_hash);
+            assert!(inventory(&initial, &row, json!([row]))
+                .await
+                .unwrap()
+                .is_null());
+        }
         let retry = apply(&signed.private, confirm.clone()).await.unwrap();
         assert!(signed.reply == retry.reply);
         let saved = apply(&retry.private, review.clone()).await.unwrap();
@@ -349,7 +438,7 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         serde_json::to_writer(
             socket,
             &json!({
-                "snapshot":state, "row":row, "vectors":vectors, "now":TIME,
+                "snapshot":state, "vectors":vectors, "now":TIME,
             }),
         )
         .unwrap();
