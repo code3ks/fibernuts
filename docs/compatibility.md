@@ -144,6 +144,9 @@ historical side is unsupported.
 
 ## Hosted-LSP target
 
+The [hosted adapter contract v1](hosted-lsp-contract.md) specifies tenant authorization, wallet
+funding, client signing and the recovery evidence required at each channel transition.
+
 The release candidate includes the merged hosted-LSP runtime and SDK. It supplies tenant
 registration, tenant-scoped Biscuit authorization, hosted channel state, remote signing requests,
 and restart-aware delivery. The reference Compose stack runs standalone nodes. Enabling hosted
@@ -173,17 +176,19 @@ the channel transaction with `open_channel_with_external_funding`.
 Once Fiber returns `unsigned_funding_tx`, the transaction structure is frozen. The client may fill
 only the witnesses for wallet-controlled inputs. It must not rebuild or change inputs, outputs,
 output data, cell dependencies, or the channel identifier. The signed transaction is returned with
-`submit_signed_funding_tx`; the wallet must not separately broadcast a different transaction.
+`submit_signed_funding_tx`. The wallet signs only. Fiber handles broadcast.
 
 The integration uses these reviewed APIs and behaviors:
 
 - CCC signer connection and exact network/address inspection;
 - `signOnlyTransaction` or the provider-specific JoyID redirect flow;
 - Fiber `open_channel_with_external_funding`;
-- Fiber `submit_signed_funding_tx`;
-- Fiber `abandon_channel` only before signed submission;
-- conflicting-input recovery or force close after signed submission, as defined by Fiber's
-  external-funding lifecycle.
+- Fiber `submit_signed_funding_tx`.
+
+Only a node operator can use `abandon_channel` before signed submission. Tenant credentials
+cannot call it. After possible submission, reconcile the original inputs and funding outpoint.
+A deliberate conflicting spend before broadcast or a force close after confirmation requires
+a separate review under the [hosted recovery rules](hosted-lsp-contract.md#funding-and-close-recovery).
 
 Funding review must show the network, funding lock, RUSD type script, RUSD amount, CKB capacity,
 known fees, LSP identity, and recovery consequence before requesting a signature. Root wallet keys

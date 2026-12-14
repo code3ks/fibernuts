@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FiberNuts hosted channel checkpoint v1",
+  "description": "Client-side index of durable evidence for one testnet opening. The referenced signer and wallet records remain private.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "revision", "operation", "profile", "tenant", "stage"],
+  "properties": {
+    "version": { "const": 1 },
+    "revision": {
+      "description": "Monotonic local compare-and-swap revision for this operation, independent of SDK signer revisions.",
+      "type": "integer", "minimum": 0, "maximum": 9007199254740991
+    },
+    "operation": { "type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32 },
+    "profile": {
+      "description": "Immutable local profile identifier, binding both service origins, Public T, the genesis hash and the exact RUSD script.",
+      "$ref": "#/$defs/hash"
+    },
+    "tenant": { "type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64 },
+    "stage": {
+      "enum": [
+        "Unregistered", "CredentialIssued", "SignerRestored", "FundingReview",
+        "ProposalVerified", "AwaitingWalletSignature", "FundingDispatchRecorded",
+        "FundingSubmitted", "ChannelPending", "ChannelReady", "Closing", "Closed"
+      ]
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel_id", "funding_tx_hash"],
+      "properties": {
+        "channel_id": { "$ref": "#/$defs/hash" },
+        "funding_tx_hash": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "problem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["Recoverable", "Failed"] },
+        "reason": { "type": "string" }
+      }
+    }
+  },
+  "$defs": {
+    "hash": { "type": "string", "pattern": "^0x[0-9a-f]{64}$", "maxLength": 66 }
+  },
+  "if": {
+    "properties": { "stage": { "enum": ["Unregistered", "CredentialIssued", "SignerRestored", "FundingReview"] } }
+  },
+  "then": { "properties": { "binding": false } },
+  "else": { "properties": { "binding": true }, "required": ["binding"] },
+  "dependentSchemas": {
+    "problem": {
+      "oneOf": [
+        {
+          "properties": {
+            "stage": { "not": { "const": "Closed" } },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Recoverable" },
+                "reason": {
+                  "enum": ["AuthExpired", "ScopeMismatch", "UnknownData", "SignerUnavailable",
+                    "SignerConflict", "StorageFailure", "UnknownOutcome", "ChainConflict", "ProtectionUnavailable"]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "stage": { "enum": ["FundingReview", "ProposalVerified", "AwaitingWalletSignature"] },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Failed" },
+                "reason": { "enum": ["UserDeclined", "OpeningRejected"] }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "stage": { "enum": ["FundingDispatchRecorded", "FundingSubmitted"] },
+            "problem": {
+              "type": "object",
+              "properties": {
+                "status": { "const": "Failed" },
+                "reason": { "const": "FundingAborted" }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
