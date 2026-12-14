@@ -1,0 +1,9 @@
+# For a pre-existing TLS proxy. Attach only that proxy to this dedicated network.
+services:
+  lsp-node:
+    networks: [default, ingress]
+
+networks:
+  ingress:
+    external: true
+    name: fibernuts_lsp_ingress

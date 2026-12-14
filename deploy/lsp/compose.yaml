@@ -1,0 +1,128 @@
+name: fibernuts-lsp
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options:
+      max-size: "2m"
+      max-file: "3"
+
+services:
+  provision:
+    profiles: [operator]
+    build: .
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - node:/state
+      - tenants:/tenants
+      - issuer:/issuer
+      - probe:/probe
+      - backups:/backups
+
+  lsp-node:
+    <<: *service
+    image: nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec
+    entrypoint: ["/bin/sh", "/start.sh"]
+    stop_grace_period: 60s
+    cpus: 0.50
+    mem_limit: 160m
+    pids_limit: 96
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m,mode=1777"]
+    volumes:
+      - ./start.sh:/start.sh:ro
+      - node:/state
+      # RC2 derives the runtime directory from --dir, even with LSP_BASE_DIR set.
+      - tenants:/state/lsp
+      - backups:/state/fiber/backups
+      - issuer:/issuer:ro
+      - probe:/probe:ro
+    environment:
+      RUST_LOG: error
+      TOKIO_WORKER_THREADS: "2"
+      FIBER_STORE_SYNC_WRITES: "true"
+      FIBER_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT: "0"
+      FIBER_MAX_INBOUND_PEERS: "4"
+      FIBER_MIN_OUTBOUND_PEERS: "2"
+      RPC_ENABLED_MODULES: info,lsp,channel,invoice,payment,watchtower
+      RPC_BISCUIT_PRIVATE_KEY_PATH: /issuer/private
+      LSP_TOKEN_TTL_SECS: "86400"
+      LSP_MAX_ACTIVE_TENANTS: "4"
+      LSP_MAX_BUFFER_DURATION_MS: "86400000"
+      LSP_MAX_PENDING_DELIVERIES: "32"
+      LSP_MAX_PENDING_DELIVERIES_PER_TENANT: "8"
+      LSP_MAX_WATCH_CHANNELS: "32"
+      LSP_MAX_WATCH_CHANNELS_PER_TENANT: "4"
+      LSP_MAX_WATCH_PREIMAGES: "128"
+      LSP_MAX_WATCH_PREIMAGES_PER_TENANT: "16"
+    healthcheck:
+      test: ["CMD-SHELL", "fnn-cli --auth-token-file /probe/token lsp lsp_get_status >/dev/null 2>&1 && rm -f /state/first-start"]
+      interval: 20s
+      start_interval: 4s
+      timeout: 6s
+      start_period: 45s
+      retries: 3
+
+  status:
+    <<: *service
+    image: node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+    network_mode: service:lsp-node
+    depends_on:
+      lsp-node:
+        condition: service_healthy
+        restart: true
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 36
+    volumes:
+      - ./status.mjs:/status.mjs:ro
+      - probe:/probe:ro
+    command: ["node", "--max-old-space-size=24", "/status.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:http').get('http://127.0.0.1:8093/healthz', r => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 30s
+      start_interval: 4s
+      timeout: 7s
+      start_period: 15s
+      retries: 3
+
+  edge:
+    profiles: [https]
+    image: caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+    restart: unless-stopped
+    depends_on:
+      status:
+        condition: service_healthy
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 48
+    environment:
+      LSP_DOMAIN: ${LSP_DOMAIN:-localhost}
+    ports:
+      - "${LSP_HTTP_BIND:-80}:80"
+      - "${LSP_HTTPS_BIND:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+      - caddy-config:/config
+    logging:
+      driver: local
+      options: { max-size: "2m", max-file: "3" }
+
+volumes:
+  node:
+  tenants:
+  issuer:
+  probe:
+  backups:
+  tls:
+  caddy-config:

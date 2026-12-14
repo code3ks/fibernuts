@@ -1,0 +1,16 @@
+# Deliberately excluded from the service deployment. Only for fresh, disposable state.
+services:
+  tenant-drill:
+    profiles: [drill]
+    build:
+      context: .
+      target: drill
+    network_mode: service:lsp-node
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - issuer:/issuer:ro
+      - probe:/probe:ro
+      - tenants:/tenants:ro

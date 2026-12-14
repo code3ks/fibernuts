@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: make evidence-ci
+      - run: make evidence-ci lsp-ci
 
   mint:
     runs-on: ubuntu-latest
