@@ -1,0 +1,249 @@
+// Private provider boundary for a single, explicitly enrolled device. No RPC credentials here.
+import { createHash, createPublicKey, verify } from "node:crypto";
+import { openSync, closeSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual as equal } from "node:util";
+
+const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })).toString("base64url");
+const genesis = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+const asset = {
+  codeHash: "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a",
+  hashType: "type",
+  args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
+};
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const channel = value => typeof value === "string" && /^0x[a-f0-9]{64}$/.test(value);
+const bearer = value => typeof value === "string" && value.length <= 16384 && /^[A-Za-z0-9_-]+={0,2}$/.test(value);
+
+export function checkProvider(info, node) {
+  requireThat(info?.network === "ckb-testnet" && info.public_node_id === node &&
+    info.chain_hash === genesis && info.fiber_version === "0.11.0-rc2" &&
+    info.fiber_commit === "b6f722f-dirty 2026-12-02" &&
+    equal(info.asset, { symbol: "RUSD", decimals: 8,
+      script: { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args } }), 503);
+}
+
+export class Denied extends Error {
+  constructor(status) {
+    super("Request rejected");
+    this.status = status;
+  }
+}
+
+function requireThat(ok, status = 403) {
+  if (!ok) throw new Denied(status);
+}
+
+function fields(object, names) {
+  requireThat(object && typeof object === "object" && !Array.isArray(object) &&
+    equal(Object.keys(object).sort(), names.split(" ").sort()));
+}
+
+function deviceKey(approval) {
+  fields(approval, "profile context node origin tenant root device");
+  const { profile, context, tenant, node, root, device, origin } = approval;
+  requireThat([profile, context, tenant].every(hash) &&
+    [node, root].every(s => typeof s === "string" && /^0[23][a-f0-9]{64}$/.test(s)));
+  requireThat(typeof device === "string" && /^04[a-f0-9]{128}$/.test(device) &&
+    typeof origin === "string" && new URL(origin).protocol === "https:" && new URL(origin).origin === origin);
+  const raw = Buffer.from(device, "hex");
+  return createPublicKey({
+    key: { kty: "EC", crv: "P-256", x: raw.subarray(1, 33).toString("base64url"),
+      y: raw.subarray(33).toString("base64url") },
+    format: "jwk",
+  });
+}
+
+function decode(value) {
+  const bytes = Buffer.from(value, "base64url");
+  requireThat(bytes.toString("base64url") === value);
+  return bytes;
+}
+
+function authenticate(body, token, approval, key, now) {
+  requireThat(typeof body === "string" && body.length <= 16384);
+  const parts = body.split(".");
+  const [protectedPart, encoded, signature] = parts;
+  requireThat(parts.length === 3 && protectedPart === header && signature.length === 86);
+  requireThat(verify("sha256", Buffer.from(header + "." + encoded),
+    { key, dsaEncoding: "ieee-p1363" }, decode(signature)));
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(decode(encoded));
+  const p = JSON.parse(json);
+  requireThat(JSON.stringify(p) === json);
+  fields(p, "profile context tenant aud node chain asset mint unit id previous issued expires method params bearer");
+  requireThat(p.profile === approval.profile && p.context === approval.context && p.tenant === approval.tenant &&
+    p.aud === approval.origin && p.node === approval.node && p.chain === genesis && equal(p.asset, asset) &&
+    p.mint === "https://mint.fibernuts.xyz" && p.unit === "rusd");
+  requireThat(hash(p.id) && p.id !== p.previous && (p.previous === null || hash(p.previous)) &&
+    Number.isSafeInteger(p.issued) && p.issued <= now + 5000 && p.expires === p.issued + 30_000 && now < p.expires);
+  const anonymous = p.method === "register" || p.method === "head";
+  requireThat(anonymous ? token === null && p.bearer === null :
+    bearer(token) && p.bearer === digest(token), 401);
+  const args = p.params;
+  switch (p.method) {
+    case "head":
+      fields(args, "pending");
+      requireThat(hash(args.pending) && args.pending !== p.previous && args.pending !== p.id);
+      break;
+    case "register": {
+      fields(args, "root_signer_pubkey request_id signed_at signature");
+      requireThat(args.root_signer_pubkey === approval.root && channel(args.request_id) &&
+        typeof args.signed_at === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(args.signed_at) &&
+        typeof args.signature === "string" && /^[a-f0-9]{128}$/.test(args.signature));
+      const time = Number(args.signed_at);
+      requireThat(time <= now + 30_000 && time >= now - 300_000);
+      break;
+    }
+    case "list_channels":
+      requireThat(equal(args, { include_closed: true }) || equal(args, { only_pending: true }));
+      break;
+    case "get_channel_signing_status":
+    case "get_watchtower_signing_status":
+      fields(args, "channel_id");
+      requireThat(channel(args.channel_id));
+      break;
+    case "reserve_opening": {
+      fields(args, "intent fingerprint");
+      const op = args.intent;
+      fields(op, "tenant operation chain asset counterparty amount expires");
+      requireThat(hash(args.fingerprint) && op.tenant === p.tenant && op.chain === genesis && equal(op.asset, asset) &&
+        op.counterparty === p.node && typeof op.operation === "string" && /^[a-f0-9]{32}$/.test(op.operation) &&
+        Number.isSafeInteger(op.expires) && op.expires > now && typeof op.amount === "string" &&
+        /^[1-9][0-9]{0,38}$/.test(op.amount) && BigInt(op.amount) < (1n << 128n));
+      break;
+    }
+    default: throw new Denied(403);
+  }
+  return p;
+}
+
+// Explicit provisioning only. Loss of the database must never silently reset a device's cursor.
+export function enroll(path, approval) {
+  deviceKey(approval);
+  closeSync(openSync(path, "wx", 0o600));
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`CREATE TABLE device (
+      id INTEGER PRIMARY KEY CHECK(id=1), approval TEXT NOT NULL, head TEXT, bearer TEXT, opening TEXT,
+      suspended INTEGER NOT NULL DEFAULT 0, enabled_at INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE requests (id TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;`);
+    db.prepare("INSERT INTO device(id, approval) VALUES(1, ?)").run(JSON.stringify(approval));
+  } finally {
+    db.close();
+  }
+}
+
+function openLedger(path, approval) {
+  closeSync(openSync(path, "r+"));
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA synchronous = FULL");
+    requireThat(equal(approval, JSON.parse(db.prepare("SELECT approval FROM device WHERE id=1").get().approval)));
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+// An operator can stop reissuance even while the old credential is still valid
+// at Fiber. Lifting the hold preserves the nonce and replay history.
+export function setSuspended(path, approval, suspended) {
+  requireThat(typeof suspended === "boolean");
+  const db = openLedger(path, approval);
+  try {
+    const update = db.prepare("UPDATE device SET bearer=NULL, suspended=?, enabled_at=? WHERE id=1 AND suspended!=?");
+    requireThat(update.run(Number(suspended), Date.now(), Number(suspended)).changes === 1, 409);
+  } finally {
+    db.close();
+  }
+}
+
+export function registry(path, expected, rpc) {
+  const approval = Object.freeze(structuredClone(expected));
+  const key = deviceKey(approval);
+  const db = openLedger(path, approval);
+  const get = db.prepare("SELECT * FROM device WHERE id=1");
+  const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
+  const prune = db.prepare("DELETE FROM requests WHERE expires <= ?");
+  const advance = db.prepare("UPDATE device SET head=? WHERE id=1 AND head IS ?");
+  const rotate = db.prepare("UPDATE device SET bearer=? WHERE id=1 AND head=? AND suspended=0 AND enabled_at=?");
+  const reserve = db.prepare("UPDATE device SET opening=? WHERE id=1 AND head=? AND (opening IS NULL OR opening=?)");
+
+  function claim(p, now) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const state = get.get();
+      prune.run(now);
+      requireThat(remember.run(p.id, p.expires).changes === 1, 409);
+      if (p.method === "head") {
+        requireThat(state.head === p.previous || state.head === p.params.pending, 409);
+        // If the original request was delayed, it must never advance this cursor
+        // after the client has reconciled it as absent.
+        if (state.head === p.previous) remember.run(p.params.pending, now + 300_001);
+      } else {
+        requireThat(!state.suspended && p.issued >= state.enabled_at, 401);
+        if (p.method === "register") {
+          const at = Number(p.params.signed_at);
+          requireThat(at >= state.enabled_at, 401);
+          requireThat(remember.run(p.params.request_id, at + 300_001).changes === 1, 409);
+        } else {
+          requireThat(p.bearer === state.bearer, 401);
+        }
+        requireThat(advance.run(p.id, p.previous).changes === 1, 409);
+      }
+      db.exec("COMMIT");
+      return state;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async function read(method, params, token, head) {
+    try {
+      return await rpc(method, params, token);
+    } catch (error) {
+      if (error instanceof Denied && error.status === 401) {
+        db.prepare("UPDATE device SET suspended=1, bearer=NULL WHERE id=1 AND head=?").run(head);
+      }
+      throw error;
+    }
+  }
+
+  return {
+    close: () => db.close(),
+    async handle(body, token) {
+      const now = Date.now();
+      const p = authenticate(body, token, approval, key, now);
+      // Persist replay protection before dispatch, including on a lost upstream reply.
+      const state = claim(p, now);
+      if (p.method === "head") {
+        return { id: p.id, result: state.head === p.previous ? "before" : "after" };
+      }
+      let result;
+      if (p.method === "register") {
+        const registered = await rpc("lsp_register_tenant", p.params, null);
+        requireThat(registered?.tenant?.root_signer_pubkey === approval.root &&
+          registered.tenant.tenant_id === approval.tenant && bearer(registered.access_token));
+        requireThat(rotate.run(digest(registered.access_token), p.id, state.enabled_at).changes === 1, 409);
+        result = JSON.stringify(registered);
+      } else if (p.method === "reserve_opening") {
+        // Check the actual Biscuit and epoch with FNN. No funding RPC exists at this boundary.
+        const list = await read("list_channels", { only_pending: true }, token, p.id);
+        requireThat(equal(list, { channels: [] }) && p.params.intent.expires > Date.now(), 409);
+        const intent = digest(JSON.stringify(p.params));
+        requireThat(reserve.run(intent, p.id, intent).changes === 1, 409);
+        result = p.params.fingerprint;
+      } else {
+        result = JSON.stringify(await read(p.method, p.params, token, p.id));
+      }
+      const current = get.get();
+      requireThat(current.head === p.id && !current.suspended &&
+        current.enabled_at === state.enabled_at && Date.now() < p.expires, 409);
+      return { id: p.id, result };
+    },
+  };
+}

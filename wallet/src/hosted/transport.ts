@@ -1,0 +1,101 @@
+import { check, type Approval, type HostedProfile, randomId, sha256, SignerError, utf8 } from "./profile";
+import type { Vault } from "./vault";
+
+type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
+  | "get_watchtower_signing_status" | "reserve_opening";
+const MAX_RESPONSE = 256 * 1024;
+
+function base64url(data: Uint8Array) {
+  return btoa(Array.from(data, c => String.fromCharCode(c)).join(""))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+const header = base64url(utf8.encode(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })));
+
+async function read(response: Response, expected: string): Promise<string> {
+  check(response.headers.get("content-type")?.split(";")[0] === "application/json", "UnknownData");
+  const reader = response.body?.getReader();
+  check(reader, "UnknownData");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0;
+  let raw = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      check(size <= MAX_RESPONSE, "UnknownData");
+      raw += decoder.decode(value, { stream: true });
+    }
+    raw += decoder.decode();
+    const body = JSON.parse(raw);
+    check(body?.id === expected && typeof body.result === "string" &&
+      raw === JSON.stringify({ id: expected, result: body.result }), "UnknownData");
+    return body.result;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+}
+
+export class Transport {
+  constructor(
+    private readonly vault: Vault, private readonly profile: HostedProfile, private readonly approval: Approval,
+  ) {}
+
+  // After a lost reply only the two already recorded cursor values may be adopted.
+  // An older database must never learn a new head and continue signing.
+  async recover(signal: AbortSignal): Promise<void> {
+    const { pending, head } = this.vault.cursor;
+    if (pending === null) return;
+    const match = await this.send("head", { pending }, signal);
+    check(match === "before" || match === "after", "SignerConflict");
+    await this.vault.step({ type: "inspect" }, { head: match === "after" ? pending : head, pending: null });
+  }
+
+  async send(method: Method, params: unknown, signal: AbortSignal): Promise<string> {
+    const { vault, profile, approval } = this;
+    const { head, pending } = vault.cursor;
+    check(method === "head" ? pending !== null : pending === null, "SignerConflict");
+    const token = method === "register" || method === "head"
+      ? null : await vault.step<string>({ type: "access" });
+    const now = Date.now();
+    const id = randomId();
+    const scope = {
+      profile: approval.profile, context: approval.context, tenant: approval.tenant,
+      aud: profile.origin, node: profile.node, chain: profile.chain,
+      asset: profile.asset, mint: profile.mint, unit: profile.unit,
+    };
+    const payload = {
+      ...scope, id, previous: head, issued: now, expires: now + 30_000,
+      method, params, bearer: token ? await sha256(token) : null,
+    };
+    const signingInput = header + "." + base64url(utf8.encode(JSON.stringify(payload)));
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" }, vault.device.signer, utf8.encode(signingInput),
+    );
+    if (method !== "head") await vault.step({ type: "inspect" }, { pending: id, checkedAt: null });
+    const headers: Record<string, string> = { "Content-Type": "application/jose" };
+    if (token) headers.Authorization = "Bearer " + token;
+    try {
+      signal.throwIfAborted();
+      const response = await fetch(profile.origin + "/v1/tenant", {
+        method: "POST", headers, body: signingInput + "." + base64url(new Uint8Array(signature)),
+        cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      });
+      signal.throwIfAborted();
+      if (response.status === 401) throw new SignerError("AuthExpired");
+      if (response.status === 409) throw new SignerError("SignerConflict");
+      if (response.status === 403) throw new SignerError("ScopeMismatch");
+      check(response.status === 200, "Unavailable");
+      const result = await read(response, id);
+      signal.throwIfAborted();
+      if (method !== "head") await vault.step({ type: "inspect" }, { head: id, pending: null });
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (signal.aborted) throw new SignerError("SignedOut");
+      throw error instanceof SignerError ? error : new SignerError("Unavailable");
+    }
+  }
+}

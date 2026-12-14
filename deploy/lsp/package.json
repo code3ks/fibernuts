@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test status.test.mjs"
+    "test": "node --test status.test.mjs tenant-registry.test.mjs"
   },
   "dependencies": {
     "@biscuit-auth/biscuit-wasm": "0.7.0"
