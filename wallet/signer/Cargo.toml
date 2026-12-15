@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 async-trait = "0.1"
+ckb-jsonrpc-types = "1"
+ckb-types = "1"
 fiber-lsp-sdk = { git = "https://github.com/nervosnetwork/fiber.git", rev = "b6f722f5a5459f56bc253547a713de69e4443b02" }
 fiber-json-types = { git = "https://github.com/nervosnetwork/fiber.git", rev = "b6f722f5a5459f56bc253547a713de69e4443b02", features = ["conversion", "watchtower"] }
 fiber-types = { git = "https://github.com/nervosnetwork/fiber.git", rev = "b6f722f5a5459f56bc253547a713de69e4443b02" }
@@ -25,7 +27,6 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 
 [dev-dependencies]
-ckb-types = "1"
 musig2 = { version = "0.2.4", features = ["secp256k1"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 wasm-bindgen-cli-support = "=0.2.130"

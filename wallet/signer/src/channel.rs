@@ -1,0 +1,590 @@
+//! The v1 checkpoint is an index. Its private evidence and SDK state share one vault commit.
+mod funding;
+mod observation;
+
+use super::{
+    canonical_hex, decode_rpc, signing::BoundOpening, Opening, Result, State, Transaction,
+    CONFLICT, EXPIRED, INVALID, PUDGE, RUSD_ARGS, RUSD_CODE,
+};
+use ckb_jsonrpc_types::Transaction as FundingTx;
+use fiber_json_types::{
+    Hash256, OpenChannelWithExternalFundingResult as Proposal, SubmitSignedFundingTxResult,
+};
+use fiber_lsp_sdk::HostedSession;
+use funding::{Input, Policy};
+use observation::{Chain, Node};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const MAX_REVISION: u64 = 9_007_199_254_740_991;
+const PENDING: &str = "Channel evidence incomplete";
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Stage {
+    Unregistered,
+    CredentialIssued,
+    SignerRestored,
+    FundingReview,
+    ProposalVerified,
+    AwaitingWalletSignature,
+    FundingDispatchRecorded,
+    FundingSubmitted,
+    ChannelPending,
+    ChannelReady,
+    Closing,
+    Closed,
+}
+use Stage::*;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reason {
+    AuthExpired,
+    ScopeMismatch,
+    UnknownData,
+    SignerUnavailable,
+    SignerConflict,
+    StorageFailure,
+    UnknownOutcome,
+    ChainConflict,
+    ProtectionUnavailable,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    UserDeclined,
+    OpeningRejected,
+    FundingAborted,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "status", content = "reason", deny_unknown_fields)]
+enum Problem {
+    Recoverable(Reason),
+    Failed(Failure),
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    channel_id: Hash256,
+    funding_tx_hash: Hash256,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    version: u8,
+    revision: u64,
+    operation: String,
+    profile: String,
+    tenant: String,
+    stage: Stage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<Problem>,
+}
+
+impl Checkpoint {
+    fn terminal(&self) -> bool {
+        self.stage == Closed || matches!(self.problem, Some(Problem::Failed(_)))
+    }
+
+    fn advance(&mut self, stage: Stage, problem: Option<Problem>) -> Result<()> {
+        if self.stage == stage && self.problem == problem {
+            return Ok(());
+        }
+        if self.terminal() || stage < self.stage {
+            return Err(CONFLICT);
+        }
+        self.bump()?;
+        self.stage = stage;
+        self.problem = problem;
+        Ok(())
+    }
+
+    fn bump(&mut self) -> Result<()> {
+        if self.revision >= MAX_REVISION {
+            return Err(CONFLICT);
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn problem(&mut self, reason: Reason) -> Result<()> {
+        self.advance(self.stage, Some(Problem::Recoverable(reason)))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Journal {
+    pub(super) point: Checkpoint,
+    terms: Opening,
+    policy: Policy,
+    attempted: bool,
+    request: Option<Box<fiber_json_types::OpenChannelWithExternalFundingParams>>,
+    proposal: Option<Proposal>,
+    inputs: Vec<Input>,
+    continuation: Option<String>,
+    signed: Option<FundingTx>,
+    close: Option<Value>,
+    close_ack: bool,
+    spend: Option<Hash256>,
+    evidence: Option<Value>,
+}
+
+fn id<const N: usize>() -> Result<String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| CONFLICT)?;
+    Ok(hex::encode(bytes))
+}
+
+impl Journal {
+    pub(super) fn registered(&mut self) -> Result<()> {
+        if self.point.stage == Unregistered {
+            self.point.advance(CredentialIssued, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn checked(&mut self) -> Result<()> {
+        if self.point.stage == Unregistered {
+            return Err(CONFLICT);
+        }
+        if self.point.stage == CredentialIssued {
+            self.point.advance(SignerRestored, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recovering_proposal(&self) -> bool {
+        self.point.stage == FundingReview && self.attempted && !self.point.terminal()
+    }
+
+    pub(super) fn require_signing(&self, channel: Hash256) -> Result<()> {
+        if self.point.stage != ProposalVerified
+            || self.point.terminal()
+            || self.binding()?.channel_id != channel
+        {
+            return Err(CONFLICT);
+        }
+        Ok(())
+    }
+
+    pub(super) fn acknowledged(&self, channel: Hash256) -> bool {
+        self.point.stage >= AwaitingWalletSignature
+            && self.point.binding.is_some_and(|b| b.channel_id == channel)
+    }
+
+    pub(super) fn finished_id(&self) -> Option<String> {
+        self.point
+            .binding
+            .filter(|_| self.point.terminal())
+            .map(|b| hex::encode(b.channel_id.0))
+    }
+
+    fn binding(&self) -> Result<Binding> {
+        self.point.binding.ok_or(CONFLICT)
+    }
+
+    fn bound<'a>(&self, state: &'a State) -> Result<&'a BoundOpening> {
+        state
+            .bound
+            .get(&hex::encode(self.binding()?.channel_id.0))
+            .ok_or(CONFLICT)
+    }
+
+    pub(super) fn validate(
+        &self,
+        state: &State,
+        session: &HostedSession<Transaction>,
+        current: bool,
+    ) -> Result<()> {
+        let p = &self.point;
+        if p.version != 1
+            || p.revision > MAX_REVISION
+            || p.operation != self.terms.operation
+            || !canonical_hex(&p.operation, 32)
+            || !p
+                .profile
+                .strip_prefix("0x")
+                .is_some_and(|v| canonical_hex(v, 64))
+            || p.tenant != session.tenant_id().as_str()
+            || self.terms.tenant != p.tenant
+            || (p.stage >= ProposalVerified) != p.binding.is_some()
+            || p.binding.is_some() != self.proposal.is_some()
+            || (p.stage >= FundingDispatchRecorded) != self.signed.is_some()
+            || (p.stage == AwaitingWalletSignature) != self.continuation.is_some()
+            || (p.stage >= FundingReview) != self.request.is_some()
+            || (p.stage < FundingReview && self.attempted)
+            || (p.stage >= ProposalVerified && !self.attempted)
+            || self
+                .continuation
+                .as_ref()
+                .is_some_and(|v| !canonical_hex(v, 64))
+            || (p.stage != Unregistered && p.revision == 0)
+            || (p.stage < Closing && (self.spend.is_some() || self.close.is_some()))
+            || (self.close_ack && self.close.is_none())
+            || (p.stage >= Closing && self.close.is_none() && self.spend.is_none())
+            || (p.stage >= FundingSubmitted && self.evidence.is_none())
+            || (!current && !p.terminal())
+            || (p.stage < ProposalVerified && !self.inputs.is_empty())
+            || p.stage == Closed && (p.problem.is_some() || self.spend.is_none())
+        {
+            return Err(CONFLICT);
+        }
+        match p.problem {
+            Some(Problem::Failed(Failure::UserDeclined))
+                if p.stage == FundingReview && !self.attempted => {}
+            Some(Problem::Failed(Failure::OpeningRejected))
+                if p.stage == ProposalVerified
+                    && !self.bound(state)?.unresolved()
+                    && self
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| e["rejection"] == "FUNDING_ABORTED") => {}
+            Some(Problem::Failed(Failure::FundingAborted))
+                if matches!(p.stage, FundingDispatchRecorded | FundingSubmitted)
+                    && self.evidence.as_ref().is_some_and(|e| {
+                        e.get("conflict").is_some() && e.get("input").is_some()
+                    }) => {}
+            Some(Problem::Failed(_)) => return Err(CONFLICT),
+            _ => {}
+        }
+        if current {
+            let pending = (p.stage == FundingReview && !p.terminal()).then_some(&self.terms);
+            if state.opening.as_ref() != pending
+                || (self.request.is_some()
+                    && (pending.is_some() || p.binding.is_some())
+                    && json!(funding::request(session)?) != json!(self.request))
+            {
+                return Err(CONFLICT);
+            }
+        }
+        self.policy.check()?;
+        self.terms.check(&p.tenant, state.provider, 0)?;
+        if let Some(proposal) = &self.proposal {
+            let bound = self.bound(state)?;
+            if self.binding()? != funding::binding(proposal)
+                || bound.terms != self.terms
+                || bound.outpoint != funding::outpoint(self.binding()?)
+                || (p.stage >= AwaitingWalletSignature && !bound.both_signed())
+                || self.inputs.is_empty()
+            {
+                return Err(CONFLICT);
+            }
+            funding::verify_inputs(&self.policy, proposal, &self.inputs)?;
+            if let Some(signed) = &self.signed {
+                self.check_signed(signed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_history(state: &State, session: &HostedSession<Transaction>) -> Result<()> {
+    let Some(active) = &state.channel else {
+        return if state.retired.is_empty() {
+            Ok(())
+        } else {
+            Err(CONFLICT)
+        };
+    };
+    let mut operations = std::collections::BTreeSet::new();
+    let mut bindings = std::collections::BTreeSet::new();
+    for (journal, current) in state
+        .retired
+        .iter()
+        .map(|j| (j, false))
+        .chain([(active, true)])
+    {
+        let p = &journal.point;
+        if p.profile != active.point.profile
+            || !operations.insert(&p.operation)
+            || p.binding.is_some_and(|b| !bindings.insert(b.channel_id.0))
+        {
+            return Err(CONFLICT);
+        }
+        journal.validate(state, session, current)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Action {
+    Start {
+        profile: String,
+        amount: String,
+        expires: u64,
+        policy: Box<Policy>,
+    },
+    Reuse,
+    Prepare,
+    Decline,
+    Open,
+    Bind {
+        proposal: String,
+        genesis: String,
+        inputs: Vec<Input>,
+    },
+    Watch,
+    ReviewFunding,
+    Wallet {
+        node: Node,
+    },
+    Record {
+        continuation: String,
+        signed: String,
+    },
+    Observe,
+    Reconcile {
+        chain: Box<Chain>,
+        node: Option<Node>,
+        dispatch: bool,
+    },
+    Submitted {
+        receipt: String,
+    },
+    Close {
+        force: bool,
+        fee_rate: u64,
+        node: Node,
+    },
+    CloseAccepted,
+    Problem {
+        reason: Reason,
+    },
+}
+
+pub(super) async fn apply(
+    state: &mut State,
+    session: &mut HostedSession<Transaction>,
+    expected: Option<Checkpoint>,
+    action: Action,
+    now: u64,
+) -> Result<Value> {
+    if expected.as_ref() != state.channel.as_ref().map(|j| &j.point) {
+        return Err(CONFLICT);
+    }
+    if let Action::Start {
+        profile,
+        amount,
+        expires,
+        policy,
+    } = action
+    {
+        if !profile
+            .strip_prefix("0x")
+            .is_some_and(|v| canonical_hex(v, 64))
+            || state.opening.is_some()
+            || session.pending_channel_key_id().is_some()
+            || state
+                .channel
+                .as_ref()
+                .is_some_and(|old| !old.point.terminal() || old.point.profile != profile)
+        {
+            return Err(CONFLICT);
+        }
+        policy.check()?;
+        let tenant = session.tenant_id().as_str().to_owned();
+        let operation = id::<16>()?;
+        if let Some(old) = state.channel.take() {
+            state.retired.push(old);
+        }
+        if state.retired.iter().any(|v| v.point.operation == operation) {
+            return Err(CONFLICT);
+        }
+        let terms = Opening {
+            operation: operation.clone(),
+            tenant: tenant.clone(),
+            amount,
+            expires,
+            chain: PUDGE.into(),
+            counterparty: hex::encode(state.provider.0),
+            asset: json!({"codeHash":RUSD_CODE,"hashType":"type","args":RUSD_ARGS}),
+        };
+        terms.check(&tenant, state.provider, now)?;
+        let point = Checkpoint {
+            version: 1,
+            revision: 0,
+            operation,
+            tenant,
+            profile,
+            stage: Unregistered,
+            binding: None,
+            problem: None,
+        };
+        let reply = json!({"point":point});
+        state.channel = Some(Journal {
+            point,
+            terms,
+            policy: *policy,
+            attempted: false,
+            request: None,
+            proposal: None,
+            inputs: Vec::new(),
+            continuation: None,
+            signed: None,
+            close: None,
+            close_ack: false,
+            spend: None,
+            evidence: None,
+        });
+        return Ok(reply);
+    }
+    let mut record = state.channel.take().ok_or(CONFLICT)?;
+    if record.point.terminal() {
+        return Err(CONFLICT);
+    }
+    if !matches!(
+        action,
+        Action::Problem { .. }
+            | Action::Decline
+            | Action::ReviewFunding
+            | Action::Observe
+            | Action::Reconcile {
+                dispatch: false,
+                ..
+            }
+            | Action::Record { .. }
+    ) && (state.attempt.is_some() || session.is_token_near_expiry(now, 0))
+    {
+        return Err(EXPIRED);
+    }
+    let stage = record.point.stage;
+    if matches!(
+        action,
+        Action::Prepare
+            | Action::Open
+            | Action::Bind { .. }
+            | Action::Wallet { .. }
+            | Action::Reconcile { dispatch: true, .. }
+    ) {
+        record
+            .terms
+            .check(&record.point.tenant, state.provider, now)?;
+    }
+    let value = match action {
+        Action::Reuse if stage == Unregistered => {
+            record.registered()?;
+            Value::Null
+        }
+        Action::Prepare if stage == SignerRestored => {
+            record.prepare(state, session).await?;
+            record.request = Some(Box::new(funding::request(session)?));
+            record.point.advance(FundingReview, None)?;
+            Value::Null
+        }
+        Action::Decline if stage == FundingReview && !record.attempted => {
+            session
+                .abandon_pending_channel_opening()
+                .await
+                .map_err(|_| CONFLICT)?;
+            state.opening = None;
+            record
+                .point
+                .advance(stage, Some(Problem::Failed(Failure::UserDeclined)))?;
+            Value::Null
+        }
+        Action::Open if stage == FundingReview => {
+            if !record.attempted {
+                record.attempted = true;
+                record.point.bump()?;
+            }
+            let prior = state.retired.iter().rev().find_map(|j| j.point.binding);
+            json!({"intent":record.terms,"request":funding::request(session)?,
+                "supersedes":prior.map(|b| b.channel_id)})
+        }
+        Action::Bind {
+            proposal,
+            genesis,
+            inputs,
+        } if record.recovering_proposal() => {
+            if genesis != PUDGE {
+                return Err(INVALID);
+            }
+            record
+                .bind(state, session, decode_rpc(&proposal)?, inputs)
+                .await?;
+            record.point.advance(ProposalVerified, None)?;
+            Value::Null
+        }
+        Action::Watch if stage == ProposalVerified => record.watch(session).await?,
+        Action::ReviewFunding if stage >= ProposalVerified => {
+            let proposal = record.proposal.as_ref().ok_or(CONFLICT)?;
+            let costs = funding::verify_inputs(&record.policy, proposal, &record.inputs)?;
+            json!({"intent": record.terms, "costs": costs, "binding": record.point.binding})
+        }
+        Action::Wallet { node } if matches!(stage, ProposalVerified | AwaitingWalletSignature) => {
+            record.check_exit(state, session, &node).await?;
+            if record.continuation.is_none() {
+                record.continuation = Some(id::<32>()?);
+            }
+            record.point.advance(AwaitingWalletSignature, None)?;
+            json!({"continuation":record.continuation, "proposal":record.proposal, "inputs":record.inputs})
+        }
+        Action::Record {
+            continuation,
+            signed,
+        } if stage == AwaitingWalletSignature => {
+            if record.continuation.as_ref() != Some(&continuation) {
+                return Err(CONFLICT);
+            }
+            let tx = decode_rpc(&signed)?;
+            record.check_signed(&tx)?;
+            record.signed = Some(tx);
+            record.continuation = None;
+            record.point.advance(FundingDispatchRecorded, None)?;
+            Value::Null
+        }
+        Action::Observe if stage >= ProposalVerified => json!({"inputs":record.inputs}),
+        Action::Reconcile {
+            chain,
+            node,
+            dispatch,
+        } if stage >= FundingDispatchRecorded || (!dispatch && stage >= ProposalVerified) => {
+            record
+                .reconcile(state, session, *chain, node.as_ref(), dispatch, now)
+                .await?
+        }
+        Action::Submitted { receipt } if stage == FundingDispatchRecorded => {
+            let result: SubmitSignedFundingTxResult = decode_rpc(&receipt)?;
+            let binding = record.binding()?;
+            if result.channel_id != binding.channel_id
+                || result.funding_tx_hash != binding.funding_tx_hash
+            {
+                return Err(CONFLICT);
+            }
+            record.evidence = Some(json!({"receipt":result}));
+            record.point.advance(FundingSubmitted, None)?;
+            Value::Null
+        }
+        Action::Close {
+            force,
+            fee_rate,
+            node,
+        } => {
+            record
+                .close(state, session, force, fee_rate, node, now)
+                .await?
+        }
+        Action::CloseAccepted
+            if stage == Closing && record.close.is_some() && !record.close_ack =>
+        {
+            record.close_ack = true;
+            record.point.bump()?;
+            Value::Null
+        }
+        Action::Problem { reason } => {
+            record.point.problem(reason)?;
+            Value::Null
+        }
+        _ => return Err(CONFLICT),
+    };
+    record.validate(state, session, true)?;
+    let reply = json!({"point":record.point,"value":value});
+    state.channel = Some(record);
+    Ok(reply)
+}

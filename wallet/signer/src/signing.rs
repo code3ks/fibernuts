@@ -41,6 +41,13 @@ impl BoundOpening {
         self.lanes[REMOTE].is_some()
     }
 
+    pub(super) fn both_signed(&self) -> bool {
+        self.lanes.iter().all(|lane| {
+            lane.as_ref()
+                .is_some_and(|review| review.response.is_some())
+        })
+    }
+
     pub(super) fn unresolved(&self) -> bool {
         self.lanes.iter().any(Option::is_some)
     }
@@ -57,6 +64,9 @@ pub(super) async fn process(
 ) -> Result<Value> {
     let wire: GetChannelSigningStatusResult = decode_rpc(raw)?;
     let channel = wire.channel_id;
+    if let Some(record) = &state.channel {
+        record.require_signing(channel)?;
+    }
     let bound = state
         .bound
         .get_mut(&hex::encode(channel.0))

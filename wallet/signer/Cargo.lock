@@ -728,6 +728,7 @@ name = "fibernuts-signer"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ckb-jsonrpc-types",
  "ckb-types",
  "fiber-json-types",
  "fiber-lsp-sdk",
