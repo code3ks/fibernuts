@@ -202,6 +202,7 @@ export class Vault {
       if (error === "Signer state conflict") throw new SignerError("SignerConflict");
       if (error === "Insufficient capacity") throw new SignerError("InsufficientCapacity");
       if (error === "Insufficient RUSD") throw new SignerError("InsufficientRUSD");
+      if (error === "Funding inputs changed") throw new SignerError("ChainConflict");
       if (error === "Channel evidence incomplete") throw new SignerError("RecoveryRequired");
       if (error === "Protection unavailable") throw new SignerError("ProtectionUnavailable");
       throw fault;

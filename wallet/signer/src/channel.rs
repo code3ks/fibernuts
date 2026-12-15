@@ -112,6 +112,10 @@ impl Checkpoint {
     }
 
     fn problem(&mut self, reason: Reason) -> Result<()> {
+        // Only a verified observation can lift a chain conflict.
+        if self.problem == Some(Problem::Recoverable(Reason::ChainConflict)) {
+            return Ok(());
+        }
         self.advance(self.stage, Some(Problem::Recoverable(reason)))
     }
 }
@@ -165,6 +169,7 @@ impl Journal {
     pub(super) fn require_signing(&self, channel: Hash256) -> Result<()> {
         if self.point.stage != ProposalVerified
             || self.point.terminal()
+            || self.point.problem == Some(Problem::Recoverable(Reason::ChainConflict))
             || self.binding()?.channel_id != channel
         {
             return Err(CONFLICT);
@@ -333,6 +338,7 @@ pub(super) enum Action {
     ReviewFunding,
     Wallet {
         node: Node,
+        chain: Box<Chain>,
     },
     Record {
         continuation: String,
@@ -517,7 +523,12 @@ pub(super) async fn apply(
             let costs = funding::verify_inputs(&record.policy, proposal, &record.inputs)?;
             json!({"intent": record.terms, "costs": costs, "binding": record.point.binding})
         }
-        Action::Wallet { node } if matches!(stage, ProposalVerified | AwaitingWalletSignature) => {
+        Action::Wallet { node, chain }
+            if matches!(stage, ProposalVerified | AwaitingWalletSignature) =>
+        {
+            if !chain.inputs_live(&record.inputs) {
+                return Err("Funding inputs changed");
+            }
             record.check_exit(state, session, &node).await?;
             if record.continuation.is_none() {
                 record.continuation = Some(id::<32>()?);

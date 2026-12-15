@@ -127,6 +127,17 @@ pub(super) fn amount(output: &CellOutput, data: &JsonBytes) -> Result<u128> {
     }
 }
 
+// RC2 uses a serialized WitnessArgs with a zeroed 65-byte lock. Its length
+// prefix and field offsets are nonzero even though no one has signed it.
+fn placeholder(witness: &JsonBytes) -> bool {
+    witness.is_empty()
+        || witness.as_bytes()
+            == packed::WitnessArgs::new_builder()
+                .lock(Some(ckb_types::bytes::Bytes::from_static(&[0; 65])).pack())
+                .build()
+                .as_slice()
+}
+
 // Verify the net contribution of each owner. V1 has no separate LSP fee or third-party outputs.
 pub(super) fn verify_inputs(
     policy: &Policy,
@@ -146,6 +157,7 @@ pub(super) fn verify_inputs(
         || ctx.local_reserved_ckb_amount > policy.max_reserve
         || ctx.local_reserved_ckb_amount <= policy.max_close_fee
         || tx.witnesses.len() > tx.inputs.len()
+        || tx.witnesses.first().is_some_and(|w| !placeholder(w))
     {
         return Err(INVALID);
     }
@@ -420,7 +432,7 @@ impl Journal {
                 .iter()
                 .skip(1)
                 .ne(original.witnesses.iter().skip(1))
-            || signed.witnesses.first() == original.witnesses.first()
+            || placeholder(&signed.witnesses[0])
             || signed.witnesses[0].as_bytes().iter().all(|b| *b == 0)
         {
             return Err(INVALID);

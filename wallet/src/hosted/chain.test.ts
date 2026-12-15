@@ -50,6 +50,16 @@ describe("independent CKB observations", () => {
     expect((await chain.scan(binding, [coin])).observation).toEqual({ type: "absent", inputs: [coin] });
   });
 
+  it.each(["proposal", "retry"])("rejects a replaced tip during %s input checks", async step => {
+    let block = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_live_cell") return { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
+      if (method === "get_block_hash" && param === "0x13") return id(String(++block));
+    });
+    const read = step === "proposal" ? chain.inputs(transaction(coin.out_point)) : chain.scan(binding, [coin]);
+    await expect(read).rejects.toMatchObject({ reason: "ChainConflict" });
+  });
+
   it("never treats a missing cell or a different index as proof of a competing spend", async () => {
     const chain = reader((method, param) => {
       if (method === "get_live_cell") return { status: "unknown", cell: null };
@@ -79,13 +89,19 @@ describe("independent CKB observations", () => {
       }
       if (method !== "get_transaction") return;
       if (param === id("a")) return mined(id("a"), coin.out_point);
-      if (param === id("6")) return mined(id("6"), point(id("5")));
+      if (param === id("7")) return mined(id("7"), point(id("8")));
+      if (param === id("6")) {
+        const claim = mined(id("6"), point(id("5")));
+        claim.transaction.inputs.push({ previous_output: point(id("7")), since: "0x0" });
+        return claim;
+      }
       const spend = mined(id("5"), point(id("a")));
       spend.transaction.outputs = [{ ...coin.output, lock: config.policy.commitment_lock }];
       return spend;
     });
     expect((await chain.scan(binding, [coin])).observation).toMatchObject({
       type: "confirmed", live: null, spend: { hash: id("5") }, settlements: [{ hash: id("6") }],
+      sponsors: [{ hash: id("7"), confirmations: 4 }],
     });
   });
 

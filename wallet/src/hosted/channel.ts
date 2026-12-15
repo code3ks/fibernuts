@@ -124,7 +124,10 @@ export class HostedChannel {
       } catch (e) {
         const error = e instanceof SignerError ? e : new SignerError("UnknownData");
         const current = this.checkpoint;
-        if (!signal.aborted && current && current.stage !== "Closed" && current.problem?.status !== "Failed" &&
+        // A fresh observation can invalidate an approval. Recording the stale
+        // approval as a new fault would invalidate the next review too.
+        const stale = error.reason === "SignerConflict" && current?.revision !== point?.revision;
+        if (!stale && !signal.aborted && current && current.stage !== "Closed" && current.problem?.status !== "Failed" &&
             error.reason !== "StorageFailure") {
           await this.#step({ kind: "problem", reason: reason(error) });
         }
@@ -205,7 +208,9 @@ export class HostedChannel {
   walletRequest(expected: Checkpoint) {
     return this.#run(expected, async signal => {
       const node = await this.#node(signal);
-      return this.#step<WalletRequest>({ kind: "wallet", node });
+      const chain = await this.#chain(signal);
+      signal.throwIfAborted();
+      return this.#step<WalletRequest>({ kind: "wallet", node, chain });
     });
   }
 
@@ -219,11 +224,15 @@ export class HostedChannel {
     }, true);
   }
 
-  async #observe(signal: AbortSignal, dispatch: boolean, monitor?: ProtectionMonitor) {
-    const { binding } = this.checkpoint!;
+  async #chain(signal: AbortSignal) {
+    const binding = this.checkpoint?.binding;
     check(binding, "SignerConflict");
     const { inputs } = await this.#step<{ inputs: Cell[] }>({ kind: "observe" });
-    const chain = await new ChainReader(this.#config, signal).scan(binding, inputs);
+    return new ChainReader(this.#config, signal).scan(binding, inputs);
+  }
+
+  async #observe(signal: AbortSignal, dispatch: boolean, monitor?: ProtectionMonitor) {
+    const chain = await this.#chain(signal);
     // The chain can establish a spend even when the tenant cannot be reached.
     let node = null;
     let failure;
@@ -250,11 +259,12 @@ export class HostedChannel {
 
   submitFunding(expected: Checkpoint, monitor: ProtectionMonitor) {
     const { operation } = expected;
+    const funding_tx_hash = expected.binding?.funding_tx_hash;
     return this.#run(expected, async signal => {
       check(this.checkpoint?.stage === "FundingDispatchRecorded", "SignerConflict");
       const { request, node } = await this.#observe(signal, true, monitor);
       if (request) {
-        const receipt = await this.#owner.rpc.send("submit_signed_funding_tx", { operation, request }, signal,
+        const receipt = await this.#owner.rpc.send("submit_signed_funding_tx", { operation, request, funding_tx_hash }, signal,
           node?.protection?.protected_until);
         await this.#step({ kind: "submitted", receipt });
       }

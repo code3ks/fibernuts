@@ -122,9 +122,11 @@ The normal `serve` command retains the signer-only boundary. The separate
 a private `status.token` with Fiber's `read("lsp")` permission. Only a boolean for this
 tenant's bound channel can leave the provider's liveness check. Never expose either
 operator credential to the browser. Keep the original ledger across restarts. It stores
-the unsigned proposal, public keys, approved shutdown lock and request digests. The
-browser keeps the signed funding transaction and recovery commitments in the sealed
-signer snapshot. Neither service exposes payment or `abandon_channel` RPCs.
+the unsigned proposal, public keys, approved shutdown lock, request digests and matched
+funding and close acknowledgements. An authenticated retry of an acknowledged request
+uses the saved receipt. The browser keeps the signed funding transaction and recovery
+commitments in the sealed signer snapshot. Neither service exposes payment or
+`abandon_channel` RPCs.
 
 Use the private `HostedSigner.channel` interface with the [checkpoint contract](../../docs/hosted-lsp-contract.md#durable-channel-lifecycle).
 Supply the independent HTTPS Pudge RPC origin and the reviewed `ChannelConfig.policy`
@@ -144,7 +146,8 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    starting at input zero, one peer funding lock and no separate service fee.
    Install the public watch data with `channel.watch`. Review each opening lane with
    `reviewOpening` and submit only its current ticket with `submitOpening`.
-3. `channel.walletRequest` requires both lanes and a verified local exit. Its
+3. `channel.walletRequest` requires both lanes and a verified local exit. It rechecks
+   every frozen input against the independent RPC before each wallet handoff. Its
    continuation can accept one sign-only return through `channel.recordFunding`.
    This operation stores the signed bytes. `channel.submitFunding` rechecks the
    independent chain, current tenant request and protection before sending those
@@ -156,6 +159,10 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    A reviewed `channel.close` request starts reconciliation. An RPC acknowledgement
    or Fiber's waiting flag cannot establish payout. Keep monitoring the original
    funding outpoint and any residual commitment until settlements are confirmed.
+   A cooperative close needs both agreed payouts. A force close needs the matching
+   commitment and net wallet payout after deducting any CKB supplied for settlement.
+   Missing source transactions keep the close pending. If reconciliation changes the
+   checkpoint, review it again before approving a close.
 
 This is a private integration surface. The browser wallet connector, independent
 protection service, cooperative close signature approval and funded watchtower

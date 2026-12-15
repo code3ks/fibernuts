@@ -271,11 +271,20 @@ fn reconcile(observation: &Value, node: &Value, dispatch: bool) -> Value {
 
 pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commitment: &Value) {
     let mut row = row.clone();
-    let wallet = |r: &Value| json!({"kind":"wallet","node":node_view(private,r,true)});
+    let wallet = |r: &Value| {
+        json!({"kind":"wallet","node":node_view(private,r,true),
+        "chain":{"genesis":PUDGE,"observation":{"type":"absent","inputs":inputs(proposal)}}})
+    };
     assert!(act(private, wallet(&row)).await.is_err());
     row["state"] = json!(ChannelState::SigningCommitment(SigningCommitmentFlags(
         SigningCommitmentFlags::COMMITMENT_SIGNED_SENT
     )));
+    let mut changed = wallet(&row);
+    changed["chain"]["observation"]["inputs"][0]["data"] = json!("0x");
+    assert_eq!(
+        act(private, changed).await.err(),
+        Some("Funding inputs changed")
+    );
     let approved = next(private, wallet(&row), "AwaitingWalletSignature").await;
     let original = &proposal["unsigned_funding_tx"];
     let mut signed = original.clone();
@@ -284,8 +293,15 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     let mut wrong = record.clone();
     wrong["continuation"] = json!("replayed");
     assert!(act(&approved.private, wrong.clone()).await.is_err());
+    let placeholder = ckb_types::packed::WitnessArgs::new_builder()
+        .lock(Some(ckb_types::bytes::Bytes::from(vec![0; 65])).pack())
+        .build();
     for (path, value) in [
         ("/witnesses/0", json!("0x00")),
+        (
+            "/witnesses/0",
+            json!(format!("0x{}", hex::encode(placeholder.as_slice()))),
+        ),
         ("/witnesses/1", json!("0x11")),
         ("/outputs/0/capacity", json!("0x2")),
     ] {
@@ -403,7 +419,7 @@ async fn close_and_abort(
     let coop =
         json!({"kind":"close","force":false,"fee_rate":1000,"node":node_view(ready,row,false)});
     assert!(act(pending, coop.clone()).await.is_err());
-    let cooperative = next(ready, coop, "Closing").await;
+    let cooperative = next(ready, coop.clone(), "Closing").await;
     assert_eq!(
         output(&cooperative)["value"]["close_script"],
         policy()["shutdown"]
@@ -426,6 +442,43 @@ async fn close_and_abort(
     row["state"] = json!(ChannelState::Closed(CloseFlags(CloseFlags::COOPERATIVE)));
     next(
         &cooperative.private,
+        reconcile(&spent, &node_view(ready, &row, false), false),
+        "Closing",
+    )
+    .await;
+    let mut two_party = tx.clone();
+    two_party["outputs"][0]["capacity"] = json!(format!("0x{:x}", 18_099_999_000u64));
+    let mut remote = two_party["outputs"][0].clone();
+    remote["lock"] = policy()["peer"].clone();
+    two_party["outputs"].as_array_mut().unwrap().push(remote);
+    two_party["outputs_data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!("0x{}", "00".repeat(16))));
+    spent["spend"] = mined(&two_party);
+    row["shutdown_transaction_hash"] = spent["spend"]["hash"].clone();
+    let mut shallow = spent.clone();
+    let mut replaced = two_party.clone();
+    replaced["outputs"][0]["capacity"] = json!(format!("0x{:x}", 18_099_999_100u64));
+    shallow["spend"] = mined(&replaced);
+    shallow["spend"]["confirmations"] = json!(1);
+    let observed = next(
+        &cooperative.private,
+        reconcile(&shallow, &Value::Null, false),
+        "Closing",
+    )
+    .await;
+    assert!(act(&observed.private, coop.clone()).await.is_err());
+    let live = next(
+        &observed.private,
+        reconcile(observation, &coop["node"], false),
+        "Closing",
+    )
+    .await;
+    let retried = next(&live.private, coop, "Closing").await;
+    assert_eq!(output(&retried)["value"], output(&cooperative)["value"]);
+    next(
+        &observed.private,
         reconcile(&spent, &node_view(ready, &row, false), false),
         "Closed",
     )
@@ -472,6 +525,40 @@ async fn close_and_abort(
     tx["inputs"][0]["previous_output"]["tx_hash"] = spent["spend"]["hash"].clone();
     tx["outputs"][0]["capacity"] = commitment["outputs"][0]["capacity"].clone();
     spent["settlements"] = json!([mined(&tx)]);
+    let mut sponsored = spent.clone();
+    let mut claim = tx.clone();
+    let mut source = tx.clone();
+    source["inputs"][0]["previous_output"] =
+        json!({"tx_hash":format!("0x{}", "99".repeat(32)),"index":"0x0"});
+    source["outputs"][0]["type"] = Value::Null;
+    source["outputs_data"][0] = json!("0x");
+    source["outputs"][0]["capacity"] = json!(format!("0x{:x}", 20_000_000_000u64));
+    let parent = mined(&source);
+    claim["inputs"].as_array_mut().unwrap().push(json!({
+        "since":"0x0","previous_output":{"tx_hash":parent["hash"],"index":"0x0"}
+    }));
+    sponsored["settlements"] = json!([mined(&claim)]);
+    next(
+        &wait.private,
+        reconcile(&sponsored, &final_node, false),
+        "Closing",
+    )
+    .await;
+    sponsored["sponsors"] = json!([parent]);
+    next(
+        &wait.private,
+        reconcile(&sponsored, &final_node, false),
+        "Closing",
+    )
+    .await;
+    claim["outputs"][0]["capacity"] = json!(format!("0x{:x}", 56_199_998_000u64));
+    sponsored["settlements"] = json!([mined(&claim)]);
+    next(
+        &wait.private,
+        reconcile(&sponsored, &final_node, false),
+        "Closed",
+    )
+    .await;
     for (pointer, wrong) in [
         ("/outputs/0/lock", policy()["peer"].clone()),
         ("/outputs/0/capacity", json!("0x1")),
@@ -557,6 +644,41 @@ async fn close_and_abort(
         "Recoverable"
     );
     conflict["spender"]["confirmations"] = json!(4);
+    for (field, value) in [
+        ("local_balance", json!("0x1")),
+        ("remote_balance", json!("0x1")),
+        (
+            "latest_commitment_transaction_hash",
+            json!(format!("0x{}", "44".repeat(32))),
+        ),
+    ] {
+        let mut wrong = row.clone();
+        wrong[field] = value;
+        let blocked = next(
+            dispatch,
+            reconcile(&conflict, &node_view(dispatch, &wrong, true), false),
+            "FundingDispatchRecorded",
+        )
+        .await;
+        assert_eq!(
+            checkpoint(&blocked.private)["problem"]["status"],
+            "Recoverable"
+        );
+    }
+    let mut tombstone = row.clone();
+    tombstone["enabled"] = json!(false);
+    tombstone["channel_outpoint"] = Value::Null;
+    tombstone["funding_udt_type_script"] = Value::Null;
+    tombstone["latest_commitment_transaction_hash"] = Value::Null;
+    let mut only_pending = node_view(dispatch, &tombstone, true);
+    only_pending["all"] = json!(json!({"channels":[]}).to_string());
+    let retired = next(
+        dispatch,
+        reconcile(&conflict, &only_pending, false),
+        "FundingDispatchRecorded",
+    )
+    .await;
+    reopen(&retired.private, &only_pending).await;
     let terminal = next(
         dispatch,
         reconcile(&conflict, &abort, false),

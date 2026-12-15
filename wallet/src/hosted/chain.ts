@@ -23,7 +23,7 @@ type Observation =
   | { type: "absent"; inputs: Cell[] }
   | { type: "pending"; transaction: FundingTransaction }
   | { type: "conflict"; spender: Mined }
-  | { type: "confirmed"; funding: Mined; live: Cell | null; spend: Mined | null; settlements: Mined[] };
+  | { type: "confirmed"; funding: Mined; live: Cell | null; spend: Mined | null; settlements: Mined[]; sponsors: Mined[] };
 
 function hash(value: unknown): asserts value is string {
   check(typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value), "ChainConflict");
@@ -67,10 +67,26 @@ export class ChainReader {
     } catch (e) { throw e instanceof SignerError ? e : new SignerError("Unavailable"); }
   }
 
-  private async genesis() {
+  private async anchorTip() {
     const genesis = await this.rpc<string>("get_block_hash", "0x0");
     check(genesis === PUDGE, "ScopeMismatch");
+    const height = await this.rpc<string>("get_tip_block_number");
+    this.tip = quantity(height);
+    check(this.tip > 0, "ChainConflict");
+    // Live inputs have no mined transaction to anchor. Recheck the original
+    // tip at its height even if the chain grows during the scan.
+    const block = await this.rpc<string>("get_block_hash", height);
+    hash(block);
+    this.anchors.clear();
+    this.anchors.set(height, block);
     return genesis;
+  }
+
+  private async verifyAnchors() {
+    for (const [height, block] of this.anchors) {
+      check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
+    }
+    check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
   }
 
   private async live(point: OutPoint): Promise<Cell | null> {
@@ -84,14 +100,15 @@ export class ChainReader {
   }
 
   async inputs(tx: FundingTransaction) {
-    const genesis = await this.genesis();
     check(Array.isArray(tx?.inputs) && tx.inputs.length > 0 && tx.inputs.length <= 64, "UnknownData");
+    const genesis = await this.anchorTip();
     const inputs: Cell[] = [];
     for (const input of tx.inputs) {
       const cell = await this.live(input.previous_output);
       check(cell, "ChainConflict");
       inputs.push(cell);
     }
+    await this.verifyAnchors();
     return { genesis, inputs };
   }
 
@@ -177,18 +194,23 @@ export class ChainReader {
         }
       }
     }
-    return { type: "confirmed", funding: original, live, spend, settlements };
+    const sponsors = new Map<string, Mined>();
+    for (const tx of settlements) {
+      for (const { previous_output } of tx.transaction.inputs.slice(1)) {
+        const id = previous_output.tx_hash;
+        if (sponsors.has(id)) continue;
+        const source = await this.locate(id);
+        if (source?.hash) sponsors.set(id, source);
+      }
+    }
+    return { type: "confirmed", funding: original, live, spend, settlements, sponsors: [...sponsors.values()] };
   }
 
   async scan(binding: Binding, inputs: Cell[]) {
-    const genesis = await this.genesis();
     check(inputs.length > 0 && inputs.length <= 64, "UnknownData");
-    this.tip = quantity(await this.rpc("get_tip_block_number"));
+    const genesis = await this.anchorTip();
     const observation = await this.observe(binding, inputs);
-    for (const [height, block] of this.anchors) {
-      check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
-    }
-    if (this.anchors.size) check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
+    await this.verifyAnchors();
     return { genesis, observation };
   }
 }

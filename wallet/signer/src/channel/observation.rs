@@ -6,7 +6,7 @@ use fiber_json_types::{
     Channel, ChannelState, CloseFlags, GetChannelSigningStatusResult,
     GetWatchtowerSigningStatusResult, SigningCommitmentFlags,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +54,7 @@ impl Node {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (mut all, mut pending) = inventory::current(state, &self.all, &self.pending)?;
         let row = all.remove(&id).ok_or(PENDING)?;
-        if !inventory::matches_binding(state, journal.bound(state)?, &row)
+        if !journal.matches_actor(state, &row)?
             || row.state.is_pending() != pending.contains_key(&id)
             || pending
                 .remove(&id)
@@ -67,7 +67,7 @@ impl Node {
         Ok(row)
     }
 
-    fn aborted(&self, journal: &Journal, state: &State) -> Result<bool> {
+    fn aborted(&self, journal: &Journal, state: &State, exit: Option<Hash256>) -> Result<bool> {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (all, pending) = inventory::current(state, &self.all, &self.pending)?;
         let Some(row) = pending.get(&id) else {
@@ -75,6 +75,10 @@ impl Node {
         };
         if row.state != ChannelState::Closed(CloseFlags(CloseFlags::FUNDING_ABORTED))
             || row.shutdown_transaction_hash.is_some()
+            || row
+                .latest_commitment_transaction_hash
+                .as_ref()
+                .is_some_and(|h| Some(h.0) != exit.map(|e| e.0))
             || !clear(row)
         {
             return Ok(false);
@@ -89,6 +93,19 @@ impl Node {
 }
 
 impl Journal {
+    // This profile supports the opening balances only. A later payment needs
+    // its own verified commitment before it can change either side.
+    fn matches_actor(&self, state: &State, row: &Channel) -> Result<bool> {
+        let ctx = self
+            .proposal
+            .as_ref()
+            .and_then(|p| p.opening_context.as_ref())
+            .ok_or(CONFLICT)?;
+        Ok(inventory::matches_binding(state, self.bound(state)?, row)
+            && row.local_balance == ctx.local_amount
+            && row.remote_balance == ctx.remote_amount)
+    }
+
     fn tombstone(&self, state: &State, row: &Channel) -> bool {
         row.pubkey.0 == state.provider.0
             && !row.is_public
@@ -110,7 +127,7 @@ impl Journal {
         pending: Option<Channel>,
     ) -> Result<()> {
         if let Some(row) = all.as_ref() {
-            if !inventory::matches_binding(state, self.bound(state)?, row) || !clear(row) {
+            if !self.matches_actor(state, row)? || !clear(row) {
                 return Err(CONFLICT);
             }
             if self.point.stage == Closed {
@@ -153,11 +170,31 @@ fn clear(row: &Channel) -> bool {
     row.pending_tlcs.is_empty() && row.offered_tlc_balance == 0 && row.received_tlc_balance == 0
 }
 
+fn live_exit(row: &Channel, exit: Hash256) -> bool {
+    clear(row)
+        && row.shutdown_transaction_hash.is_none()
+        && row.failure_detail.is_none()
+        && row.latest_commitment_transaction_hash == Some(exit.0.into())
+        && matches!(
+            row.state,
+            ChannelState::ChannelReady
+                | ChannelState::AwaitingChannelReady(_)
+                | ChannelState::AwaitingTxSignatures(_)
+        )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Chain {
     genesis: String,
     observation: Observation,
+}
+
+impl Chain {
+    pub(super) fn inputs_live(&self, saved: &[Input]) -> bool {
+        self.genesis == PUDGE
+            && matches!(&self.observation, Observation::Absent { inputs } if inputs == saved)
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,6 +214,8 @@ enum Observation {
         live: Option<Box<Input>>,
         spend: Option<Box<Mined>>,
         settlements: Vec<Mined>,
+        #[serde(default)]
+        sponsors: Vec<Mined>,
     },
 }
 
@@ -262,11 +301,6 @@ impl Journal {
         node: &Node,
     ) -> Result<()> {
         let row = node.row(self, state)?;
-        let ctx = self
-            .proposal
-            .as_ref()
-            .and_then(|p| p.opening_context.as_ref())
-            .ok_or(CONFLICT)?;
         if !self.bound(state)?.both_signed()
             || !node.idle(row.channel_id)
             || row.state
@@ -274,8 +308,6 @@ impl Journal {
                     SigningCommitmentFlags::COMMITMENT_SIGNED_SENT,
                 ))
             || row.latest_commitment_transaction_hash != Some(self.exit(session).await?.0.into())
-            || row.local_balance != ctx.local_amount
-            || row.remote_balance != ctx.remote_amount
             || !clear(&row)
             || row.shutdown_transaction_hash.is_some()
             || row.failure_detail.is_some()
@@ -316,15 +348,14 @@ impl Journal {
         if stage < FundingDispatchRecorded {
             // A pre-dispatch refusal must be definitive. Do not retire a signer
             // with a review, signature or wallet continuation already outstanding.
-            if !matches!(chain.observation, Observation::Absent { ref inputs } if *inputs == self.inputs)
-            {
+            if !chain.inputs_live(&self.inputs) {
                 self.point.problem(Reason::ChainConflict)?;
             } else if let Some(node) = node {
                 let row = node.row(self, state)?;
                 if stage == ProposalVerified
                     && !self.bound(state)?.unresolved()
                     && node.idle(binding.channel_id)
-                    && node.aborted(self, state)?
+                    && node.aborted(self, state, None)?
                 {
                     self.evidence =
                         Some(json!({"rejection":"FUNDING_ABORTED","channel":row.channel_id}));
@@ -335,6 +366,16 @@ impl Journal {
                     ChannelState::Closed(_) | ChannelState::ShuttingDown(_)
                 ) {
                     self.point.problem(Reason::UnknownOutcome)?;
+                } else if self.point.problem == Some(Problem::Recoverable(Reason::ChainConflict))
+                    && matches!(
+                        row.state,
+                        ChannelState::NegotiatingFunding(_) | ChannelState::SigningCommitment(_)
+                    )
+                    && clear(&row)
+                    && row.failure_detail.is_none()
+                    && row.shutdown_transaction_hash.is_none()
+                {
+                    self.point.advance(stage, None)?;
                 }
             } else {
                 self.point.problem(Reason::UnknownOutcome)?;
@@ -370,9 +411,10 @@ impl Journal {
                 if spender.hash == binding.funding_tx_hash {
                     return Err(CONFLICT);
                 }
+                let exit = self.exit(session).await?;
                 if stage <= FundingSubmitted
                     && spender.confirmations >= depth
-                    && node.is_some_and(|n| n.aborted(self, state) == Ok(true))
+                    && node.is_some_and(|n| n.aborted(self, state, Some(exit)) == Ok(true))
                 {
                     self.evidence =
                         Some(json!({"conflict":spender.anchor(),"input":input.out_point}));
@@ -398,6 +440,7 @@ impl Journal {
                 live,
                 spend,
                 settlements,
+                sponsors,
             } => {
                 funding.check()?;
                 self.original(&funding.transaction)?;
@@ -420,23 +463,35 @@ impl Journal {
                         || !spend.consumes(&outpoint)
                         || self.spend.is_some_and(|saved| saved != spend.hash)
                     {
-                        return Err(CONFLICT);
+                        self.point.problem(Reason::ChainConflict)?;
+                        return Ok(Value::Null);
+                    }
+                    // A shallow spend can disappear. Keep the last evidenced
+                    // stage and freeze exposure without pinning its hash yet.
+                    if spend.confirmations < depth || spend.confirmations > funding.confirmations {
+                        if stage < FundingSubmitted {
+                            self.evidence = Some(funding.anchor());
+                        }
+                        self.point.advance(stage.max(FundingSubmitted), conflict)?;
+                        return Ok(Value::Null);
                     }
                     let settled = match row {
-                        Ok(Some(ref row)) if spend.confirmations <= funding.confirmations => {
-                            self.settled(session, row, &spend, &settlements).await
+                        Ok(Some(ref row)) => {
+                            self.settled(session, row, &spend, &settlements, &sponsors)
+                                .await
                         }
                         Err(e) => Err(e),
                         _ => Ok(false),
                     };
                     let paid = settled == Ok(true);
                     if self.spend.is_none() || paid {
-                        self.evidence = Some(
-                            json!({"funding":funding.anchor(),"spend":spend.anchor(),
-                            "settlements":settlements.iter().map(Mined::anchor).collect::<Vec<_>>() }),
-                        );
+                        self.evidence =
+                            Some(json!({"funding":funding.anchor(),"spend":spend.anchor(),
+                            "settlements":settlements.iter().map(Mined::anchor).collect::<Vec<_>>(),
+                            "sponsors":sponsors.iter().map(Mined::anchor).collect::<Vec<_>>() }));
                     }
-                    self.spend = Some(spend.hash);
+                    let first_spend = self.spend.replace(spend.hash).is_none();
+                    let revision = self.point.revision;
                     self.point.advance(
                         if paid { Closed } else { Closing },
                         if paid {
@@ -447,9 +502,13 @@ impl Journal {
                             unavailable
                         },
                     )?;
+                    if first_spend && revision == self.point.revision {
+                        self.point.bump()?;
+                    }
                 } else {
                     let live = live.ok_or(PENDING)?;
                     if !settlements.is_empty()
+                        || !sponsors.is_empty()
                         || live.out_point != outpoint
                         || self.spend.is_some()
                         || funding.transaction.outputs.first() != Some(&live.output)
@@ -461,14 +520,17 @@ impl Journal {
                         self.evidence = Some(funding.anchor());
                     }
                     if stage == Closing {
+                        // A shallow spend may have disappeared. Unblock only
+                        // the saved close, after rechecking the live exit.
+                        if self.point.problem == conflict && !self.close_ack {
+                            let exit = self.exit(session).await?;
+                            if matches!(row, Ok(Some(ref r)) if live_exit(r, exit)) {
+                                self.point.advance(Closing, unavailable)?;
+                            }
+                        }
                         return Ok(Value::Null);
                     }
                     let pending = stage.max(ChannelPending);
-                    let ctx = self
-                        .proposal
-                        .as_ref()
-                        .and_then(|p| p.opening_context.as_ref())
-                        .ok_or(CONFLICT)?;
                     let (next, problem) = match (node, row) {
                         (_, Err(CONFLICT | INVALID)) => (pending, conflict),
                         (Some(n), Ok(Some(r)))
@@ -484,9 +546,7 @@ impl Journal {
                             let exit = self.exit(session).await;
                             if exit.is_ok_and(|hash| {
                                 r.latest_commitment_transaction_hash != Some(hash.0.into())
-                            }) || r.local_balance != ctx.local_amount
-                                || r.remote_balance != ctx.remote_amount
-                            {
+                            }) {
                                 (pending, conflict)
                             } else if !n.protected(self, now) || exit.is_err() {
                                 (
@@ -520,6 +580,7 @@ impl Journal {
         row: &Channel,
         spend: &Mined,
         settlements: &[Mined],
+        sponsors: &[Mined],
     ) -> Result<bool> {
         let ChannelState::Closed(flags) = row.state else {
             return Ok(false);
@@ -540,21 +601,62 @@ impl Journal {
             .as_ref()
             .and_then(|p| p.opening_context.as_ref())
             .ok_or(CONFLICT)?;
-        if row.local_balance != ctx.local_amount || row.remote_balance != ctx.remote_amount {
+        if flags.0 == CloseFlags::COOPERATIVE {
+            let tx = &spend.transaction;
+            if !settlements.is_empty()
+                || !sponsors.is_empty()
+                || tx.inputs.len() != 1
+                || tx.inputs[0].since.value() != 0
+                || tx.outputs.len() != 2
+                || tx.version.value() != 0
+                || !tx.header_deps.is_empty()
+            {
+                return Err(CONFLICT);
+            }
+            // RC2 orders the two UDT payouts by key. Locks alone need not be distinct.
+            for (local, remote) in [(0, 1), (1, 0)] {
+                let a = &tx.outputs[local];
+                let b = &tx.outputs[remote];
+                if a.lock != self.policy.shutdown
+                    || b.lock != ctx.remote_shutdown_script
+                    || a.type_.is_none()
+                    || b.type_.is_none()
+                    || funding::amount(a, &tx.outputs_data[local])? != ctx.local_amount
+                    || funding::amount(b, &tx.outputs_data[remote])? != ctx.remote_amount
+                {
+                    continue;
+                }
+                let ours = ctx
+                    .local_reserved_ckb_amount
+                    .checked_sub(a.capacity.value());
+                let theirs = ctx
+                    .remote_reserved_ckb_amount
+                    .checked_sub(b.capacity.value());
+                if ours
+                    .zip(theirs)
+                    .and_then(|(x, y)| x.checked_add(y))
+                    .is_some_and(|fee| fee <= self.policy.max_close_fee)
+                {
+                    return Ok(true);
+                }
+            }
             return Err(CONFLICT);
         }
-        if flags.0 == CloseFlags::COOPERATIVE {
-            if !settlements.is_empty() || spend.transaction.inputs.len() != 1 {
-                return Err(CONFLICT);
-            }
-        } else {
-            let remote = flags.0 == CloseFlags::UNCOOPERATIVE_REMOTE;
-            if spend.hash != self.commitment(session, remote).await? {
-                return Err(CONFLICT);
+        let remote = flags.0 == CloseFlags::UNCOOPERATIVE_REMOTE;
+        if spend.hash != self.commitment(session, remote).await? {
+            return Err(CONFLICT);
+        }
+        let mut parents = HashMap::new();
+        for parent in sponsors {
+            parent.check()?;
+            if parents.insert(parent.hash.0, parent).is_some() {
+                return Err(INVALID);
             }
         }
-        let mut pending = HashSet::new();
+        let mut pending = HashMap::new();
         let mut seen = HashSet::new();
+        let mut used = HashSet::new();
+        let mut sponsored = 0u64;
         let mut paid = 0u128;
         let mut capacity = 0u64;
         for (index, tx) in std::iter::once(spend).chain(settlements).enumerate() {
@@ -567,13 +669,34 @@ impl Journal {
             if !seen.insert(tx.hash)
                 || tx.confirmations > spend.confirmations
                 || (index != 0
-                    && !tx
+                    && tx
                         .transaction
                         .inputs
                         .first()
-                        .is_some_and(|i| pending.remove(&i.previous_output)))
+                        .and_then(|i| pending.remove(&i.previous_output))
+                        .is_none_or(|depth| depth < tx.confirmations))
             {
                 return Err(INVALID);
+            }
+            // A wallet can supply plain CKB to fund a settlement. Count only
+            // its net recovery, including any change to its own funding lock.
+            for input in tx.transaction.inputs.iter().skip(1) {
+                let out = &input.previous_output;
+                let parent = parents.get(&out.tx_hash.0).ok_or(PENDING)?;
+                let i = out.index.value() as usize;
+                let cell = parent.transaction.outputs.get(i).ok_or(INVALID)?;
+                if !used.insert(out)
+                    || parent.confirmations < tx.confirmations
+                    || cell.type_.is_some()
+                    || !parent.transaction.outputs_data[i].is_empty()
+                {
+                    return Err(CONFLICT);
+                }
+                if cell.lock == self.policy.wallet || cell.lock == self.policy.shutdown {
+                    sponsored = sponsored
+                        .checked_add(cell.capacity.value())
+                        .ok_or(INVALID)?;
+                }
             }
             for (i, (output, data)) in tx
                 .transaction
@@ -586,24 +709,28 @@ impl Journal {
                     paid = paid
                         .checked_add(funding::amount(output, data)?)
                         .ok_or(INVALID)?;
-                    if output.type_.is_some() || tx.transaction.inputs.len() == 1 {
-                        capacity = capacity
-                            .checked_add(output.capacity.value())
-                            .ok_or(INVALID)?;
-                    }
+                    capacity = capacity
+                        .checked_add(output.capacity.value())
+                        .ok_or(INVALID)?;
+                } else if output.lock == self.policy.wallet
+                    && output.type_.is_none()
+                    && data.is_empty()
+                {
+                    sponsored = sponsored.saturating_sub(output.capacity.value());
                 } else if output.lock.code_hash == self.policy.commitment_lock.code_hash
                     && output.lock.hash_type == self.policy.commitment_lock.hash_type
                 {
-                    pending.insert(point(tx.hash, i)?);
+                    pending.insert(point(tx.hash, i)?, tx.confirmations);
                 }
             }
         }
         Ok(pending.is_empty()
             && paid == ctx.local_amount
-            && capacity
-                >= ctx
+            && capacity.checked_sub(sponsored).is_some_and(|net| {
+                net >= ctx
                     .local_reserved_ckb_amount
-                    .saturating_sub(self.policy.max_close_fee))
+                    .saturating_sub(self.policy.max_close_fee)
+            }))
     }
 
     pub(super) async fn close(
@@ -617,22 +744,12 @@ impl Journal {
     ) -> Result<Value> {
         let row = node.row(self, state)?;
         let retry = self.point.stage == Closing && self.close.is_some() && !self.close_ack;
-        let ctx = self
-            .proposal
-            .as_ref()
-            .and_then(|p| p.opening_context.as_ref())
-            .ok_or(CONFLICT)?;
         if !(self.point.stage == ChannelReady
             || (force && self.point.stage == ChannelPending)
             || retry)
             || self.spend.is_some()
-            || row.shutdown_transaction_hash.is_some()
-            || row.failure_detail.is_some()
-            || !clear(&row)
             || self.point.problem == Some(Problem::Recoverable(Reason::ChainConflict))
-            || row.latest_commitment_transaction_hash != Some(self.exit(session).await?.0.into())
-            || row.local_balance != ctx.local_amount
-            || row.remote_balance != ctx.remote_amount
+            || !live_exit(&row, self.exit(session).await?)
             || (!force
                 && (fee_rate == 0
                     || fee_rate > self.policy.max_close_fee_rate
@@ -641,14 +758,7 @@ impl Journal {
                     || node.online != Some(true)
                     || !node.idle(row.channel_id)
                     || !node.protected(self, now)))
-            || (force
-                && (fee_rate != 0
-                    || !matches!(
-                        row.state,
-                        ChannelState::ChannelReady
-                            | ChannelState::AwaitingChannelReady(_)
-                            | ChannelState::AwaitingTxSignatures(_)
-                    )))
+            || (force && fee_rate != 0)
         {
             return Err(CONFLICT);
         }

@@ -104,6 +104,8 @@ test("one opening and one funding survive lost replies, provider restart and bro
           else if (method === "get_transaction") result = window.mined ? {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
           } : null;
+          else if (method === "get_transactions") result = { objects: [] };
+          else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
               ? { output: signed.outputs[0], data: signed.outputs_data[0] }
@@ -142,10 +144,26 @@ test("one opening and one funding survive lost replies, provider restart and bro
       if (review.costs.wallet_fee !== "1000" || review.costs.rusd !== "1000000") throw new Error("Unexpected debit");
       await c.watch(bound);
       const id = bound.binding.channel_id;
+      window.spent = true;
+      const conflict = await fault(() => c.reconcile(point()));
+      window.spent = false;
+      window.unreachable = true;
+      const offline = await c.reconcile(point());
+      window.unreachable = false;
+      const blockedReview = await fault(() => client.reviewOpening(id));
+      if (conflict !== "ChainConflict" || offline.problem?.reason !== "ChainConflict" ||
+          blockedReview !== "SignerConflict") throw new Error("Unresolved conflict allowed a signing review");
+      await c.reconcile(point());
       for (let i = 0; i < 2; i++) {
         const reviewed = await client.reviewOpening(id);
         await client.submitOpening(reviewed.ticket);
       }
+      window.spent = true;
+      const blocked = await fault(() => c.walletRequest(point()));
+      const frozen = point();
+      window.spent = false;
+      if (blocked !== "ChainConflict" || frozen.stage !== "ProposalVerified" ||
+          frozen.problem?.reason !== "ChainConflict") throw new Error("Spent input did not block wallet approval");
       const wallet = await c.walletRequest(point());
       sessionStorage.setItem("synthetic-digest", await digest(wallet.continuation));
       return [bound, point()];
@@ -218,7 +236,11 @@ test("one opening and one funding survive lost replies, provider restart and bro
       window.unreachable = true;
       const stopped = await c.reconcile(point(), monitor);
       window.unreachable = false;
-      return [ready, repeat, stopped, await c.reconcile(point(), monitor),
+      // Resolving the outage invalidates the review. Keep the newly verified
+      // checkpoint so the next explicit approval can act on it.
+      const stale = await fault(() => c.close(point(), { force: false, feeRate: 1000 }, monitor));
+      if (stale !== "SignerConflict") throw new Error("Stale close approval was accepted");
+      return [ready, repeat, stopped, point(),
         await c.close(point(), { force: false, feeRate: 1000 }, monitor)];
     });
     expect(repeat).toEqual(ready);
