@@ -2,7 +2,9 @@ import { check, type Approval, type HostedProfile, randomId, sha256, SignerError
 import type { Vault } from "./vault";
 
 type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
-  | "get_watchtower_signing_status" | "reserve_opening";
+  | "get_watchtower_signing_status" | "reserve_opening"
+  | "open_channel_with_external_funding" | "create_watch_channel" | "submit_channel_signature"
+  | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
 const MAX_RESPONSE = 256 * 1024;
 
 function base64url(data: Uint8Array) {
@@ -12,7 +14,7 @@ function base64url(data: Uint8Array) {
 
 const header = base64url(utf8.encode(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })));
 
-async function read(response: Response, expected: string): Promise<string> {
+export async function readJson(response: Response): Promise<unknown> {
   check(response.headers.get("content-type")?.split(";")[0] === "application/json", "UnknownData");
   const reader = response.body?.getReader();
   check(reader, "UnknownData");
@@ -29,9 +31,8 @@ async function read(response: Response, expected: string): Promise<string> {
     }
     raw += decoder.decode();
     const body = JSON.parse(raw);
-    check(body?.id === expected && typeof body.result === "string" &&
-      raw === JSON.stringify({ id: expected, result: body.result }), "UnknownData");
-    return body.result;
+    check(JSON.stringify(body) === raw, "UnknownData");
+    return body;
   } finally {
     void reader.cancel().catch(() => {});
   }
@@ -52,7 +53,7 @@ export class Transport {
     await this.vault.step({ type: "inspect" }, { head: match === "after" ? pending : head, pending: null });
   }
 
-  async send(method: Method, params: unknown, signal: AbortSignal): Promise<string> {
+  async send(method: Method, params: unknown, signal: AbortSignal, protectedUntil?: number): Promise<string> {
     const { vault, profile, approval } = this;
     const { head, pending } = vault.cursor;
     check(method === "head" ? pending !== null : pending === null, "SignerConflict");
@@ -85,6 +86,11 @@ export class Transport {
         check(!request.aborted && time >= payload.issued && time < payload.expires, "Unavailable");
       };
       fresh();
+      // The signer and pending cursor writes may outlive a protection lease.
+      if (method === "submit_signed_funding_tx" || protectedUntil !== undefined) {
+        check(protectedUntil && Number.isSafeInteger(protectedUntil) &&
+          Date.now() < protectedUntil, "ProtectionUnavailable");
+      }
       const response = await fetch(profile.origin + "/v1/tenant", {
         method: "POST", headers, body: signingInput + "." + base64url(new Uint8Array(signature)),
         cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
@@ -97,7 +103,15 @@ export class Transport {
       if (response.status === 409) throw new SignerError("SignerConflict");
       if (response.status === 403) throw new SignerError("ScopeMismatch");
       check(response.status === 200, "Unavailable");
-      const result = await read(response, id);
+      const body = await readJson(response) as { id: string; result: string };
+      check(body?.id === id && typeof body.result === "string" &&
+        JSON.stringify(body) === JSON.stringify({ id, result: body.result }), "UnknownData");
+      const result = body.result;
+      if (method !== "head" && method !== "reserve_opening") {
+        let decoded;
+        try { decoded = JSON.parse(result); } catch { throw new SignerError("UnknownData"); }
+        check(JSON.stringify(decoded) === result, "UnknownData");
+      }
       fresh();
       if (method !== "head") await vault.step({ type: "inspect" }, { head: id, pending: null });
       fresh();

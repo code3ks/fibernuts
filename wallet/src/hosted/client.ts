@@ -4,6 +4,7 @@ import {
 } from "./profile";
 import { Transport } from "./transport";
 import { Vault } from "./vault";
+import { HostedChannel } from "./channel";
 
 export type Phase = "SignedOut" | "RegistrationPending" | "CredentialIssued" |
   "Checking" | "SignerReady" | "ConfirmationRequired" | "AuthExpired" | "ReapprovalRequired" | "RecoveryRequired";
@@ -73,6 +74,7 @@ async function reconcile(
 /** Device-only client. Public enrollment, channel submission and settlement are separate gates. */
 export class HostedSigner {
   readonly approval: Readonly<Approval>;
+  readonly channel: HostedChannel;
   readonly #vault: Vault;
   readonly #rpc: Transport;
   readonly #profile: HostedProfile;
@@ -93,6 +95,19 @@ export class HostedSigner {
       root: identity.root, tenant: identity.tenant, device: vault.device.publicKey,
     });
     this.#rpc = new Transport(vault, profile, this.approval);
+    this.channel = new HostedChannel({
+      profile, approval: this.approval, vault, rpc: this.#rpc,
+      run: (operation, access) => this.#run(operation, access),
+      identity: () => this.#identity,
+      update: identity => {
+        this.#identity = identity;
+        const point = identity.checkpoint;
+        if (point?.binding && identity.expires && !identity.registering) {
+          this.#phase = point.stage === "ChannelReady" && !point.problem ? "SignerReady" : "RecoveryRequired";
+        }
+      },
+      check: signal => this.#check(signal),
+    });
     this.#phase = identity.registering ? "RegistrationPending"
       : identity.expires === null ? "SignedOut" : "CredentialIssued";
   }
@@ -122,7 +137,7 @@ export class HostedSigner {
     return structuredClone(this.#identity.pending);
   }
 
-  #run<T>(operation: (signal: AbortSignal) => Promise<T>, access: "session" | "register" = "session"): Promise<T> {
+  #run<T>(operation: (signal: AbortSignal) => Promise<T>, access: "session" | "register" | "local" = "session"): Promise<T> {
     check(!this.#closed, "SignedOut");
     check(!this.#active && !this.#ending, "Busy");
     this.#review = undefined;
@@ -136,7 +151,7 @@ export class HostedSigner {
     const signal = this.#controller.signal;
     const work = (async () => {
       try {
-        await this.#rpc.recover(signal);
+        if (access !== "local") await this.#rpc.recover(signal);
         signal.throwIfAborted();
         const result = await operation(signal);
         signal.throwIfAborted();
@@ -191,6 +206,11 @@ export class HostedSigner {
     this.#phase = "Checking";
     const identity = await this.#vault.step<PublicIdentity>({ type: "inspect" });
     check(!identity.registering && identity.expires !== null, "SignedOut");
+    if (identity.checkpoint?.stage === "Unregistered") {
+      const reused = await this.#vault.step<{ identity: PublicIdentity }>(
+        { type: "channel", expected: identity.checkpoint, action: { kind: "reuse" } }, { checkedAt: null });
+      this.#identity = reused.identity;
+    }
     const pending = await reconcile(this.#vault, identity.channels, this.#rpc, signal, requested);
     signal.throwIfAborted();
     check(identity.expires > Date.now(), "AuthExpired");
@@ -201,7 +221,7 @@ export class HostedSigner {
 
   async #check(signal: AbortSignal) {
     await this.#poll(signal);
-    this.#identity = await this.#vault.step<PublicIdentity>({ type: "inspect" }, { checkedAt: Date.now() });
+    this.#identity = await this.#vault.step<PublicIdentity>({ type: "checked" }, { checkedAt: Date.now() });
     this.#phase = "SignerReady";
   }
 
@@ -222,6 +242,16 @@ export class HostedSigner {
 
   /** Consumes one review in this session. The channel owner handles submission separately. */
   confirmOpening(ticket: string) {
+    return this.#confirm(ticket, false);
+  }
+
+  /** Submit only the response for this session's exact, still-outstanding review. */
+  submitOpening(ticket: string) {
+    check(this.#identity.checkpoint?.stage === "ProposalVerified", "SignerConflict");
+    return this.#confirm(ticket, true);
+  }
+
+  #confirm(ticket: string, submit: boolean) {
     const review = this.#review;
     check(review && review.ticket === ticket && this.#phase === "ConfirmationRequired", "SignerConflict");
     return this.#run(async signal => {
@@ -235,12 +265,21 @@ export class HostedSigner {
       check(review.expires > Date.now(), "RecoveryRequired");
       check(!this.needsRenewal(0), "AuthExpired");
       this.#phase = "RecoveryRequired";
+      if (submit) {
+        const checkpoint = this.#identity.checkpoint;
+        check(checkpoint?.binding?.channel_id === response.channel_id, "SignerConflict");
+        const receipt = decoded(await this.#rpc.send("submit_channel_signature",
+          { operation: checkpoint.operation, request: response }, signal));
+        check(Object.keys(receipt).length === 1 &&
+          (receipt.type === "Applied" || receipt.type === "AlreadyApplied"), "UnknownData");
+      }
       return response;
     });
   }
 
   /** Returns only the SDK's private-channel public material. Never opens or funds a channel. */
   prepareOpening(input: OpeningIntent) {
+    check(!this.#profile.funding, "SignerConflict");
     const intent = bindOpening(input, this.#profile, this.approval.tenant);
     const pending = this.#identity.pending;
     if (pending) {

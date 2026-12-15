@@ -29,7 +29,10 @@ The ordinary tests use local HTTPS, synthetic credentials and an unfunded synthe
 Rust verifies both opening MuSig2 partial signatures against a synthetic peer. A private
 Unix socket carries those test vectors to Chrome. The browser tests exercise Web Crypto,
 IndexedDB, Web Locks, the WASM signer and the provider cursor. They compare both signatures
-with native Rust after interruptions on either side of the durable write.
+with native Rust after interruptions on either side of the durable write. The channel
+tests also drop opening and funding replies, restart the private gateway, abort a
+wallet-return write and check the resulting checkpoints against the published schema.
+The peer, CKB responses, protection monitor and wallet signatures in those tests are synthetic.
 
 For the opt-in test, start Docker with Compose and run `deploy/lsp/verify-signer.sh` after
 building. It provisions a disposable RC2 node, connects to Pudge and tests registration,
@@ -105,15 +108,59 @@ root, device or untrusted snapshot requires separate recovery. Keep the hold in 
   Confirmation rechecks the request and persists the exact response before another
   authenticated poll. An identical outstanding request can reuse the saved response.
   A changed request, elapsed authorization or missing acknowledgement blocks progress.
-  Installing verified bindings, dispatching funding, submitting signatures and handling
-  watchtower spends require the separate channel and wallet integration. The private
-  gateway exposes none of these mutations.
 - Recovery requires the same browser storage, both non-exportable CryptoKeys, the current
   signer records and a current, independently retained provider ledger. Clearing storage
   can permanently lose signing capability. A root alone cannot restore channels.
   Browser encryption cannot defend against malicious same-origin code, a compromised
   device or simultaneous rollback of both stores. There is no cross-device restore.
   Existing Cashu proof storage is unchanged.
+
+## Private channel recovery
+
+The normal `serve` command retains the signer-only boundary. The separate
+`serve-channels` command is for a deliberately enrolled channel profile. It also needs
+a private `status.token` with Fiber's `read("lsp")` permission. Only a boolean for this
+tenant's bound channel can leave the provider's liveness check. Never expose either
+operator credential to the browser. Keep the original ledger across restarts. It stores
+the unsigned proposal, public keys, approved shutdown lock and request digests. The
+browser keeps the signed funding transaction and recovery commitments in the sealed
+signer snapshot. Neither service exposes payment or `abandon_channel` RPCs.
+
+Use the private `HostedSigner.channel` interface with the [checkpoint contract](../../docs/hosted-lsp-contract.md#durable-channel-lifecycle).
+Supply the independent HTTPS Pudge RPC origin and the reviewed `ChannelConfig.policy`
+in the profile **before enrollment**. Pin the peer funding lock, contract scripts,
+ordered cell dependencies, delay, rates, fee and reserve limits and confirmation depth.
+Changing those values selects a different profile. The independent RPC must support
+CKB transaction, block, live-cell and indexer queries. A missing cell alone cannot
+identify a spend. An incomplete indexer search leaves the operation unresolved.
+
+1. Call `channel.begin(null, amount, expires)` with positive decimal RUSD base units
+   and a Unix millisecond deadline. Pass the current `channel.checkpoint` to each
+   subsequent action. Register or resume the signer, then call `channel.prepare`.
+   Only an unpublished request may be declined locally. After an interrupted
+   `channel.open`, use the same operation and saved request.
+2. Inspect `channel.reviewFunding` before approving either signature. Costs show RUSD
+   base units and CKB shannons. This implementation accepts a single wallet lock group
+   starting at input zero, one peer funding lock and no separate service fee.
+   Install the public watch data with `channel.watch`. Review each opening lane with
+   `reviewOpening` and submit only its current ticket with `submitOpening`.
+3. `channel.walletRequest` requires both lanes and a verified local exit. Its
+   continuation can accept one sign-only return through `channel.recordFunding`.
+   This operation stores the signed bytes. `channel.submitFunding` rechecks the
+   independent chain, current tenant request and protection before sending those
+   bytes to Fiber for broadcast. On timeout, restore and call `channel.reconcile`
+   before considering a retry. Never sign a replacement to resolve uncertainty.
+4. Inspect both stage and problem. A past `ChannelReady` checkpoint cannot authorize
+   a payment. The caller must supply fresh independent protection evidence for the
+   same operation and binding. A missing monitor blocks dispatch and readiness.
+   A reviewed `channel.close` request starts reconciliation. An RPC acknowledgement
+   or Fiber's waiting flag cannot establish payout. Keep monitoring the original
+   funding outpoint and any residual commitment until settlements are confirmed.
+
+This is a private integration surface. The browser wallet connector, independent
+protection service, cooperative close signature approval and funded watchtower
+spending are separate integrations. Public hosted onboarding stays disabled. The
+unfunded drill does not establish funded recovery or payment readiness.
 
 ## Dependency review
 
