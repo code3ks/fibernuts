@@ -1,0 +1,446 @@
+//! Synthetic, unfunded opening. The test installs its own SDK-verified baseline.
+//! No production command can install a binding supplied by a remote node.
+use super::*;
+use ckb_types::{
+    core::{EpochNumberWithFraction, TransactionBuilder},
+    packed::{CellInput, CellOutput, OutPoint, Script},
+    prelude::*,
+};
+use fiber_json_types::{
+    ChannelSigningStatus, ChannelSigningTransition, ChannelState, GetChannelSigningStatusResult,
+    NegotiatingFundingFlags, SigningCommitmentFlags, SigningSettlement,
+    SubmitChannelSignatureParams,
+};
+use fiber_lsp_sdk::{
+    json::{musig2_to_rpc, session_evidence_to_rpc},
+    CommitmentParameters, Musig2SignableContent, Musig2SigningContent, NoncePurpose, NonceSlot,
+    SigningSessionEvidence,
+};
+use fiber_types::{
+    blake2b_hash_with_salt, settlement_witness_hash, ChannelFeatures, InMemorySigner,
+    SettlementData, V2NonceBinding,
+};
+use musig2::{AggNonce, KeyAggContext, PartialSignature, SecNonce};
+
+fn lock_prefix(keys: [Pubkey; 2]) -> Vec<u8> {
+    let aggregate = KeyAggContext::new(keys).unwrap();
+    let point: musig2::secp::Point = aggregate.aggregated_pubkey();
+    blake2b_hash_with_salt(&point.serialize_xonly(), &[])[..20].to_vec()
+}
+
+fn channel_row(state: &State, channel: [u8; 32]) -> Value {
+    let id = hex::encode(channel);
+    json!({
+        "channel_id":format!("0x{id}"),"pubkey":node(),"is_public":false,
+        "is_acceptor":false,"is_one_way":false,"channel_outpoint":state.bound[&id].outpoint,
+        "funding_udt_type_script":asset_script(),"channel_features":"0x1",
+        "state": ChannelState::NegotiatingFunding(NegotiatingFundingFlags(NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING)),
+        "local_balance":"0xf4240","remote_balance":"0x0","received_tlc_balance":"0x0","offered_tlc_balance":"0x0",
+        "pending_tlcs":[],"latest_commitment_transaction_hash":null,"created_at":"0x1","enabled":true,
+        "tlc_expiry_delta":"0x0","tlc_fee_proportional_millionths":"0x0","shutdown_transaction_hash":null,
+        "failure_detail":null
+    })
+}
+
+async fn inventory(private: &[u8], row: &Value, pending: Value) -> Result<Value> {
+    let result = apply(
+        private,
+        json!({
+            "type":"channels", "requested":row["channel_id"],
+            "all":json!({"channels":[row]}).to_string(),
+            "pending":json!({"channels":pending}).to_string(),
+        }),
+    )
+    .await?;
+    Ok(output(&result)["opening"].clone())
+}
+
+async fn check_inventory(private: &[u8], row: &Value) {
+    assert!(inventory(private, row, json!([])).await.is_err());
+    assert!(inventory(private, row, json!([row, row])).await.is_err());
+    for (key, value) in [
+        ("pubkey", json!(Privkey::from(&[3; 32]).pubkey())),
+        ("channel_id", json!(format!("0x{}", "55".repeat(32)))),
+        ("channel_outpoint", json!(format!("0x{}", "55".repeat(36)))),
+        ("funding_udt_type_script", Value::Null),
+        ("is_public", json!(true)),
+        ("is_acceptor", json!(true)),
+        ("is_one_way", json!(true)),
+        ("channel_features", json!("0x0")),
+        ("extra", json!(false)),
+    ] {
+        let mut changed = row.clone();
+        changed[key] = value;
+        assert!(
+            inventory(private, &changed, json!([changed]))
+                .await
+                .is_err(),
+            "{key}"
+        );
+    }
+    for (key, value) in [
+        ("local_balance", json!("0x10")),
+        ("offered_tlc_balance", json!("0x1")),
+        ("received_tlc_balance", json!("0x1")),
+        ("failure_detail", json!("failed")),
+        (
+            "latest_commitment_transaction_hash",
+            json!(format!("0x{}", "99".repeat(32))),
+        ),
+    ] {
+        let mut changed = row.clone();
+        changed[key] = value;
+        assert!(
+            inventory(private, row, json!([changed])).await.is_err(),
+            "{key}"
+        );
+        assert!(
+            inventory(private, &changed, json!([changed]))
+                .await
+                .unwrap()
+                .is_null(),
+            "{key}"
+        );
+    }
+    for stage in [
+        ChannelState::ChannelReady,
+        ChannelState::Closed(fiber_json_types::CloseFlags(
+            fiber_json_types::CloseFlags::COOPERATIVE,
+        )),
+        ChannelState::ShuttingDown(fiber_json_types::ShuttingDownFlags(0)),
+        ChannelState::Stale,
+        ChannelState::SigningCommitment(SigningCommitmentFlags(
+            SigningCommitmentFlags::COMMITMENT_SIGNED_SENT,
+        )),
+    ] {
+        let mut changed = row.clone();
+        changed["state"] = json!(stage);
+        let pending = if stage.is_pending() {
+            json!([changed])
+        } else {
+            json!([])
+        };
+        assert!(inventory(private, &changed, pending)
+            .await
+            .unwrap()
+            .is_null());
+    }
+}
+
+#[tokio::test]
+async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
+    let (start, id, result) = enrollment().await;
+    let registered = apply(&start.private, finish_command(&id, &result))
+        .await
+        .unwrap();
+    let allocate = json!({"type":"allocate","intent":{
+        "operation":"cd".repeat(16),"chain":PUDGE,"tenant":result["tenant"]["tenant_id"],
+        "asset":{"codeHash":RUSD_CODE,"hashType":"type","args":RUSD_ARGS},
+        "counterparty":node(),"amount":"1000000","expires":TIME+4500,
+    }});
+    let pending = apply(&registered.private, allocate).await.unwrap();
+    let mut state: State = serde_json::from_slice(&pending.private).unwrap();
+    let store = Transaction::start(std::mem::take(&mut state.records));
+    let root = RootSigner::open(RootKey::import(state.root).unwrap(), store.clone())
+        .await
+        .unwrap();
+    let key_id = state.session.pending.take().unwrap();
+    let signer = root.open_channel(key_id).await.unwrap();
+    let material = signer.channel_open_material(false).await.unwrap();
+    let keys = material.base_public_keys;
+    let peer = InMemorySigner::generate_from_seed(b"synthetic test peer");
+    let remote_key = peer.funding_key.pubkey();
+    let mut participants = [keys.funding_pubkey, remote_key];
+    participants.sort();
+    let mut pair = [
+        keys.tlc_base_key.serialize(),
+        peer.tlc_base_key.pubkey().serialize(),
+    ];
+    pair.sort();
+    let channel = blake2b_hash_with_salt(&pair.concat(), &[]);
+    let input = OutPoint::new([21; 32].pack(), 1);
+    let asset = Script::new_builder()
+        .code_hash(
+            ckb_types::packed::Byte32::from_slice(&hex::decode(&RUSD_CODE[2..]).unwrap()).unwrap(),
+        )
+        .hash_type(1u8)
+        .args(hex::decode(&RUSD_ARGS[2..]).unwrap().pack())
+        .build();
+    let total = 1_000_000u128;
+    let capacity = 50_000_000_000u64;
+    let funding = TransactionBuilder::default()
+        .input(CellInput::new(input.clone(), 0))
+        .output(
+            CellOutput::new_builder()
+                .capacity(capacity)
+                .lock(
+                    Script::new_builder()
+                        .args(lock_prefix(participants).pack())
+                        .build(),
+                )
+                .type_(Some(asset).pack())
+                .build(),
+        )
+        .output_data(total.to_le_bytes().to_vec().pack())
+        .build()
+        .data();
+    let lock = Script::new_builder()
+        .code_hash([23; 32].pack())
+        .hash_type(1u8)
+        .build();
+    let delay = (0xa000_0000_0000_0000u64 | EpochNumberWithFraction::new(1, 0, 1).full_value())
+        .to_le_bytes();
+    let fee = 1000;
+    let params = CommitmentParameters {
+        remote_funding_key: remote_key,
+        remote_settlement_key: peer.tlc_base_key.pubkey(),
+        remote_shutdown_script: Script::default(),
+        commitment_lock: lock.clone(),
+        delay_epoch: delay,
+        epoch_duration_ms: 2_000,
+        commitment_fee: fee,
+        local_amount: total,
+        remote_amount: 0,
+        local_reserved_ckb_amount: capacity / 2,
+        remote_reserved_ckb_amount: capacity / 2,
+    };
+    signer
+        .approve_opening(&funding, 0, Script::default(), &[input], params)
+        .await
+        .unwrap();
+    state.session.bindings.insert(channel.into(), key_id);
+    state.bound.insert(
+        hex::encode(channel),
+        signing::BoundOpening {
+            terms: state.opening.take().unwrap(),
+            outpoint: format!(
+                "0x{}",
+                hex::encode(OutPoint::new(funding.calc_tx_hash(), 0).as_slice())
+            ),
+            lanes: [None, None],
+        },
+    );
+    drop(signer);
+    drop(root);
+    state.records = store.finish().unwrap();
+    let mut row = channel_row(&state, channel);
+    let mut vectors = Vec::new();
+    let mut restored = serde_json::to_vec(&state).unwrap();
+    let aggregate = KeyAggContext::new(participants).unwrap();
+    let initial = restored.clone();
+    for (index, remote) in [false, true].into_iter().enumerate() {
+        check_inventory(&restored, &row).await;
+        let expected = inventory(&restored, &row, json!([row])).await.unwrap();
+        let mut args = lock_prefix(if remote {
+            [keys.funding_pubkey, remote_key]
+        } else {
+            [remote_key, keys.funding_pubkey]
+        });
+        let balances = SettlementData {
+            local_amount: total,
+            remote_amount: 0,
+            tlcs: vec![],
+        };
+        args.extend(delay);
+        args.extend(1u64.to_be_bytes());
+        args.extend(settlement_witness_hash(
+            &balances,
+            remote,
+            keys.tlc_base_key,
+            peer.tlc_base_key.pubkey(),
+        ));
+        args.extend([0, ChannelFeatures::V2.bits()]);
+        let commitment = TransactionBuilder::default()
+            .input(CellInput::new(OutPoint::new(funding.calc_tx_hash(), 0), 0))
+            .output(
+                funding
+                    .raw()
+                    .outputs()
+                    .get(0)
+                    .unwrap()
+                    .as_builder()
+                    .capacity(capacity - fee)
+                    .lock(lock.clone().as_builder().args(args.pack()).build())
+                    .build(),
+            )
+            .output_data(funding.raw().outputs_data().get(0).unwrap())
+            .build()
+            .data();
+        let tx_hash = format!("0x{}", hex::encode(commitment.calc_tx_hash().as_slice()));
+        let content = Musig2SignableContent::CommitmentTransaction(commitment);
+        let message = content.signing_message();
+        let nonce = material.v2_nonces[index].clone();
+        let mut entropy = [0; 32];
+        getrandom::fill(&mut entropy).unwrap();
+        let peer_secret = SecNonce::build(entropy).build();
+        let peer_public_nonce = peer_secret.public_nonce();
+        let agg_nonce = AggNonce::sum([nonce.clone(), peer_public_nonce.clone()]);
+        let peer_partial_signature = (!remote).then(|| {
+            musig2::sign_partial(
+                &aggregate,
+                peer.funding_key.clone(),
+                peer_secret,
+                &agg_nonce,
+                message,
+            )
+            .unwrap()
+        });
+        let status = GetChannelSigningStatusResult {
+            channel_id: Hash256::from(channel).into(),
+            status: ChannelSigningStatus::SignatureRequired {
+                request_id: Hash256::from([55 + index as u8; 32]).into(),
+                transition: if remote {
+                    ChannelSigningTransition::SendCommitmentSigned
+                } else {
+                    ChannelSigningTransition::CompleteReceivedCommitment
+                },
+                content: musig2_to_rpc(&Musig2SigningContent {
+                    v2: Some(V2NonceBinding {
+                        channel_id: channel.into(),
+                        owner: if remote {
+                            remote_key
+                        } else {
+                            keys.funding_pubkey
+                        },
+                        public_nonce: nonce.clone(),
+                    }),
+                    slot: NonceSlot {
+                        purpose: NoncePurpose::Commitment,
+                        commitment_number: 1,
+                    },
+                    commitment_counter: None,
+                    key_agg_ctx: aggregate.clone(),
+                    agg_nonce: agg_nonce.clone(),
+                    content,
+                }),
+                session_evidence: session_evidence_to_rpc(&SigningSessionEvidence {
+                    peer_public_nonce,
+                    peer_partial_signature,
+                }),
+                settlement: Some(SigningSettlement {
+                    local_amount: total,
+                    remote_amount: 0,
+                    local_settlement_pubkey: keys.tlc_base_key.into(),
+                    remote_settlement_pubkey: peer.tlc_base_key.pubkey().into(),
+                    for_remote: remote,
+                    tlcs: vec![],
+                }),
+            },
+        };
+        let raw = serde_json::to_string(&status).unwrap();
+        let review = json!({"type":"review","status":raw});
+        assert_eq!(expected["transition"], json!(status.status)["transition"]);
+        if remote {
+            assert!(apply(&initial, review.clone()).await.is_err());
+        }
+        assert!(apply(&pending.private, review.clone()).await.is_err());
+        let prepared = apply(&restored, review.clone()).await.unwrap();
+        let confirm =
+            json!({"type":"confirm","status":raw,"approval":output(&prepared)["approval"]});
+        assert_eq!(output(&prepared)["channel"], json!(status.channel_id));
+        assert_eq!(
+            output(&prepared)["request"],
+            json!(status.status)["request_id"]
+        );
+        for (path, value) in [
+            (
+                "/status/content/v2/channel_id",
+                json!(format!("0x{}", "bb".repeat(32))),
+            ),
+            ("/status/content/v2/owner", json!(node())),
+            ("/status/content/slot/commitment_number", json!("0x2")),
+            ("/status/settlement/local_amount", json!("0x1")),
+            ("/status/settlement/for_remote", json!(!remote)),
+            ("/status/transition", json!("SendClosingSigned")),
+        ] {
+            let mut changed = serde_json::to_value(&status).unwrap();
+            *changed.pointer_mut(path).unwrap() = value;
+            let mut substituted = confirm.clone();
+            substituted["status"] = json!(changed.to_string());
+            assert!(
+                apply(&prepared.private, substituted).await.is_err(),
+                "{path}"
+            );
+            assert!(
+                apply(
+                    &restored,
+                    json!({"type":"review","status":changed.to_string()})
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+        }
+        assert!(apply(&restored, confirm.clone()).await.is_err());
+        let mut altered = confirm.clone();
+        altered["approval"] = json!("00".repeat(32));
+        assert!(apply(&prepared.private, altered).await.is_err());
+        assert!(run(
+            &prepared.private,
+            PROFILE,
+            &hex::encode(node().0),
+            &confirm.to_string(),
+            TIME + 4500
+        )
+        .await
+        .is_err());
+        let signed = apply(&prepared.private, confirm.clone()).await.unwrap();
+        let response: SubmitChannelSignatureParams = serde_json::from_str(&signed.reply).unwrap();
+        musig2::verify_partial(
+            &aggregate,
+            PartialSignature::from_slice(&response.partial_signature).unwrap(),
+            &agg_nonce,
+            keys.funding_pubkey,
+            &nonce,
+            message,
+        )
+        .unwrap();
+        vectors.push(
+            json!({"row":row,"status":status,"partial":output(&signed)["partial_signature"]}),
+        );
+        if !remote {
+            row["state"] = json!(ChannelState::SigningCommitment(SigningCommitmentFlags(
+                SigningCommitmentFlags::THEIR_COMMITMENT_SIGNED_SENT
+            ),));
+            row["latest_commitment_transaction_hash"] = json!(tx_hash);
+            assert!(inventory(&initial, &row, json!([row]))
+                .await
+                .unwrap()
+                .is_null());
+        }
+        let retry = apply(&signed.private, confirm.clone()).await.unwrap();
+        assert!(signed.reply == retry.reply);
+        let saved = apply(&retry.private, review.clone()).await.unwrap();
+        assert_eq!(output(&saved)["signed"], true);
+        let info = apply(&saved.private, json!({"type":"inspect"}))
+            .await
+            .unwrap();
+        assert_eq!(output(&info)["unresolved"], true);
+        let mut changed = serde_json::to_value(&status).unwrap();
+        changed["status"]["content"]["v2"]["public_nonce"] = json!(format!(
+            "0x{}",
+            hex::encode(material.v2_nonces[2].serialize())
+        ));
+        assert!(apply(
+            &signed.private,
+            json!({"type":"review","status":changed.to_string()})
+        )
+        .await
+        .is_err());
+        restored = retry.private.to_vec();
+    }
+
+    // The browser test receives only this unfunded, synthetic fixture over a
+    // private local socket. The product has no binding or key import command.
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("FIBERNUTS_SYNTHETIC_SIGNER_SOCKET") {
+        let socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+        serde_json::to_writer(
+            socket,
+            &json!({
+                "snapshot":state, "vectors":vectors, "now":TIME,
+            }),
+        )
+        .unwrap();
+    }
+}

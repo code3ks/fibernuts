@@ -49,6 +49,31 @@ jobs:
         working-directory: wallet
       - run: make wallet-ci
 
+  signer:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: wallet/package-lock.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wallet/signer
+      - run: npm ci
+        working-directory: wallet
+      - run: npx playwright install --with-deps chrome
+        working-directory: wallet
+      - run: make signer-ci
+
   relay:
     runs-on: ubuntu-latest
     steps:

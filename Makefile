@@ -3,7 +3,7 @@ WALLET_NPM = npm --prefix wallet
 MARKET_NPM = npm --prefix market
 RELAY_NPM  = npm --prefix relay
 
-.PHONY: setup build test lint fmt fmt-check evidence-ci lsp-ci mint-ci wallet wallet-build wallet-ci relay-ci market-ci ci clean
+.PHONY: setup build test lint fmt fmt-check evidence-ci lsp-ci mint-ci wallet wallet-build wallet-ci signer-ci relay-ci market-ci ci clean
 
 setup:
 	rustup component add rustfmt clippy
@@ -37,7 +37,12 @@ evidence-ci:
 	node scripts/verify-settlement-evidence.mjs
 
 lsp-ci:
-	node --test deploy/lsp/status.test.mjs
+	npm --prefix deploy/lsp test
+
+signer-ci:
+	cd wallet/signer && cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+	wallet/signer/build.sh
+	cd wallet && env -u FIBERNUTS_DRILL_NODE ./node_modules/.bin/playwright test --config signer/playwright.config.ts
 
 wallet-ci:
 	$(WALLET_NPM) test -- --run
@@ -55,8 +60,9 @@ market-ci:
 	$(MARKET_NPM) run build
 	$(MARKET_NPM) run test:e2e
 
-ci: evidence-ci lsp-ci mint-ci wallet-ci relay-ci market-ci
+ci: evidence-ci lsp-ci mint-ci wallet-ci signer-ci relay-ci market-ci
 
 clean:
 	$(CARGO) clean
+	cd wallet/signer && cargo clean
 	rm -rf wallet/dist wallet/node_modules

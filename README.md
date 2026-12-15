@@ -54,6 +54,8 @@ Hosted RUSD settlement in the browser still needs public-testnet verification.
 The separate [testnet LSP](deploy/lsp/README.md) publishes its [health](https://lsp.fibernuts.xyz/healthz)
 and [node and asset identity](https://lsp.fibernuts.xyz/v1/info). It is unfunded. Public
 registration and hosted payments are disabled. The RUSD and SUSD mints remain separate.
+The [private browser signer](wallet/signer/README.md) includes an opt-in, unfunded RC2
+test for tenant registration, credential recovery and V2 nonce persistence.
 
 The mint registers
 `PaymentProcessorKey { unit: Custom("rusd"), method: Custom("fiber") }` and advertises NUT-04/NUT-05
@@ -265,6 +267,7 @@ which is exactly what a melt quote needs.
 make setup       # rustfmt + clippy, checks for protoc
 make test
 make evidence-ci # validate deterministic coverage and public-output redaction evidence
+make signer-ci   # build and test the private browser signer with a local provider
 make ci          # evidence + fmt-check + lint + test + build (what CI runs)
 ```
 
