@@ -1,0 +1,177 @@
+// Opt-in, single-device channel operations. Never proxy arbitrary RPC or accept a tenant selector.
+import { isDeepStrictEqual as equal } from "node:util";
+import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-scope.mjs";
+
+export const channelMethods = new Set([
+  "open_channel_with_external_funding", "create_watch_channel", "submit_channel_signature",
+  "submit_signed_funding_tx", "channel_online", "shutdown_channel",
+]);
+
+const rusd = { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args };
+const pubkey = value => typeof value === "string" && /^0[23][a-f0-9]{64}$/.test(value);
+const nonce = value => typeof value === "string" && /^0x(0[23][a-f0-9]{64}){2}$/.test(value);
+const rate = value => typeof value === "string" && /^0x[1-9a-f][a-f0-9]{0,15}$/.test(value);
+const fingerprint = value => digest(JSON.stringify(value));
+
+function checkOpen({ intent, request: req, supersedes }, approval) {
+  fields(intent, "tenant operation chain asset counterparty amount expires");
+  requireThat(intent.tenant === approval.tenant && intent.chain === genesis && equal(intent.asset, asset) &&
+    intent.counterparty === approval.node && typeof intent.operation === "string" && /^[a-f0-9]{32}$/.test(intent.operation) &&
+    Number.isSafeInteger(intent.expires) && intent.expires > Date.now() && typeof intent.amount === "string" &&
+    /^[1-9][0-9]{0,38}$/.test(intent.amount) && BigInt(intent.amount) < (1n << 128n) &&
+    (supersedes === null || channel(supersedes)));
+  fields(req, "pubkey funding_amount public funding_udt_type_script shutdown_script funding_lock_script " +
+    "funding_lock_script_cell_deps commitment_delay_epoch commitment_fee_rate funding_fee_rate tlc_expiry_delta " +
+    "tlc_min_value tlc_fee_proportional_millionths max_tlc_value_in_flight max_tlc_number_in_flight external_channel_signer");
+  requireThat(req.pubkey === approval.node && req.public === false && equal(req.funding_udt_type_script, rusd) &&
+    req.funding_amount === "0x" + BigInt(intent.amount).toString(16) &&
+    [req.commitment_delay_epoch, req.commitment_fee_rate, req.funding_fee_rate].every(rate) &&
+    [req.tlc_expiry_delta, req.tlc_min_value, req.tlc_fee_proportional_millionths,
+      req.max_tlc_value_in_flight, req.max_tlc_number_in_flight].every(x => x === null));
+  for (const lock of [req.shutdown_script, req.funding_lock_script]) {
+    fields(lock, "code_hash hash_type args");
+    requireThat(channel(lock.code_hash) && ["type", "data", "data1", "data2"].includes(lock.hash_type) &&
+      typeof lock.args === "string" && /^0x([a-f0-9]{2}){1,512}$/.test(lock.args));
+  }
+  requireThat(Array.isArray(req.funding_lock_script_cell_deps) && req.funding_lock_script_cell_deps.length <= 64);
+  for (const dep of req.funding_lock_script_cell_deps) {
+    fields(dep, "out_point dep_type");
+    fields(dep.out_point, "tx_hash index");
+    requireThat(channel(dep.out_point.tx_hash) && /^0x(0|[1-9a-f][a-f0-9]{0,7})$/.test(dep.out_point.index) &&
+      ["code", "dep_group"].includes(dep.dep_type));
+  }
+  const material = req.external_channel_signer;
+  fields(material, "v2_nonces base_public_keys first_commitment_point second_commitment_point " +
+    "commitment_nonce next_commitment_nonce revocation_nonce channel_announcement_nonce");
+  const keys = material.base_public_keys;
+  fields(keys, "funding_pubkey tlc_base_key");
+  requireThat([keys.funding_pubkey, keys.tlc_base_key, material.first_commitment_point, material.second_commitment_point]
+    .every(pubkey) && material.channel_announcement_nonce === null && Array.isArray(material.v2_nonces) &&
+    material.v2_nonces.length === 64 && new Set(material.v2_nonces).size === 64 &&
+    [material.commitment_nonce, material.next_commitment_nonce, material.revocation_nonce, ...material.v2_nonces].every(nonce));
+  return keys;
+}
+
+function checkSignature(req) {
+  fields(req, "channel_id request_id partial_signature next_material");
+  requireThat(channel(req.request_id) && channel(req.partial_signature));
+  const m = req.next_material;
+  if (m === null) return;
+  fields(m, "v2_nonces commitment_points next_commitment_point next_commitment_nonce next_revocation_nonce");
+  requireThat(Array.isArray(m.v2_nonces) && m.v2_nonces.length <= 64 && m.v2_nonces.every(nonce) &&
+    Array.isArray(m.commitment_points) && m.commitment_points.every(point =>
+      Array.isArray(point) && point.length === 2 && rate(point[0]) && pubkey(point[1])) &&
+    (m.next_commitment_point === null || pubkey(m.next_commitment_point)) &&
+    [m.next_revocation_nonce, m.next_commitment_nonce].every(v => v === null || nonce(v)));
+}
+
+function checkFunding(req, proposal) {
+  fields(req, "channel_id signed_funding_tx");
+  const signed = req.signed_funding_tx;
+  const original = proposal.unsigned_funding_tx;
+  const witness = signed?.witnesses?.[0];
+  requireThat(typeof witness === "string" && /^0x([a-f0-9]{2})+$/.test(witness) && !/^0x0+$/.test(witness) &&
+    Array.isArray(signed.witnesses) && witness !== original.witnesses[0] &&
+    equal(signed, { ...original, witnesses: [witness, ...original.witnesses.slice(1)] }));
+}
+
+export function channelLedger(db, approval) {
+  db.exec(`CREATE TABLE IF NOT EXISTS openings (
+    operation TEXT PRIMARY KEY, signer TEXT UNIQUE NOT NULL, request TEXT NOT NULL,
+    expires INTEGER NOT NULL, keys TEXT NOT NULL, shutdown TEXT NOT NULL,
+    channel TEXT UNIQUE, proposal TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS actions (
+    operation TEXT NOT NULL, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (operation,kind)
+  ) STRICT;`);
+  const latest = db.prepare("SELECT * FROM openings ORDER BY rowid DESC LIMIT 1");
+  const insert = db.prepare(`INSERT OR IGNORE INTO openings(operation,signer,request,expires,keys,shutdown)
+    VALUES(?,?,?,?,?,?)`);
+  const bind = db.prepare("UPDATE OR IGNORE openings SET channel=?, proposal=? WHERE operation=? AND channel IS NULL");
+  const lock = db.prepare(`INSERT INTO actions VALUES(?,?,?) ON CONFLICT(operation,kind) DO UPDATE
+    SET fingerprint=excluded.fingerprint WHERE actions.fingerprint=excluded.fingerprint`);
+
+  return async ({ method, params }, guard, rpc, status) => {
+    if (method === "open_channel_with_external_funding") {
+      fields(params, "intent request supersedes");
+      const keys = checkOpen(params, approval);
+      const { intent, request, supersedes } = params;
+      // Validate the current Biscuit even for a cached response. Never infer
+      // abandonment from the absence of a row after a provider restart.
+      const { channels } = await rpc("list_channels", { include_closed: true });
+      requireThat(Array.isArray(channels), 502);
+      guard();
+      requireThat(Date.now() < intent.expires, 409);
+      const prior = latest.get();
+      const hash = fingerprint(params);
+      if (prior?.operation === intent.operation) {
+        requireThat(prior.request === hash, 409);
+        if (prior.proposal) return JSON.parse(prior.proposal);
+      } else {
+        requireThat((prior ? prior.channel && prior.channel === supersedes : supersedes === null) &&
+          channels.every(c => c.state?.state_name === "Closed" &&
+            ["COOPERATIVE", "UNCOOPERATIVE_LOCAL", "UNCOOPERATIVE_REMOTE", "FUNDING_ABORTED"].includes(c.state.state_flags)), 409);
+        requireThat(insert.run(intent.operation, keys.tlc_base_key, hash, intent.expires,
+          JSON.stringify(keys), JSON.stringify(request.shutdown_script)).changes === 1, 409);
+      }
+      const proposal = await rpc(method, request);
+      guard();
+      fields(proposal, "channel_id opening_context unsigned_funding_tx");
+      requireThat(channel(proposal.channel_id) && proposal.opening_context && proposal.unsigned_funding_tx, 502);
+      requireThat(bind.run(proposal.channel_id, JSON.stringify(proposal), intent.operation).changes === 1, 409);
+      return proposal;
+    }
+
+    const saved = latest.get();
+    requireThat(saved?.channel, 409);
+    if (method === "channel_online") {
+      fields(params, "channel_id");
+      requireThat(params.channel_id === saved.channel);
+      const list = await rpc("list_channels", { include_closed: true });
+      requireThat(list.channels.filter(c => c.channel_id === saved.channel).length === 1, 409);
+      const matches = (await status()).tenants.filter(t => t.tenant_id === approval.tenant);
+      requireThat(matches.length === 1 && matches[0].root_signer_pubkey === approval.root, 502);
+      const peers = matches[0].channels.filter(c => c.channel_id === saved.channel);
+      requireThat(peers.length === 1 && equal(peers[0].funding_udt_type_script, rusd) &&
+        typeof peers[0].online === "boolean", 502);
+      return peers[0].online;
+    }
+
+    fields(params, "operation request");
+    const { operation, request: req } = params;
+    requireThat(operation === saved.operation && req?.channel_id === saved.channel, 409);
+    const proposal = JSON.parse(saved.proposal);
+    const ctx = proposal.opening_context;
+    let kind = method;
+    if (method === "create_watch_channel") {
+      const keys = JSON.parse(saved.keys);
+      requireThat(equal(req, {
+        channel_id: saved.channel, channel_features: "0x1", funding_udt_type_script: rusd,
+        local_funding_pubkey: keys.funding_pubkey, local_settlement_key_pubkey: keys.tlc_base_key,
+        remote_funding_pubkey: ctx.remote_funding_key, remote_settlement_key: ctx.remote_settlement_key,
+        settlement_data: { local_amount: ctx.local_amount, remote_amount: ctx.remote_amount, tlcs: [] },
+      }));
+    } else if (method === "submit_channel_signature") {
+      checkSignature(req);
+      const current = await rpc("get_channel_signing_status", { channel_id: saved.channel });
+      const pending = current?.status;
+      requireThat(current?.channel_id === saved.channel && pending?.type === "SignatureRequired" &&
+        pending.request_id === req.request_id && pending.content?.v2?.channel_id === saved.channel &&
+        ["CompleteReceivedCommitment", "SendCommitmentSigned"].includes(pending.transition) &&
+        pending.settlement?.local_amount === ctx.local_amount && pending.settlement.remote_amount === ctx.remote_amount &&
+        equal(pending.settlement.tlcs, []), 409);
+      kind += pending.transition;
+    } else if (method === "submit_signed_funding_tx") {
+      checkFunding(req, proposal);
+    } else {
+      requireThat(method === "shutdown_channel" && typeof req.force === "boolean");
+      fields(req, req.force ? "channel_id force" : "channel_id force close_script fee_rate");
+      requireThat(req.force || (rate(req.fee_rate) && equal(req.close_script, JSON.parse(saved.shutdown))));
+    }
+    guard();
+    requireThat(method === "shutdown_channel" || Date.now() < saved.expires, 409);
+    // Record digests before dispatch, never signed transactions or credentials.
+    requireThat(lock.run(operation, kind, fingerprint(req)).changes === 1, 409);
+    return rpc(method, req);
+  };
+}
