@@ -125,6 +125,8 @@ impl Checkpoint {
 pub(super) struct Journal {
     pub(super) point: Checkpoint,
     terms: Opening,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewed_until: Option<u64>,
     policy: Policy,
     attempted: bool,
     request: Option<Box<fiber_json_types::OpenChannelWithExternalFundingParams>>,
@@ -145,6 +147,14 @@ fn id<const N: usize>() -> Result<String> {
 }
 
 impl Journal {
+    // Keep the original intent in the request and signature digests. A fresh
+    // approval changes the deadline alone, never the operation or its keys.
+    pub(super) fn authorized_terms(&self) -> Opening {
+        let mut terms = self.terms.clone();
+        terms.expires = self.renewed_until.unwrap_or(terms.expires);
+        terms
+    }
+
     pub(super) fn registered(&mut self) -> Result<()> {
         if self.point.stage == Unregistered {
             self.point.advance(CredentialIssued, None)?;
@@ -208,6 +218,9 @@ impl Journal {
     ) -> Result<()> {
         let p = &self.point;
         if p.version != 1
+            || self
+                .renewed_until
+                .is_some_and(|end| end <= self.terms.expires || end > MAX_REVISION)
             || p.revision > MAX_REVISION
             || p.operation != self.terms.operation
             || !canonical_hex(&p.operation, 32)
@@ -327,6 +340,9 @@ pub(super) enum Action {
     },
     Reuse,
     Prepare,
+    Renew {
+        expires: u64,
+    },
     Decline,
     Open,
     Bind {
@@ -426,6 +442,7 @@ pub(super) async fn apply(
         state.channel = Some(Journal {
             point,
             terms,
+            renewed_until: None,
             policy: *policy,
             attempted: false,
             request: None,
@@ -460,17 +477,16 @@ pub(super) async fn apply(
         return Err(EXPIRED);
     }
     let stage = record.point.stage;
+    let deadline = record.authorized_terms().expires;
     if matches!(
         action,
         Action::Prepare
-            | Action::Open
-            | Action::Bind { .. }
+            | Action::Watch
             | Action::Wallet { .. }
             | Action::Reconcile { dispatch: true, .. }
-    ) {
-        record
-            .terms
-            .check(&record.point.tenant, state.provider, now)?;
+    ) && deadline <= now
+    {
+        return Err(PENDING);
     }
     let value = match action {
         Action::Reuse if stage == Unregistered => {
@@ -482,6 +498,24 @@ pub(super) async fn apply(
             record.request = Some(Box::new(funding::request(session)?));
             record.point.advance(FundingReview, None)?;
             Value::Null
+        }
+        Action::Renew { expires } if stage <= FundingDispatchRecorded => {
+            if expires <= now || expires > MAX_REVISION {
+                return Err(INVALID);
+            }
+            if record.renewed_until != Some(expires) {
+                if deadline > now {
+                    return Err(CONFLICT);
+                }
+                record.renewed_until = Some(expires);
+                record.point.bump()?;
+            }
+            match record.point.binding {
+                Some(b) => {
+                    json!({"operation":record.point.operation, "channel_id":b.channel_id, "expires":expires})
+                }
+                None => Value::Null,
+            }
         }
         Action::Decline if stage == FundingReview && !record.attempted => {
             session
@@ -496,12 +530,21 @@ pub(super) async fn apply(
         }
         Action::Open if stage == FundingReview => {
             if !record.attempted {
+                if deadline <= now {
+                    return Err(PENDING);
+                }
                 record.attempted = true;
                 record.point.bump()?;
             }
             let prior = state.retired.iter().rev().find_map(|j| j.point.binding);
-            json!({"intent":record.terms,"request":funding::request(session)?,
-                "supersedes":prior.map(|b| b.channel_id)})
+            let mut params = json!({"intent":record.terms,"request":funding::request(session)?,
+                "supersedes":prior.map(|b| b.channel_id)});
+            if deadline <= now {
+                params["recover_only"] = json!(true);
+            } else if record.renewed_until.is_some() {
+                params["renewed_until"] = json!(deadline);
+            }
+            params
         }
         Action::Bind {
             proposal,
@@ -521,7 +564,7 @@ pub(super) async fn apply(
         Action::ReviewFunding if stage >= ProposalVerified => {
             let proposal = record.proposal.as_ref().ok_or(CONFLICT)?;
             let costs = funding::verify_inputs(&record.policy, proposal, &record.inputs)?;
-            json!({"intent": record.terms, "costs": costs, "binding": record.point.binding})
+            json!({"intent": record.authorized_terms(), "costs": costs, "binding": record.point.binding})
         }
         Action::Wallet { node, chain }
             if matches!(stage, ProposalVerified | AwaitingWalletSignature) =>

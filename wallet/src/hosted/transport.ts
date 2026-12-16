@@ -3,7 +3,7 @@ import type { Vault } from "./vault";
 
 type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
   | "get_watchtower_signing_status" | "reserve_opening"
-  | "open_channel_with_external_funding" | "create_watch_channel" | "submit_channel_signature"
+  | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
 const MAX_RESPONSE = 256 * 1024;
 

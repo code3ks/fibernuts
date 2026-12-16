@@ -99,6 +99,22 @@ export class HostedChannel {
     return structuredClone(this.#owner.identity().checkpoint ?? null);
   }
 
+  get intent(): OpeningIntent | null {
+    return structuredClone(this.#owner.identity().channelIntent ?? null);
+  }
+
+  /** Explicit approval after expiry. Never changes an opening or dispatches funding. */
+  renewOpening(expected: Checkpoint, expires: number) {
+    return this.#run(expected, async signal => {
+      const renewal = await this.#step({ kind: "renew", expires });
+      if (renewal) {
+        const result = await this.#owner.rpc.send("renew_opening", renewal, signal);
+        check(result === "null", "UnknownData");
+      }
+      return this.checkpoint!;
+    });
+  }
+
   get #config() {
     const config = this.#owner.profile.funding;
     check(config, "ScopeMismatch");

@@ -32,6 +32,7 @@ export interface PublicIdentity {
   channels: string[];
   unresolved: boolean;
   checkpoint?: Checkpoint | null;
+  channelIntent?: OpeningIntent | null;
 }
 
 export interface Approval {

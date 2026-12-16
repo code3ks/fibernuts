@@ -140,7 +140,12 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    and a Unix millisecond deadline. Pass the current `channel.checkpoint` to each
    subsequent action. Register or resume the signer, then call `channel.prepare`.
    Only an unpublished request may be declined locally. After an interrupted
-   `channel.open`, use the same operation and saved request.
+   `channel.open`, use the same operation and saved request. After expiry an attempted
+   opening can still retrieve its exact cached proposal. A cache miss cannot dispatch
+   a new opening. Review `channel.intent` and any bound proposal and explicitly call
+   `channel.renewOpening(checkpoint, expires)` to approve a fresh deadline for the same
+   operation. After a lost renewal reply, retry with the saved `channel.intent.expires`.
+   Renewal preserves keys, witnesses and earlier signatures. It cannot submit funding.
 2. Inspect `channel.reviewFunding` before approving either signature. Costs show RUSD
    base units and CKB shannons. This implementation accepts a single wallet lock group
    starting at input zero, one peer funding lock and no separate service fee.

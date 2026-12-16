@@ -71,9 +71,12 @@ pub(super) async fn process(
         .bound
         .get_mut(&hex::encode(channel.0))
         .ok_or(CONFLICT)?;
-    bound
-        .terms
-        .check(session.tenant_id().as_str(), state.provider, now)?;
+    let terms = state
+        .channel
+        .as_ref()
+        .map(|journal| journal.authorized_terms())
+        .unwrap_or_else(|| bound.terms.clone());
+    terms.check(session.tenant_id().as_str(), state.provider, now)?;
     let ChannelSigningStatus::SignatureRequired {
         request_id,
         transition,
@@ -113,7 +116,7 @@ pub(super) async fn process(
     }
     let summary = |approval: &str, signed: bool| {
         json!({
-            "approval": approval, "terms": bound.terms, "signed": signed,
+            "approval": approval, "terms": terms, "signed": signed,
             "channel": channel, "request": request_id, "transition": transition, "outpoint": bound.outpoint,
         })
     };

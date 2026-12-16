@@ -136,10 +136,46 @@ test("one opening and one funding survive lost replies, provider restart and bro
     expect(opens).toBe(1);
     await restart();
     await restore();
+    await install("renew_opening");
+    // Both clocks advance past the opening deadline. The tenant is still authenticated.
+    const clock = Date.now;
+    Date.now = () => clock() + 110_000;
+    try {
+      const result = await page.evaluate(async () => {
+        const now = Date.now;
+        Date.now = () => now() + 110_000;
+        const c = client.channel;
+        const bound = await c.open(point());
+        const blocked = await fault(() => c.watch(bound));
+        const expires = Date.now() + 120_000;
+        const lost = await fault(() => c.renewOpening(point(), expires));
+        return { bound, blocked, lost, expires };
+      });
+      expect(result.bound.stage).toBe("ProposalVerified");
+      expect(result.blocked).toBe("RecoveryRequired");
+      expect(result.lost).toBe("Unavailable");
+      await restart();
+      await restore();
+      const renewed = await page.evaluate(async () => {
+        const now = Date.now;
+        Date.now = () => now() + 110_000;
+        const c = client.channel;
+        const before = c.checkpoint;
+        const after = await c.renewOpening(before, c.intent.expires);
+        return { before, after, expires: c.intent.expires };
+      });
+      expect(renewed.before).toEqual(renewed.after);
+      expect(renewed.expires).toBe(result.expires);
+      expect(renewed.after.binding).toEqual(result.bound.binding);
+      expect({ opens, signatures, submissions }).toEqual({ opens: 1, signatures: 0, submissions: 0 });
+    } finally {
+      Date.now = clock;
+    }
+    await restore();
     await install();
     const verified = await page.evaluate(async () => {
       const c = client.channel;
-      const bound = await c.open(point());
+      const bound = point();
       const review = await c.reviewFunding(bound);
       if (review.costs.wallet_fee !== "1000" || review.costs.rusd !== "1000000") throw new Error("Unexpected debit");
       await c.watch(bound);

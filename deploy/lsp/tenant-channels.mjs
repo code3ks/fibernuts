@@ -3,7 +3,7 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-scope.mjs";
 
 export const channelMethods = new Set([
-  "open_channel_with_external_funding", "create_watch_channel", "submit_channel_signature",
+  "open_channel_with_external_funding", "renew_opening", "create_watch_channel", "submit_channel_signature",
   "submit_signed_funding_tx", "channel_online", "shutdown_channel",
 ]);
 
@@ -19,7 +19,7 @@ function checkOpen({ intent, request: req, supersedes }, approval) {
   fields(intent, "tenant operation chain asset counterparty amount expires");
   requireThat(intent.tenant === approval.tenant && intent.chain === genesis && equal(intent.asset, asset) &&
     intent.counterparty === approval.node && typeof intent.operation === "string" && /^[a-f0-9]{32}$/.test(intent.operation) &&
-    Number.isSafeInteger(intent.expires) && intent.expires > Date.now() && typeof intent.amount === "string" &&
+    Number.isSafeInteger(intent.expires) && intent.expires > 0 && typeof intent.amount === "string" &&
     /^[1-9][0-9]{0,38}$/.test(intent.amount) && BigInt(intent.amount) < (1n << 128n) &&
     (supersedes === null || channel(supersedes)));
   fields(req, "pubkey funding_amount public funding_udt_type_script shutdown_script funding_lock_script " +
@@ -130,6 +130,13 @@ export function channelLedger(db, approval) {
   const insert = db.prepare(`INSERT OR IGNORE INTO openings(operation,signer,request,expires,keys,shutdown)
     VALUES(?,?,?,?,?,?)`);
   const bind = db.prepare("UPDATE OR IGNORE openings SET channel=?, proposal=? WHERE operation=? AND channel IS NULL");
+  const extend = db.prepare("UPDATE openings SET expires=? WHERE operation=? AND expires=?");
+  function renew(saved, expires) {
+    const now = Date.now();
+    requireThat(Number.isSafeInteger(expires) && expires > now, 409);
+    if (expires === saved.expires) return;
+    requireThat(saved.expires <= now && extend.run(expires, saved.operation, saved.expires).changes === 1, 409);
+  }
   const lock = db.prepare(`INSERT INTO actions VALUES(?,?,?) ON CONFLICT(operation,kind) DO UPDATE
     SET fingerprint=excluded.fingerprint WHERE actions.fingerprint=excluded.fingerprint`);
 
@@ -150,25 +157,36 @@ export function channelLedger(db, approval) {
 
   return async ({ method, params }, guard, rpc, status) => {
     if (method === "open_channel_with_external_funding") {
-      fields(params, "intent request supersedes");
-      const keys = checkOpen(params, approval);
-      const { intent, request, supersedes } = params;
+      const { recover_only, renewed_until, ...opening } = params;
+      fields(opening, "intent request supersedes");
+      const keys = checkOpen(opening, approval);
+      const { intent, request, supersedes } = opening;
+      requireThat(recover_only === undefined || (recover_only === true && renewed_until === undefined));
       // Validate the current Biscuit even for a cached response. Never infer
       // abandonment from the absence of a row after a provider restart.
       const { channels } = await rpc("list_channels", { include_closed: true });
       const { channels: pending } = await rpc("list_channels", { only_pending: true });
       requireThat(Array.isArray(channels) && Array.isArray(pending), 502);
       guard();
-      requireThat(Date.now() < intent.expires, 409);
       const prior = latest.get();
-      const hash = fingerprint(params);
+      const hash = fingerprint(opening);
+      // The expired client can retrieve the exact recorded proposal. A
+      // cache miss can never turn that read into a new Fiber RPC.
+      if (recover_only) {
+        requireThat(prior?.operation === intent.operation && prior.request === hash && prior.proposal, 409);
+        return JSON.parse(prior.proposal);
+      }
+      const expires = renewed_until === undefined ? intent.expires : renewed_until;
+      requireThat(Number.isSafeInteger(expires) && expires > Date.now() &&
+        (renewed_until === undefined || intent.expires <= Date.now()), 409);
       if (prior?.operation === intent.operation) {
         requireThat(prior.request === hash, 409);
+        renew(prior, expires);
         if (prior.proposal) return JSON.parse(prior.proposal);
       } else {
         requireThat(prior ? prior.channel && prior.channel === supersedes : supersedes === null, 409);
         checkInventory(channels, pending, prior, known, approval.node);
-        requireThat(insert.run(intent.operation, keys.tlc_base_key, hash, intent.expires,
+        requireThat(insert.run(intent.operation, keys.tlc_base_key, hash, expires,
           JSON.stringify(keys), JSON.stringify(request.shutdown_script)).changes === 1, 409);
       }
       const proposal = await dispatch(intent.operation, method, request, rpc);
@@ -181,6 +199,14 @@ export function channelLedger(db, approval) {
 
     const saved = latest.get();
     requireThat(saved?.channel, 409);
+    if (method === "renew_opening") {
+      fields(params, "operation channel_id expires");
+      requireThat(params.operation === saved.operation && params.channel_id === saved.channel, 409);
+      await rpc("list_channels", { include_closed: true });
+      guard();
+      renew(saved, params.expires);
+      return null;
+    }
     if (method === "channel_online") {
       fields(params, "channel_id");
       requireThat(params.channel_id === saved.channel);

@@ -319,6 +319,47 @@ function syntheticRequest(node, lock, script) {
   };
 }
 
+test("an expired opening can read a cached proposal but needs fresh approval for any dispatch", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const channel_id = "0x" + hash();
+  const proposal = { channel_id, opening_context: {}, unsigned_funding_tx: { witnesses: ["0x"] } };
+  const { reserve, message, send, calls, token, approval, restart } = fixture(t, method => {
+    if (method === "list_channels") return { channels: [] };
+    assert.equal(method, "open_channel_with_external_funding");
+    return proposal;
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params) => {
+    const call = message(head, { method, params, bearer: digest(token) });
+    head = call.id;
+    return send(call, token);
+  };
+  const { intent } = reserve(head).params;
+  const request = syntheticRequest(approval.node, { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" },
+    { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args });
+  const open = overrides => dispatch("open_channel_with_external_funding", { intent, request, supersedes: null, ...overrides });
+  now = intent.expires;
+  await assert.rejects(open({ recover_only: true }), denied(409));
+  await assert.rejects(open(), denied(409));
+  assert.equal(calls.includes("open_channel_with_external_funding"), false);
+  const renewed_until = now + 5000;
+  assert.deepEqual(JSON.parse((await open({ renewed_until })).result), proposal);
+  restart();
+  now = renewed_until;
+  await assert.rejects(open({ recover_only: true, request: { ...request, funding_fee_rate: "0x1" } }), denied(409));
+  assert.deepEqual(JSON.parse((await open({ recover_only: true })).result), proposal);
+  const renewal = { operation: intent.operation, channel_id, expires: now + 5000 };
+  await assert.rejects(dispatch("renew_opening", { ...renewal, channel_id: "0x" + hash() }), denied(409));
+  await dispatch("renew_opening", renewal);
+  restart();
+  await dispatch("renew_opening", renewal);
+  await assert.rejects(dispatch("renew_opening", { ...renewal, expires: now + 6000 }), denied(409));
+  assert.equal(calls.filter(m => m === "open_channel_with_external_funding").length, 1);
+});
+
 test("channel opt-in binds exact attempts and scopes status without exposing operator data", async t => {
   const channel_id = "0x" + hash();
   const funding_tx_hash = "0x" + hash();

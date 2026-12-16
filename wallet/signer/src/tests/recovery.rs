@@ -66,6 +66,44 @@ pub(super) async fn prepare() -> (Transition, Transition) {
 }
 
 #[tokio::test]
+async fn an_expired_attempt_can_only_read_until_the_same_intent_is_approved_again() {
+    let (ready, sent) = prepare().await;
+    let unsent = next(&ready.private, json!({"kind":"prepare"}), "FundingReview").await;
+    let expired = |private: &[u8], action: Value| {
+        let private = private.to_vec();
+        async move {
+            let command = json!({"type":"channel","expected":checkpoint(&private),"action":action});
+            run(
+                &private,
+                PROFILE,
+                &hex::encode(node().0),
+                &command.to_string(),
+                TIME + 4500,
+            )
+            .await
+        }
+    };
+    let open = json!({"kind":"open"});
+    assert!(expired(&unsent.private, open.clone()).await.is_err());
+    let read = expired(&sent.private, open.clone()).await.unwrap();
+    let mut expected = output(&sent)["value"].clone();
+    expected["recover_only"] = json!(true);
+    assert_eq!(output(&read)["value"], expected);
+    assert!(expired(&read.private, json!({"kind":"decline"}))
+        .await
+        .is_err());
+    let renew = json!({"kind":"renew","expires":TIME+8000});
+    assert!(act(&sent.private, renew.clone()).await.is_err());
+    let fresh = expired(&read.private, renew.clone()).await.unwrap();
+    let same = expired(&fresh.private, renew).await.unwrap();
+    assert_eq!(checkpoint(&same.private), checkpoint(&fresh.private));
+    let retried = expired(&same.private, open).await.unwrap();
+    let mut expected = output(&sent)["value"].clone();
+    expected["renewed_until"] = json!(TIME + 8000);
+    assert_eq!(output(&retried)["value"], expected);
+}
+
+#[tokio::test]
 async fn revision_fences_stale_writers_and_failed_or_unknown_records() {
     let (ready, sent) = prepare().await;
     let review = next(&ready.private, json!({"kind":"prepare"}), "FundingReview").await;

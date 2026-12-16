@@ -134,7 +134,7 @@ export class HostedSigner {
   }
 
   get pendingOpening(): OpeningIntent | null {
-    return structuredClone(this.#identity.pending);
+    return this.#identity.pending ? structuredClone(this.#identity.channelIntent ?? this.#identity.pending) : null;
   }
 
   #run<T>(operation: (signal: AbortSignal) => Promise<T>, access: "session" | "register" | "local" = "session"): Promise<T> {
