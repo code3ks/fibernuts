@@ -321,9 +321,22 @@ impl Journal {
         let signed = self.signed.as_ref().ok_or(CONFLICT)?;
         let seen: packed::Transaction = tx.clone().into();
         let approved: packed::Transaction = signed.clone().into();
-        // The peer can complete its own witness after submission.
+        // The peer can complete its lock group after submission. A CKB raw
+        // transaction hash alone cannot authenticate any of the witnesses.
+        let peer = self
+            .inputs
+            .iter()
+            .position(|cell| cell.output.lock == self.policy.peer);
         if seen.raw().as_slice() != approved.raw().as_slice()
-            || tx.witnesses.first() != signed.witnesses.first()
+            || tx.witnesses.len() < signed.witnesses.len()
+            || tx.witnesses.len() > self.inputs.len()
+            || tx.witnesses.iter().enumerate().any(|(i, witness)| {
+                Some(i) != peer
+                    && signed
+                        .witnesses
+                        .get(i)
+                        .map_or(!witness.is_empty(), |w| witness != w)
+            })
         {
             return Err(CONFLICT);
         }

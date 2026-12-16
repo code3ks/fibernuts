@@ -32,7 +32,14 @@ IndexedDB, Web Locks, the WASM signer and the provider cursor. They compare both
 with native Rust after interruptions on either side of the durable write. The channel
 tests also drop opening and funding replies, restart the private gateway, abort a
 wallet-return write and check the resulting checkpoints against the published schema.
-The peer, CKB responses, protection monitor and wallet signatures in those tests are synthetic.
+Chrome runs the pinned CCC signer against a simulated JoyID origin and an ephemeral
+P-256 key. The peer, CKB responses, protection monitor and wallet accounts are synthetic.
+
+To check the JoyID witness with `ckb-debugger` 1.1.1 installed, run
+`(cd wallet && FIBERNUTS_JOYID_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
+This opt-in check fetches public JoyID contract cells from two Pudge nodes. It runs
+only the JoyID input lock locally on a synthetic RUSD opening and a corrupted signature.
+It never sends the transaction, contacts the mint or validates the other scripts.
 
 For the opt-in test, start Docker with Compose and run `deploy/lsp/verify-signer.sh` after
 building. It provisions a disposable RC2 node, connects to Pudge and tests registration,
@@ -131,7 +138,9 @@ commitments in the sealed signer snapshot. Neither service exposes payment or
 Use the private `HostedSigner.channel` interface with the [checkpoint contract](../../docs/hosted-lsp-contract.md#durable-channel-lifecycle).
 Supply the independent HTTPS Pudge RPC origin and the reviewed `ChannelConfig.policy`
 in the profile **before enrollment**. Pin the peer funding lock, contract scripts,
-ordered cell dependencies, delay, rates, fee and reserve limits and confirmation depth.
+exact cell dependencies, delay, rates, fee and reserve limits and confirmation depth.
+RC2 assembles a set of dependencies. The signer checks the complete set, including
+dependency kinds, then freezes the order returned in the proposal.
 Changing those values selects a different profile. The independent RPC must support
 CKB transaction, block, live-cell and indexer queries. A missing cell alone cannot
 identify a spend. An incomplete indexer search leaves the operation unresolved.
@@ -169,12 +178,50 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    Missing source transactions keep the close pending. If reconciliation changes the
    checkpoint, review it again before approving a close.
 
-This is a private integration surface. The browser wallet connector, independent
-protection service, cooperative close signature approval and funded watchtower
-spending are separate integrations. Public hosted onboarding stays disabled. The
-unfunded drill does not establish funded recovery or payment readiness.
+## Private JoyID integration
+
+Import `JoyIdWallet` and `takeJoyIdReturn` from `wallet/src/hosted/joyid.ts` only in
+the private client. This path supports a native P-256 main key on JoyID testnet.
+Subkeys need additional transaction data and are rejected.
+
+1. Call `JoyIdWallet.connect()` on a clean, secure page. Show `wallet.address` and
+   use `wallet.lock` for both wallet and shutdown. Before enrollment, use
+   `await JoyIdWallet.dependencies(rpc)` to resolve CCC's JoyID Type IDs on Pudge.
+   Review and pin these outpoints in `wallet_deps` and include them alongside the
+   reviewed RUSD and peer dependencies in `funding_deps`. An upgraded or missing
+   contract blocks signing. Never rewrite the profile of an outstanding operation.
+2. `wallet.discover(channel, amount)` estimates spendable inputs, the opening
+   reserve, change capacity and fee headroom. It excludes cellbase, unrelated
+   data and other assets including SUSD. Use `wallet.open(channel, checkpoint)`
+   after preparation. RC2 chooses the actual inputs. Recover an interrupted open
+   through `channel.open` with the original checkpoint and signer.
+3. Inspect `await wallet.review(channel, checkpoint)` and complete both opening
+   lanes as above. Show the exact account, network, mint, peer, ordered inputs,
+   funding output, change, costs and device recovery warning. On explicit approval
+   call `wallet.sign(ticket)`. The popup uses CCC's `signOnlyTransaction`. The
+   signer persists the checked result at `FundingDispatchRecorded`. Only
+   `channel.submitFunding` with fresh protection can hand it to Fiber.
+4. For `wallet.sign(ticket, "redirect")`, JoyID signs a challenge derived from
+   the frozen transaction. Use a dedicated return page without query logging,
+   third-party scripts or referrers. Call `takeJoyIdReturn()` immediately to remove
+   the SDK query, restore the same signer and pass its channel to the returned
+   function. The callback checks the device continuation, account, passkey
+   assertion, network and inputs. A lost or rejected return stays pending.
+   A fresh approval retires the old continuation. Once recorded, reconcile the
+   same outpoint without asking JoyID to sign again.
+
+Public hosted onboarding remains disabled. An independent protection service,
+cooperative close approval, funded watchtower spending and funded testnet validation
+are still required before public payments.
 
 ## Dependency review
+
+The private adapter uses the [pinned CCC release](../../docs/compatibility.md#browser-funding-target)
+and its matching JoyID redirect helpers. The wallet lockfile overrides the nested
+`ethers` WebSocket dependency to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+The CKB utilities still pull in [elliptic](https://github.com/advisories/GHSA-848j-6mx2-7j84).
+JoyID holds the signing key. The adapter verifies assertions using Web Crypto.
+Check `npm --prefix wallet audit --omit=dev` before upgrading.
 
 Run `cargo audit --file Cargo.lock` and inspect the target graph with
 `cargo tree --locked --target wasm32-unknown-unknown` from `wallet/signer`.

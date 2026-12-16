@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChainReader, type Cell, type FundingTransaction, type OutPoint } from "./chain";
-import { PUDGE } from "./profile";
+import { SUSD_TESTNET_SCRIPT } from "../lib/mint-profiles";
+import { ChainReader, script, type Cell, type FundingTransaction, type OutPoint } from "./chain";
+import { PUDGE, RUSD } from "./profile";
 
 const id = (c: string) => "0x" + c.repeat(64);
 const binding = { channel_id: id("c"), funding_tx_hash: id("a") };
@@ -36,6 +37,72 @@ function reader(reply: (method: string, param: unknown) => unknown) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("wallet cell discovery", () => {
+  const indexed = { out_point: coin.out_point, output: { lock, type: script(RUSD), capacity: "0x43aeb1900" },
+    output_data: "0x40420f" + "00".repeat(13), tx_index: "0x2", block_number: "0x12" };
+  const live = { status: "live", cell: { output: indexed.output, data: { content: indexed.output_data } } };
+  const unrelated = (i: number) => ({
+    ...indexed, out_point: point(id("2"), "0x" + i.toString(16)),
+    output: { ...indexed.output, type: script(SUSD_TESTNET_SCRIPT) },
+  });
+
+  it.each(["absent", "duplicate", "substituted", "spent", "reorg"])("refuses a %s contract pin", async failure => {
+    const contract = { ...indexed, output: { ...indexed.output, type: lock } };
+    let tips = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x13" && failure === "reorg") return id(String(++tips));
+      if (method === "get_cells") {
+        expect(param).toMatchObject({ script_type: "type", script_search_mode: "exact", script: lock, with_data: false });
+        return { objects: failure === "absent" ? [] : failure === "duplicate" ? [contract, contract] : [contract] };
+      }
+      if (method === "get_live_cell") return failure === "spent" ? { status: "dead", cell: null } :
+        { status: "live", cell: { output: failure === "substituted" ? indexed.output : contract.output } };
+    });
+    await expect(chain.codeDependencies([lock])).rejects.toMatchObject({ reason: "ChainConflict" });
+  });
+  it("paginates by the exact lock, skips SUSD, unrelated data and cellbase, and confirms live cells", async () => {
+    let page = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_cells") {
+        expect(param).toEqual({ script: lock, script_type: "lock", script_search_mode: "exact", with_data: true });
+        if (!page++) return { objects: Array.from({ length: 32 }, (_, i) => unrelated(i)), last_cursor: "0x70" };
+        return { objects: [indexed, { ...indexed, out_point: point(id("3")), tx_index: "0x0" },
+          { ...indexed, out_point: point(id("4")), output: { ...indexed.output, type: null } },
+          { ...indexed, out_point: point(id("5")), output: {
+            ...indexed.output, type: { ...script(RUSD), args: "0x1234" },
+          } }] };
+      }
+      if (method === "get_live_cell") {
+        expect(param).toEqual(coin.out_point);
+        return live;
+      }
+    });
+    expect(await chain.fundingCells(lock)).toEqual([{ out_point: coin.out_point, output: indexed.output,
+      data: indexed.output_data }]);
+    const calls = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(calls.filter(r => r.method === "get_cells")[1].params[3]).toBe("0x70");
+    expect(calls.find(r => r.method === "get_live_cell").params).toEqual([coin.out_point, true, true]);
+  });
+
+  it.each([
+    ["wrong lock", [{ ...indexed, output: { ...indexed.output, lock: { ...lock, args: "0xff" } } }], live],
+    ["duplicate", [indexed, indexed], live],
+    ["malformed RUSD", [{ ...indexed, output_data: indexed.output_data + "00" }], live],
+    ["spent", [indexed], { cell: null, status: "dead" }],
+    ["changed", [indexed], { ...live, cell: { ...live.cell, output: { ...indexed.output, type: null } } }],
+    ["future", [{ ...indexed, block_number: "0x18" }], live],
+  ])("fails closed on %s cells", async (_, objects, reply) => {
+    const chain = reader(method => method === "get_cells" ? { objects } : method === "get_live_cell" ? reply : null);
+    await expect(chain.fundingCells(lock)).rejects.toMatchObject({ reason: expect.stringMatching(/ChainConflict|UnknownData/) });
+  });
+
+  it("checks genesis before disclosing a wallet lock", async () => {
+    const chain = reader(() => id("0"));
+    await expect(chain.fundingCells(lock)).rejects.toMatchObject({ reason: "ScopeMismatch" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("independent CKB observations", () => {
   it("checks the genesis before sending any public outpoints", async () => {
