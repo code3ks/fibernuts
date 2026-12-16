@@ -57,13 +57,13 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
     const node = realNode ?? fixture.node ?? localNode;
     const port = Number(process.env.SIGNER_TEST_PORT ?? 15180) + 1;
     const origin = "https://127.0.0.1:" + port;
-    const open = async profileId => {
-      await page.goto(baseURL + "/signer/tests/browser.html");
+    const open = async (profileId, reload = true) => {
+      if (reload) await page.goto(baseURL + "/signer/tests/browser.html");
       if (!profileId && fixture.seed) return fixture.seed(page, origin);
-      return page.evaluate(async ({ origin, node, profileId, policy }) => {
+      return page.evaluate(async ({ origin, node, profileId, policy, lock }) => {
         const { HostedSigner } = await import("/src/hosted/client.ts");
         const { RUSD, PUDGE } = await import("/src/hosted/profile.ts");
-        const wallet = { codeHash: "0x" + "aa".repeat(32), hashType: "type", args: "0x1234" };
+        const wallet = lock ?? { codeHash: "0x" + "aa".repeat(32), hashType: "type", args: "0x1234" };
         const profile = { chain: PUDGE, mint: "https://mint.fibernuts.xyz", unit: "rusd",
           node, origin, wallet, shutdown: wallet, asset: RUSD,
           ...(policy && { funding: { rpc: "https://chain.invalid", policy } }) };
@@ -73,7 +73,7 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
           tenant: window.client.approval.tenant, expires: 2_000_000_000_000,
         };
         return window.client.approval;
-      }, { origin, node, profileId, policy: fixture.policy });
+      }, { origin, node, profileId, policy: fixture.policy, lock: fixture.lock });
     };
     const approval = await open();
     const control = { registered: 0, channels: [], beforeReply: undefined };
@@ -113,7 +113,7 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
       server = undefined;
     };
     await start();
-    await run({ page, approval, control, origin, restore: () => open(approval.profile),
+    await run({ page, approval, control, origin, restore: reload => open(approval.profile, reload),
       restart: async () => { await stop(); await start(); },
       reapprove: () => setSuspended(ledger, approval, false),
       revoke: async () => {

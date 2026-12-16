@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 // Generate a new synthetic binding and independently verified signatures for each run.
 // Keep signer bytes out of files, command arguments, logs and the product's WASM interface.
-export async function syntheticChannel() {
+export async function syntheticChannel(wallet) {
   const dir = mkdtempSync("/tmp/fibernuts-v2-");
   const path = join(dir, "fixture");
   const server = createServer();
@@ -22,7 +22,8 @@ export async function syntheticChannel() {
     const run = promisify(execFile)("cargo", [
       "test", "--locked", "--lib", "tests::v2::verifies_both_v2_lanes_and_replays_only_the_committed_receipt", "--", "--exact",
     ], { cwd: fileURLToPath(new URL("..", import.meta.url)),
-      env: { ...process.env, FIBERNUTS_SYNTHETIC_SIGNER_SOCKET: path }, timeout: 90_000 });
+      env: { ...process.env, FIBERNUTS_SYNTHETIC_SIGNER_SOCKET: path,
+        FIBERNUTS_SYNTHETIC_WALLET: JSON.stringify(wallet) }, timeout: 90_000 });
     const [fixture] = await Promise.all([read, run]);
     return fixture;
   } finally {
@@ -36,7 +37,8 @@ export async function seed(page, snapshot, node, policy, origin = "https://synth
   return page.evaluate(async ({ snapshot, node, policy, origin }) => {
     const { HostedSigner } = await import("/src/hosted/client.ts");
     const { RUSD, PUDGE, utf8 } = await import("/src/hosted/profile.ts");
-    const lock = { codeHash: "0x" + "aa".repeat(32), hashType: "type", args: "0x1234" };
+    const { code_hash: codeHash, hash_type: hashType, args } = snapshot.channel.policy.wallet;
+    const lock = { codeHash, hashType, args };
     const profile = { chain: PUDGE, mint: "https://mint.fibernuts.xyz", unit: "rusd", node,
       origin, wallet: lock, shutdown: lock, asset: RUSD };
     if (policy) profile.funding = { rpc: "https://chain.invalid", policy };

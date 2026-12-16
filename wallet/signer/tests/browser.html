@@ -1,5 +1,9 @@
 <!doctype html>
 <html lang="en">
   <head><meta charset="utf-8"><title>Browser signer test</title></head>
-  <body></body>
+  <body>
+    <script type="module">
+      window.loadJoyId = () => import("/src/hosted/joyid.ts");
+    </script>
+  </body>
 </html>

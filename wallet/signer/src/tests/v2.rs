@@ -157,9 +157,20 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         .build();
     let total = 1_000_000u128;
     let capacity = 36_200_000_000u64;
+    // RC2 can emit its exact set in either order.
+    let deps: Vec<ckb_jsonrpc_types::CellDep> =
+        serde_json::from_value(recovery::policy()["funding_deps"].clone()).unwrap();
+    let wallet: ckb_jsonrpc_types::Script =
+        serde_json::from_value(recovery::policy()["wallet"].clone()).unwrap();
+    let wallet: Script = wallet.into();
+    let placeholder = ckb_types::packed::WitnessArgs::new_builder()
+        .lock(Some(ckb_types::bytes::Bytes::from(vec![0; 65])).pack())
+        .build()
+        .as_bytes();
     let funding = TransactionBuilder::default()
-        .cell_dep(CellDep::default())
+        .set_cell_deps(deps.into_iter().rev().map(Into::into).collect())
         .input(CellInput::new(input.clone(), 0))
+        .input(CellInput::new(OutPoint::new([25; 32].pack(), 0), 0))
         .input(CellInput::new(OutPoint::new([22; 32].pack(), 0), 0))
         .output(
             CellOutput::new_builder()
@@ -175,8 +186,24 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
                 .build(),
         )
         .output_data(total.to_le_bytes().to_vec().pack())
+        .output(
+            CellOutput::new_builder()
+                .capacity(14_400_000_000u64)
+                .lock(wallet.clone())
+                .type_(Some(asset.clone()).pack())
+                .build(),
+        )
+        .output_data(500_000u128.to_le_bytes().to_vec().pack())
+        .output(
+            CellOutput::new_builder()
+                .capacity(6_899_996_000u64)
+                .lock(wallet)
+                .build(),
+        )
+        .output_data(Vec::<u8>::new().pack())
+        .witness(placeholder.clone().pack())
         .witness(Vec::<u8>::new().pack())
-        .witness([8u8; 12].pack())
+        .witness(placeholder.pack())
         .build()
         .data();
     let lock = Script::new_builder()

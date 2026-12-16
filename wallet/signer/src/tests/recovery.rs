@@ -5,13 +5,25 @@ use fiber_json_types::{ChannelState, CloseFlags, SigningCommitmentFlags};
 
 pub(super) fn policy() -> Value {
     let script = |byte: u8, args: &str| json!({"code_hash":format!("0x{}",hex::encode([byte;32])),"hash_type":"type","args":args});
+    let mut wallet = script(0xaa, "0x1234");
+    let mut deps = vec![
+        json!(ckb_jsonrpc_types::CellDep::default()),
+        json!({"out_point":{"tx_hash":format!("0x{}", "11".repeat(32)), "index":"0x0"},"dep_type":"code"}),
+    ];
+    let mut wallet_deps = vec![];
+    if let Ok(provider) = std::env::var("FIBERNUTS_SYNTHETIC_WALLET") {
+        let provider: Value = serde_json::from_str(&provider).unwrap();
+        wallet = provider["lock"].clone();
+        wallet_deps = provider["deps"].as_array().unwrap().clone();
+        deps.extend(wallet_deps.iter().cloned());
+    }
     json!({
-        "wallet":script(0xaa,"0x1234"),"shutdown":script(0xaa,"0x1234"),"peer":script(0xbb,"0x1234"),
+        "wallet":wallet,"shutdown":wallet,"peer":script(0xbb,"0x1234"),
         "funding_lock":script(19,"0x"),"commitment_lock":script(23,"0x"),
-        "funding_deps":[ckb_jsonrpc_types::CellDep::default()],"wallet_deps":[],
+        "funding_deps":deps,"wallet_deps":wallet_deps,
         "epoch_duration_ms":2000,"commitment_cell_deps":1,"minimum_shutdown_fee":100000000,
-        "commitment_delay_epoch":0x10000000001u64,"commitment_fee_rate":1000,"funding_fee_rate":1000,
-        "max_fee":2000,"max_reserve":19_000_000_000u64,"max_close_fee":10000,"max_close_fee_rate":1000,"confirmations":4,
+        "commitment_delay_epoch":0x10000000001u64,"commitment_fee_rate":1000,"funding_fee_rate":3000,
+        "max_fee":5000,"max_reserve":19_000_000_000u64,"max_close_fee":10000,"max_close_fee_rate":1000,"confirmations":4,
     })
 }
 
@@ -160,9 +172,11 @@ async fn revision_fences_stale_writers_and_failed_or_unknown_records() {
 pub(super) fn inputs(proposal: &Value) -> Value {
     let tx = &proposal["unsigned_funding_tx"];
     json!([
-        {"out_point":tx["inputs"][0]["previous_output"],"output":{"capacity":format!("0x{:x}",18_100_001_000u64),
-          "lock":policy()["wallet"],"type":asset_script()},"data":tx["outputs_data"][0]},
-        {"out_point":tx["inputs"][1]["previous_output"],"output":{"capacity":format!("0x{:x}",18_100_000_000u64),
+        {"out_point":tx["inputs"][0]["previous_output"],"output":{"capacity":format!("0x{:x}",14_400_000_000u64),
+          "lock":policy()["wallet"],"type":asset_script()},"data":format!("0x{}",hex::encode(1_500_000u128.to_le_bytes()))},
+        {"out_point":tx["inputs"][1]["previous_output"],"output":{"capacity":format!("0x{:x}",25_000_000_000u64),
+          "lock":policy()["wallet"],"type":null},"data":"0x"},
+        {"out_point":tx["inputs"][2]["previous_output"],"output":{"capacity":format!("0x{:x}",18_100_000_000u64),
           "lock":policy()["peer"],"type":null},"data":"0x"}
     ])
 }
@@ -173,7 +187,28 @@ pub(super) async fn bind(private: &[u8], proposal: &Value) -> Transition {
         ("/opening_context", Value::Null),
         ("/opening_context/local_reserved_ckb_amount", json!("0x1")),
         ("/unsigned_funding_tx/cell_deps", json!([])),
+        ("/unsigned_funding_tx/witnesses/1", json!("0x01")),
+        (
+            "/unsigned_funding_tx/cell_deps/0",
+            proposal["unsigned_funding_tx"]["cell_deps"][1].clone(),
+        ),
+        (
+            "/unsigned_funding_tx/cell_deps/0/dep_type",
+            json!("dep_group"),
+        ),
         ("/unsigned_funding_tx/outputs/0/type", Value::Null),
+        (
+            "/unsigned_funding_tx/outputs/1/lock",
+            policy()["peer"].clone(),
+        ),
+        (
+            "/unsigned_funding_tx/outputs/2/capacity",
+            json!(format!("0x{:x}", 6_899_994_999u64)),
+        ),
+        (
+            "/unsigned_funding_tx/outputs_data/1",
+            json!(format!("0x{}", "00".repeat(16))),
+        ),
         ("/channel_id", json!(format!("0x{}", "00".repeat(32)))),
     ] {
         let mut changed = proposal.clone();
@@ -200,7 +235,7 @@ pub(super) async fn bind(private: &[u8], proposal: &Value) -> Transition {
         ),
         (
             "/inputs/0/data",
-            json!(format!("0x{}", "00".repeat(16))),
+            proposal["unsigned_funding_tx"]["outputs_data"][1].clone(),
             "Insufficient RUSD",
         ),
     ] {
@@ -215,8 +250,8 @@ pub(super) async fn bind(private: &[u8], proposal: &Value) -> Transition {
     assert_eq!(
         output(&review)["value"]["costs"],
         json!({
-            "rusd":"1000000","change_rusd":"0","reserve":"18100000000","wallet_fee":"1000",
-            "debit":"18100001000","change":"0","funding_fee":"1000","service_fee":"0"
+            "rusd":"1000000","change_rusd":"500000","reserve":"18100000000","wallet_fee":"4000",
+            "debit":"18100004000","change":"21299996000","funding_fee":"4000","service_fee":"0"
         })
     );
     assert!(act(&bound.private, params).await.is_err());
@@ -323,11 +358,22 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
         act(private, changed).await.err(),
         Some("Funding inputs changed")
     );
+    let pending = json!({"kind":"pending_wallet"});
+    assert!(act(private, pending.clone()).await.is_err());
     let approved = next(private, wallet(&row), "AwaitingWalletSignature").await;
+    let restored = act(&approved.private, pending.clone()).await.unwrap();
+    assert!(output(&restored)["value"] == output(&approved)["value"]);
     let original = &proposal["unsigned_funding_tx"];
     let mut signed = original.clone();
     signed["witnesses"][0] = json!("0xaabb");
     let record = json!({"kind":"record","continuation":output(&approved)["value"]["continuation"],"signed":signed.to_string()});
+    let mut fresh = wallet(&row);
+    fresh["fresh"] = json!(true);
+    let renewed = next(&approved.private, fresh, "AwaitingWalletSignature").await;
+    assert_ne!(checkpoint(&approved.private), checkpoint(&renewed.private));
+    assert!(act(&renewed.private, record.clone()).await.is_err());
+    let mut deps = signed["cell_deps"].clone();
+    deps.as_array_mut().unwrap().reverse();
     let mut wrong = record.clone();
     wrong["continuation"] = json!("replayed");
     assert!(act(&approved.private, wrong.clone()).await.is_err());
@@ -335,12 +381,14 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
         .lock(Some(ckb_types::bytes::Bytes::from(vec![0; 65])).pack())
         .build();
     for (path, value) in [
+        ("/cell_deps", deps),
         ("/witnesses/0", json!("0x00")),
         (
             "/witnesses/0",
             json!(format!("0x{}", hex::encode(placeholder.as_slice()))),
         ),
         ("/witnesses/1", json!("0x11")),
+        ("/witnesses/2", json!("0x22")),
         ("/outputs/0/capacity", json!("0x2")),
     ] {
         let mut altered = signed.clone();
@@ -350,6 +398,7 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
         assert!(act(&approved.private, wrong.clone()).await.is_err());
     }
     let dispatch = next(&approved.private, record.clone(), "FundingDispatchRecorded").await;
+    assert!(act(&dispatch.private, pending).await.is_err());
     assert!(act(&dispatch.private, record).await.is_err());
     let view = node_view(&dispatch.private, &row, true);
     let absent = json!({"type":"absent","inputs":inputs(proposal)});
@@ -371,6 +420,27 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     .await;
     assert!(output(&spent)["value"].is_null());
     let anchor = mined(&signed);
+    let mut tampered = anchor.clone();
+    for index in [0, 1] {
+        tampered["transaction"]["witnesses"][index] = json!("0xff");
+        let attempt = json!({"type":"pending","transaction":tampered["transaction"]});
+        assert!(act(&dispatch.private, reconcile(&attempt, &view, false))
+            .await
+            .is_err());
+        tampered = anchor.clone();
+    }
+    let mut complete = signed.clone();
+    complete["witnesses"][2] = json!("0x4455");
+    next(
+        &dispatch.private,
+        reconcile(
+            &json!({"type":"pending","transaction":complete}),
+            &view,
+            false,
+        ),
+        "FundingSubmitted",
+    )
+    .await;
     let outpoint = json!({"tx_hash":anchor["hash"],"index":"0x0"});
     let mut observation = json!({"type":"confirmed","funding":anchor,
         "live":{"out_point":outpoint,"output":signed["outputs"][0],"data":signed["outputs_data"][0]},"settlements":[]});
@@ -471,6 +541,8 @@ async fn close_and_abort(
     assert!(act(&accepted.private, force).await.is_err());
     let mut tx = observation["funding"]["transaction"].clone();
     tx["inputs"] = json!([{"since":"0x0","previous_output":outpoint}]);
+    tx["outputs"].as_array_mut().unwrap().truncate(1);
+    tx["outputs_data"].as_array_mut().unwrap().truncate(1);
     tx["outputs"][0]["lock"] = policy()["shutdown"].clone();
     let mut spent = observation.clone();
     spent["live"] = Value::Null;

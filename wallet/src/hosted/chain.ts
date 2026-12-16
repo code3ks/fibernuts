@@ -1,10 +1,26 @@
-import { check, PUDGE, SignerError } from "./profile";
+import { check, PUDGE, RUSD, SignerError, type HostedProfile } from "./profile";
 import { readJson } from "./transport";
 import type { Binding, ChannelConfig } from "./channel";
 
 export interface Script { code_hash: string; hash_type: string; args: string }
 export interface OutPoint { tx_hash: string; index: string }
 export interface Cell { out_point: OutPoint; output: { lock: Script; capacity: string; type: Script | null }; data: string }
+
+export function script(input: HostedProfile["wallet"]): Script {
+  return { code_hash: input.codeHash, hash_type: input.hashType, args: input.args };
+}
+
+export function matches(a: Script | null, b: Script | null) {
+  return a === b || !!a && !!b && a.code_hash === b.code_hash && a.hash_type === b.hash_type && a.args === b.args;
+}
+
+interface IndexedCell {
+  out_point: OutPoint;
+  output: Cell["output"];
+  output_data: string;
+  block_number: string;
+  tx_index: string;
+}
 export interface FundingTransaction {
   inputs: { previous_output: OutPoint; since: string }[];
   outputs: Cell["output"][];
@@ -44,7 +60,7 @@ export class ChainReader {
   private readonly deadline = Date.now() + 30_000;
   private readonly signal: AbortSignal;
 
-  constructor(private readonly config: { rpc: string; policy: Pick<ChannelConfig["policy"], "commitment_lock"> },
+  constructor(private readonly config: { rpc: string; policy?: Pick<ChannelConfig["policy"], "commitment_lock"> },
     session: AbortSignal) {
     this.signal = AbortSignal.any([session, AbortSignal.timeout(30_000)]);
   }
@@ -89,23 +105,91 @@ export class ChainReader {
     check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
   }
 
-  private async live(point: OutPoint): Promise<Cell | null> {
+  private async live(point: OutPoint, pool = false): Promise<Cell | null> {
     hash(point?.tx_hash);
     check(quantity(point.index) <= 0xffffffff, "UnknownData");
     const result = await this.rpc<{ status: string; cell: { output: Cell["output"]; data: { content: string } } | null }>(
-      "get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true);
+      "get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true, pool);
     if ((result?.status === "dead" || result?.status === "unknown") && result.cell === null) return null;
     check(result?.status === "live" && result.cell?.output && typeof result.cell.data?.content === "string", "ChainConflict");
     return { out_point: point, output: result.cell.output, data: result.cell.data.content };
   }
 
-  async inputs(tx: FundingTransaction) {
+  async codeDependencies(types: Script[]) {
+    check(types.length > 0 && types.length <= 64);
+    await this.anchorTip();
+    const deps = await Promise.all(types.map(async type => {
+      const search = { script: type, script_type: "type", script_search_mode: "exact", with_data: false };
+      const result = await this.rpc<{ objects: IndexedCell[] }>("get_cells", search, "asc", "0x2");
+      check(Array.isArray(result?.objects) && result.objects.length === 1, "ChainConflict");
+      const item = result.objects[0];
+      check(matches(item.output?.type, type) && quantity(item.block_number) <= this.tip, "ChainConflict");
+      const { tx_hash, index } = item.out_point;
+      hash(tx_hash);
+      check(quantity(index) <= 0xffffffff, "UnknownData");
+      const out_point = { tx_hash, index };
+      const live = await this.rpc<{ status: string; cell?: { output: Cell["output"] } }>(
+        "get_live_cell", out_point, false, true);
+      check(live?.status === "live" && matches(live.cell?.output?.type ?? null, type), "ChainConflict");
+      return { out_point, dep_type: "code" };
+    }));
+    await this.verifyAnchors();
+    return deps;
+  }
+
+  async fundingCells(wallet: Script) {
+    await this.anchorTip();
+    const search = { script: wallet, script_type: "lock", script_search_mode: "exact", with_data: true };
+    const cells: Cell[] = [];
+    const points = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 8; page++) {
+      const result: { objects: IndexedCell[]; last_cursor: string } =
+        await this.rpc("get_cells", search, "asc", "0x20", ...(cursor ? [cursor] : []));
+      check(Array.isArray(result?.objects) && result.objects.length <= 32, "UnknownData");
+      for (const { out_point, output, output_data, block_number, tx_index } of result.objects) {
+        hash(out_point?.tx_hash);
+        const id = out_point.tx_hash + ":" + out_point.index;
+        check(quantity(out_point.index) <= 0xffffffff && !points.has(id) &&
+          quantity(block_number) <= this.tip && matches(output?.lock, wallet), "ChainConflict");
+        points.add(id);
+        // Cellbase maturity, arbitrary data and other UDTs are out of scope.
+        if (quantity(tx_index) === 0 || (output.type === null ? output_data !== "0x" :
+          !matches(output.type, script(RUSD)))) continue;
+        check(typeof output_data === "string" && (output.type === null || /^0x[0-9a-f]{32}$/.test(output_data)) &&
+          typeof output.capacity === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(output.capacity), "UnknownData");
+        const live = await this.live(out_point, true);
+        check(live && matches(live.output.lock, wallet) && matches(live.output.type, output.type) &&
+          live.output.capacity === output.capacity && live.data === output_data, "ChainConflict");
+        cells.push(live);
+      }
+      if (result.objects.length < 32) {
+        await this.verifyAnchors();
+        return cells;
+      }
+      cursor = result.last_cursor;
+      check(typeof cursor === "string" && /^0x([0-9a-f]{2}){1,512}$/.test(cursor) &&
+        !cursors.has(cursor), "ChainConflict");
+      cursors.add(cursor);
+    }
+    throw new SignerError("Unavailable");
+  }
+
+  async inputs(tx: FundingTransaction, expected?: Cell[]) {
     check(Array.isArray(tx?.inputs) && tx.inputs.length > 0 && tx.inputs.length <= 64, "UnknownData");
+    check(!expected || expected.length === tx.inputs.length, "ChainConflict");
     const genesis = await this.anchorTip();
     const inputs: Cell[] = [];
     for (const input of tx.inputs) {
-      const cell = await this.live(input.previous_output);
+      const cell = await this.live(input.previous_output, true);
       check(cell, "ChainConflict");
+      if (expected) {
+        const saved = expected[inputs.length];
+        check(saved.out_point.tx_hash === cell.out_point.tx_hash && saved.out_point.index === cell.out_point.index &&
+          saved.output.capacity === cell.output.capacity && matches(saved.output.lock, cell.output.lock) &&
+          matches(saved.output.type, cell.output.type) && saved.data === cell.data, "ChainConflict");
+      }
       inputs.push(cell);
     }
     await this.verifyAnchors();
@@ -165,7 +249,7 @@ export class ChainReader {
     if (!original) {
       const current: Cell[] = [];
       for (const input of inputs) {
-        const cell = await this.live(input.out_point);
+        const cell = await this.live(input.out_point, true);
         if (cell) current.push(cell);
         else {
           const spender = await this.spender(input.out_point, input.output.lock);
@@ -180,6 +264,7 @@ export class ChainReader {
     const live = await this.live(point);
     const spend = live ? null : await this.spender(point, original.transaction.outputs[0].lock);
     const settlements: Mined[] = [];
+    check(this.config.policy);
     const commitment = this.config.policy.commitment_lock;
     const queue = spend ? [spend] : [];
     const seen = new Set(queue.map(tx => tx.hash));

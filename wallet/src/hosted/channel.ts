@@ -1,4 +1,4 @@
-import { ChainReader, type Cell, type FundingTransaction, type Script } from "./chain";
+import { ChainReader, script, type Cell, type FundingTransaction, type Script } from "./chain";
 import { check, SignerError, type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity } from "./profile";
 import type { Transport } from "./transport";
 import type { Vault } from "./vault";
@@ -44,9 +44,11 @@ export interface ChannelConfig {
   };
 }
 
-interface FundingReview {
+export interface FundingReview {
   intent: OpeningIntent;
   binding: Binding;
+  inputs: Cell[];
+  transaction: FundingTransaction;
   /** Decimal integers. RUSD quantities use base units and CKB costs use shannons. */
   costs: {
     rusd: string; change_rusd: string; debit: string; change: string;
@@ -54,7 +56,7 @@ interface FundingReview {
   };
 }
 
-interface WalletRequest {
+export interface WalletRequest {
   continuation: string;
   inputs: Cell[];
   proposal: { channel_id: string; unsigned_funding_tx: FundingTransaction };
@@ -71,6 +73,7 @@ interface Owner {
   approval: Approval;
   vault: Vault;
   rpc: Transport;
+  session(): symbol;
   run<T>(operation: (signal: AbortSignal) => Promise<T>, access?: "session" | "local"): Promise<T>;
   identity(): PublicIdentity;
   update(identity: PublicIdentity): void;
@@ -87,13 +90,16 @@ function reason(error: SignerError): Reason {
   }
 }
 
-function lock(script: HostedProfile["wallet"]): Script {
-  return { code_hash: script.codeHash, hash_type: script.hashType, args: script.args };
-}
-
 export class HostedChannel {
   readonly #owner: Owner;
   constructor(owner: Owner) { this.#owner = owner; }
+
+  /** Local identity for reviews that must expire on logout or credential renewal. */
+  get session() { return this.#owner.session(); }
+
+  get profile(): HostedProfile {
+    return structuredClone(this.#owner.profile);
+  }
 
   get checkpoint(): Checkpoint | null {
     return structuredClone(this.#owner.identity().checkpoint ?? null);
@@ -154,7 +160,7 @@ export class HostedChannel {
 
   begin(expected: Checkpoint | null, amount: string, expires: number) {
     const { wallet, shutdown } = this.#owner.profile;
-    const policy = { ...this.#config.policy, wallet: lock(wallet), shutdown: lock(shutdown) };
+    const policy = { ...this.#config.policy, wallet: script(wallet), shutdown: script(shutdown) };
     return this.#run(expected, async () => {
       await this.#step({ kind: "start", profile: "0x" + this.#owner.approval.profile, amount, expires, policy });
       return this.checkpoint!;
@@ -221,13 +227,17 @@ export class HostedChannel {
     return { all, pending, signing, tower, online, protection };
   }
 
-  walletRequest(expected: Checkpoint) {
+  walletRequest(expected: Checkpoint, fresh = false) {
     return this.#run(expected, async signal => {
       const node = await this.#node(signal);
       const chain = await this.#chain(signal);
       signal.throwIfAborted();
-      return this.#step<WalletRequest>({ kind: "wallet", node, chain });
+      return this.#step<WalletRequest>({ kind: "wallet", node, chain, fresh });
     });
+  }
+
+  pendingWallet(expected: Checkpoint) {
+    return this.#run(expected, () => this.#step<WalletRequest>({ kind: "pending_wallet" }), true);
   }
 
   recordFunding(expected: Checkpoint, continuation: string, transaction: FundingTransaction) {

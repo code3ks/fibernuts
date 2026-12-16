@@ -147,6 +147,10 @@ fn id<const N: usize>() -> Result<String> {
 }
 
 impl Journal {
+    fn wallet_request(&self) -> Value {
+        json!({"continuation":self.continuation, "proposal":self.proposal, "inputs":self.inputs})
+    }
+
     // Keep the original intent in the request and signature digests. A fresh
     // approval changes the deadline alone, never the operation or its keys.
     pub(super) fn authorized_terms(&self) -> Opening {
@@ -355,7 +359,10 @@ pub(super) enum Action {
     Wallet {
         node: Node,
         chain: Box<Chain>,
+        #[serde(default)]
+        fresh: bool,
     },
+    PendingWallet,
     Record {
         continuation: String,
         signed: String,
@@ -466,6 +473,7 @@ pub(super) async fn apply(
         Action::Problem { .. }
             | Action::Decline
             | Action::ReviewFunding
+            | Action::PendingWallet
             | Action::Observe
             | Action::Reconcile {
                 dispatch: false,
@@ -564,21 +572,28 @@ pub(super) async fn apply(
         Action::ReviewFunding if stage >= ProposalVerified => {
             let proposal = record.proposal.as_ref().ok_or(CONFLICT)?;
             let costs = funding::verify_inputs(&record.policy, proposal, &record.inputs)?;
-            json!({"intent": record.authorized_terms(), "costs": costs, "binding": record.point.binding})
+            json!({"intent": record.authorized_terms(), "costs": costs, "binding": record.point.binding,
+                "inputs":record.inputs, "transaction":proposal.unsigned_funding_tx})
         }
-        Action::Wallet { node, chain }
+        Action::Wallet { node, chain, fresh }
             if matches!(stage, ProposalVerified | AwaitingWalletSignature) =>
         {
             if !chain.inputs_live(&record.inputs) {
                 return Err("Funding inputs changed");
             }
             record.check_exit(state, session, &node).await?;
-            if record.continuation.is_none() {
+            if fresh && stage == AwaitingWalletSignature && record.point.problem.is_none() {
+                record.point.bump()?;
+            }
+            if fresh || record.continuation.is_none() {
                 record.continuation = Some(id::<32>()?);
             }
             record.point.advance(AwaitingWalletSignature, None)?;
-            json!({"continuation":record.continuation, "proposal":record.proposal, "inputs":record.inputs})
+            record.wallet_request()
         }
+        // Read the existing challenge after a provider redirect. This cannot
+        // allocate a continuation or authorize a second wallet prompt.
+        Action::PendingWallet if stage == AwaitingWalletSignature => record.wallet_request(),
         Action::Record {
             continuation,
             signed,

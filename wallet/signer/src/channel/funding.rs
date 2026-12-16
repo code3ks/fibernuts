@@ -49,7 +49,14 @@ impl Policy {
                 .wallet_deps
                 .iter()
                 .any(|dep| !self.funding_deps.contains(dep))
-            || self.funding_deps.iter().collect::<HashSet<_>>().len() != self.funding_deps.len()
+            || self.wallet_deps.iter().collect::<HashSet<_>>().len() != self.wallet_deps.len()
+            || self
+                .funding_deps
+                .iter()
+                .map(|d| &d.out_point)
+                .collect::<HashSet<_>>()
+                .len()
+                != self.funding_deps.len()
             || [
                 self.confirmations,
                 self.epoch_duration_ms,
@@ -152,7 +159,10 @@ pub(super) fn verify_inputs(
         || tx.outputs.is_empty()
         || !tx.header_deps.is_empty()
         || tx.version.value() != 0
-        || tx.cell_deps != policy.funding_deps
+        // RC2 assembles dependencies from a HashSet. Require each pin exactly
+        // once here. check_signed freezes the returned order as raw bytes.
+        || tx.cell_deps.len() != policy.funding_deps.len()
+        || !policy.funding_deps.iter().all(|dep| tx.cell_deps.contains(dep))
         || cells[0].output.lock != policy.wallet
         || ctx.local_reserved_ckb_amount > policy.max_reserve
         || ctx.local_reserved_ckb_amount <= policy.max_close_fee
@@ -173,7 +183,7 @@ pub(super) fn verify_inputs(
     let mut capacity = [0u64; 2];
     let mut tokens = [0u128; 2];
     let mut seen = HashSet::new();
-    for (cell, input) in cells.iter().zip(&tx.inputs) {
+    for (index, (cell, input)) in cells.iter().zip(&tx.inputs).enumerate() {
         if cell.out_point != input.previous_output
             || input.since.value() != 0
             || !seen.insert(&cell.out_point)
@@ -181,6 +191,11 @@ pub(super) fn verify_inputs(
             return Err(INVALID);
         }
         let i = owner(&cell.output.lock)?;
+        // One native wallet lock group signs at index zero. Do not ask it
+        // to authorize extra witness data supplied by the counterparty.
+        if i == 0 && index > 0 && tx.witnesses.get(index).is_some_and(|w| !w.is_empty()) {
+            return Err(INVALID);
+        }
         capacity[i] = capacity[i]
             .checked_add(cell.output.capacity.value())
             .ok_or(INVALID)?;
