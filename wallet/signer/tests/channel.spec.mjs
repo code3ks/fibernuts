@@ -362,6 +362,15 @@ for (const method of ["popup", "redirect"]) {
         };
       });
       if (method === "popup") {
+        const stale = await page.evaluate(async () => {
+          const { ticket } = await wallet.review(client.channel, point());
+          await client.logout();
+          await fault(() => client.register());
+          if (!client.status.expires) throw new Error("Session was not renewed");
+          return fault(() => wallet.sign(ticket));
+        });
+        expect(stale).toBe("SignerConflict");
+        expect(provider.prompts).toBe(0);
         for (const [mode, reason] of [["reject", "SignatureRejected"], ["wrongChallenge", "ScopeMismatch"],
           ["wrongSignature", "ScopeMismatch"], ["reorder", "SignerConflict"],
           ["peerWitness", "SignerConflict"], ["extraField", "UnknownData"]]) {
@@ -390,6 +399,20 @@ for (const method of ["popup", "redirect"]) {
           if (location.search || takeJoyIdReturn()) throw new Error("Unconsumed callback");
           const payload = new URLSearchParams(url.searchParams.get("_data_"));
           const data = JSON.parse(payload.get("data"));
+          const wrongType = new URLSearchParams(payload);
+          wrongType.set("type", "Auth");
+          const duplicate = new URLSearchParams(payload);
+          duplicate.append("type", "SignMessage");
+          for (const value of [wrongType, duplicate]) {
+            url.searchParams.set("_data_", "?" + value);
+            history.replaceState(null, "", url);
+            try {
+              takeJoyIdReturn();
+              throw new Error("Unexpected callback accepted");
+            } catch (e) {
+              if (e.reason !== "UnknownData" || location.search) throw new Error("Invalid callback handling");
+            }
+          }
           const changed = change => {
             payload.set("data", JSON.stringify({ ...data, ...change }));
             url.searchParams.set("_data_", "?" + payload);

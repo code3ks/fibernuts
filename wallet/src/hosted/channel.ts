@@ -73,6 +73,7 @@ interface Owner {
   approval: Approval;
   vault: Vault;
   rpc: Transport;
+  session(): symbol;
   run<T>(operation: (signal: AbortSignal) => Promise<T>, access?: "session" | "local"): Promise<T>;
   identity(): PublicIdentity;
   update(identity: PublicIdentity): void;
@@ -92,6 +93,9 @@ function reason(error: SignerError): Reason {
 export class HostedChannel {
   readonly #owner: Owner;
   constructor(owner: Owner) { this.#owner = owner; }
+
+  /** Local identity for reviews that must expire on logout or credential renewal. */
+  get session() { return this.#owner.session(); }
 
   get profile(): HostedProfile {
     return structuredClone(this.#owner.profile);

@@ -83,6 +83,7 @@ export class HostedSigner {
   #review?: { ticket: string; approval: string; channel: string; expires: number };
   #active?: Promise<unknown>;
   #controller = new AbortController();
+  #session = Symbol();
   #ending = false;
   #closed = false;
 
@@ -97,6 +98,7 @@ export class HostedSigner {
     this.#rpc = new Transport(vault, profile, this.approval);
     this.channel = new HostedChannel({
       profile, approval: this.approval, vault, rpc: this.#rpc,
+      session: () => this.#session,
       run: (operation, access) => this.#run(operation, access),
       identity: () => this.#identity,
       update: identity => {
@@ -141,6 +143,7 @@ export class HostedSigner {
     check(!this.#closed, "SignedOut");
     check(!this.#active && !this.#ending, "Busy");
     this.#review = undefined;
+    if (access === "register") this.#session = Symbol();
     // A lost reply can leave a pending cursor after logout. Even the recovery
     // query identifies this device, so defer it until explicit registration.
     if (access === "session" && (this.#identity.registering || this.#identity.expires === null)) {
@@ -313,6 +316,7 @@ export class HostedSigner {
   async #stop(logout: boolean) {
     check(!this.#ending && !this.#closed, "Busy");
     this.#ending = true;
+    this.#session = Symbol();
     this.#review = undefined;
     this.#controller.abort();
     try {

@@ -1,6 +1,7 @@
 import { ccc } from "@ckb-ccc/ccc";
 import {
-  PopupTimeoutError, RedirectErrorWithState, signMessageCallback, signMessageWithRedirect, type SignMessageResponseData,
+  DappRequestType, PopupTimeoutError, RedirectErrorWithState, signMessageCallback, signMessageWithRedirect,
+  type SignMessageResponseData,
 } from "@joyid/common";
 import { ChainReader, matches, script, type Cell } from "./chain";
 import type { ChannelConfig, Checkpoint, HostedChannel } from "./channel";
@@ -68,6 +69,7 @@ function redirectState(point: Checkpoint, continuation: string, address: string,
 
 interface Review {
   channel: HostedChannel;
+  session: symbol;
   point: Checkpoint;
   expires: number;
   ticket: string;
@@ -134,6 +136,7 @@ export class JoyIdWallet {
     check(!this.#busy, "Busy");
     this.#review = undefined;
     const point = structuredClone(expected);
+    const session = channel.session;
     check(point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature", "SignerConflict");
     const profile = channel.profile;
     await this.#connected();
@@ -141,7 +144,8 @@ export class JoyIdWallet {
     const review = await channel.reviewFunding(point);
     check(review.intent.expires > Date.now(), "ReapprovalRequired");
     const ticket = randomId();
-    this.#review = { ticket, channel, point, expires: review.intent.expires };
+    check(session === channel.session, "SignerConflict");
+    this.#review = { ticket, channel, session, point, expires: review.intent.expires };
     return { ...review, ticket, address: this.address, profile,
       outpoint: { tx_hash: review.binding.funding_tx_hash, index: "0x0" },
       recovery: "Keep this device and its channel signer. JoyID alone cannot recover the channel." };
@@ -154,24 +158,30 @@ export class JoyIdWallet {
     this.#review = undefined;
     this.#busy = true;
     try {
-      const { channel, expires } = review;
+      const { channel, expires, session } = review;
+      const current = () => {
+        check(session === channel.session, "SignerConflict");
+        check(expires > Date.now(), "ReapprovalRequired");
+      };
+      current();
       await this.#connected();
-      check(expires > Date.now(), "ReapprovalRequired");
       await checkProfile(this.#owner, channel.profile);
+      current();
       const { proposal, inputs, continuation } = await channel.walletRequest(review.point, true);
       const point = channel.checkpoint!;
       check(point.binding?.channel_id === proposal.channel_id && point.stage === "AwaitingWalletSignature", "SignerConflict");
       const request = await signingRequest(this.#owner, point.binding, proposal.unsigned_funding_tx, inputs);
       await this.#connected();
-      check(expires > Date.now(), "ReapprovalRequired");
       const redirectURL = returnPage();
       if (method === "redirect") {
         const state = await redirectState(point, continuation, this.address, request.challenge);
+        current();
         signMessageWithRedirect({ address: this.address, challenge: request.challenge, state, redirectURL,
           joyidAppURL: JOYID, requestNetwork: "nervos", name: "FiberNuts", logo: location.origin + "/icon-192.png" });
         return point;
       }
       let returned: ccc.Transaction;
+      current();
       try { returned = await this.#signer.signOnlyTransaction(request.tx); }
       catch (error) {
         await this.#connected();
@@ -221,6 +231,10 @@ export function takeJoyIdReturn() {
   history.replaceState(history.state, "", url.origin + url.pathname);
   check(url.href.length <= 32_768 && url.searchParams.size === 2 && !url.hash &&
     url.searchParams.get("joyid-redirect") === "true" && url.searchParams.has("_data_"), "UnknownData");
+  // The SDK callback extracts data without checking which operation returned it.
+  const envelope = new URLSearchParams(url.searchParams.get("_data_")!);
+  check(envelope.getAll("type").length === 1 && envelope.get("type") === DappRequestType.SignMessage &&
+    envelope.getAll("data").length + envelope.getAll("error").length === 1, "UnknownData");
   let data: SignMessageResponseData;
   try { data = signMessageCallback(url.href); }
   catch (error) {
