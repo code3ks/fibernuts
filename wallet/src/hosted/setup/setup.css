@@ -1,0 +1,70 @@
+.channel-entry {
+  display: grid;
+  grid-template-columns: 24px 1fr 18px;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  color: var(--primary);
+  background: var(--primary-soft);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-medium);
+  scroll-margin: 100px 0 88px;
+}
+
+.channel-entry:hover { border-color: var(--primary); }
+.channel-entry small { display: block; color: var(--ink-muted); margin-top: 4px; line-height: 1.5; }
+
+.channel-setup { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.channel-setup :is(button, summary, input, h2) { scroll-margin: 110px 0 88px; }
+.channel-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 0;
+  margin: 0;
+  gap: 5px;
+  list-style: none;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.channel-steps li { border-top: 3px solid var(--border); padding-top: 8px; }
+.channel-steps .complete { border-color: var(--primary); color: var(--primary); }
+.channel-steps [aria-current]:not(.complete) { border-color: var(--accent); color: var(--accent-hover); font-weight: 700; }
+
+.channel-terms p, .channel-saved, .channel-trust {
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.55;
+}
+
+.channel-trust, .channel-actions { display: grid; gap: 10px; }
+.channel-trust strong { color: var(--ink); }
+.channel-terms p { margin: 10px 0; }
+.channel-terms details + details { border-top: 1px solid var(--border); }
+.channel-setup summary {
+  min-height: 44px;
+  padding: 13px 0;
+  cursor: pointer;
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.channel-receipt > summary { border-block: 1px solid var(--border-strong); }
+.channel-receipt[open] > summary { margin-bottom: 12px; }
+
+.channel-identifiers { padding-bottom: 12px; font-size: 12px; }
+.channel-identifiers dt { color: var(--ink-muted); margin: 8px 0 3px; }
+.channel-identifiers dd { font-family: var(--font-mono); }
+.channel-terms .detail-list dd { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 480px) {
+  .channel-terms { padding: 12px 14px 6px; }
+  .channel-terms .detail-list > div {
+    grid-template-columns: minmax(88px, 0.85fr) minmax(0, 1.45fr);
+    gap: 8px;
+    padding: 9px 0;
+  }
+  .channel-terms .detail-list dd { text-align: right; }
+}

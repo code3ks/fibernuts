@@ -412,6 +412,16 @@ impl Journal {
                     );
                 } else {
                     self.point.problem(Reason::UnknownOutcome)?;
+                    // An absent transaction alone does not mean the peer is
+                    // still waiting for these bytes. Never expose them on a poll.
+                    if let Some(node) = node {
+                        if self.check_exit(state, session, node).await.is_ok() {
+                            if node.protected(self, now) {
+                                return Ok(json!({"can_submit": true}));
+                            }
+                            self.point.problem(Reason::ProtectionUnavailable)?;
+                        }
+                    }
                 }
             }
             Observation::Conflict { spender } => {

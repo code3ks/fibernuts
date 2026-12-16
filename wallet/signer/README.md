@@ -48,6 +48,48 @@ reapproval in Chrome.
 The test does not contact the RUSD mint, open a channel, use a funded key or move value.
 It checks for zero open and pending channels and removes the disposable installation.
 
+## Private wallet setup
+
+The separate `hosted.html` entry adds **Fiber channel setup** to the RUSD home
+screen. SUSD keeps its existing invoice path. Use the same device and browser
+profile to return to a saved opening. Clearing site data can lose the channel
+signer even if JoyID still works. The setup never credits a Cashu balance.
+
+After building the signer, use the reviewed RUSD values in
+[`.env.example`](../.env.example) and set `VITE_SUSD_MINT_URL=https://susd.fibernuts.xyz`
+for the second issuer. Run `npm --prefix wallet run build:hosted`. Serve
+`wallet/signer/target/hosted/` on a dedicated private HTTPS origin. Disable request
+query logging for the JoyID return and use no third-party resources. Keep this
+origin stable and separate from the public wallet.
+
+Supply `/channel-profile.json` privately, outside the checkout and build output,
+as compact `application/json` with no trailing whitespace. Use exactly two fields,
+`profile` matching [HostedProfile](../src/hosted/profile.ts) and `preview` set to
+`false`. Include the reviewed [funding policy](../src/hosted/channel.ts), Pudge RPC
+and separate HTTPS `profile.funding.monitor` origin. Use the same native JoyID
+main-key lock for funding and shutdown. These settings are part of the enrolled
+device identity. Never put provider credentials or private keys in this file.
+
+The tester connects JoyID, creates the device signer and shares the downloaded
+public enrollment file privately with the operator. Verify it before installing
+it as `approval.json` and enabling [channel access](#private-channel-recovery).
+The tester registers, checks funds, requests a proposal and approves each
+commitment separately. JoyID signs only. The separate submit action asks Fiber
+to broadcast. After an interruption, check the original transaction on this device.
+
+An independent monitor must accept a credentialless JSON POST to `/v1/protection`
+from the approved wallet origin. Only after establishing current coverage for
+the specified channel and funding hash may it return the same `operation`,
+`binding` and fresh `challenge`, plus `protected_until` in Unix milliseconds, as
+compact JSON. A challenge echo alone cannot establish coverage. This repository
+does not supply a live monitor. Missing or stale evidence blocks dispatch and
+readiness. The UI requires a new check after navigation, reload, disconnection,
+credential expiry or at most 30 seconds. Readiness does not enable hosted payments.
+
+The browser suite runs both JoyID paths from an empty wallet with simulated
+funding and protection, including a lost reply and an issuer change. Run
+`make signer-ci` to reproduce it without an account, operator or funded node.
+
 ## Enrollment and access
 
 1. Configure the approved HTTPS origin and Public T key independently. Bind the Pudge

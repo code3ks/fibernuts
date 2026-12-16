@@ -42,6 +42,7 @@ lsp-ci:
 signer-ci:
 	cd wallet/signer && cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 	wallet/signer/build.sh
+	$(WALLET_NPM) run build:hosted
 	cd wallet && env -u FIBERNUTS_DRILL_NODE ./node_modules/.bin/playwright test --config signer/playwright.config.ts
 
 wallet-ci:

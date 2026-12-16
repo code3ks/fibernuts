@@ -111,6 +111,26 @@ export class Vault {
     private readonly release: () => void, private current?: Stored,
   ) {}
 
+  // The private wallet has one approved device. A changed profile or an
+  // ambiguous store must never send a returning user through new enrollment.
+  static async profileId(profile: HostedProfile): Promise<string | null> {
+    check(window.isSecureContext && navigator.locks && window.indexedDB && crypto.subtle, "StorageFailure");
+    const context = await sha256(JSON.stringify(profile));
+    const db = await database();
+    try {
+      const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+        const request = db.transaction("profiles").objectStore("profiles").getAllKeys(undefined, 2);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(new SignerError("StorageFailure"));
+      });
+      if (!keys.length) return null;
+      check(keys.length === 1 && keys[0] === context, "SignerConflict");
+      const stored = await access(db, context);
+      check(stored && digest(stored.device?.id), "SignerConflict");
+      return stored.device.id;
+    } finally { db.close(); }
+  }
+
   static async open(profile: HostedProfile, existing?: string) {
     let release: (() => void) | undefined;
     let db: IDBDatabase | undefined;

@@ -1,4 +1,4 @@
-export type AppScreen = "home" | "pay" | "request" | "activity" | "add" | "cashout" | "mint" | "operation";
+export type AppScreen = "home" | "pay" | "request" | "activity" | "add" | "cashout" | "mint" | "operation" | "setup";
 
 export const SCREEN_TITLES: Record<AppScreen, string> = {
   home: "Wallet",
@@ -9,6 +9,7 @@ export const SCREEN_TITLES: Record<AppScreen, string> = {
   cashout: "Cash out",
   mint: "Mint details",
   operation: "Operation",
+  setup: "Fiber channel",
 };
 
 export function primaryScreen(screen: AppScreen): "home" | "pay" | "request" | "activity" {

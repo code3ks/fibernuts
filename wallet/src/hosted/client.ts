@@ -123,6 +123,12 @@ export class HostedSigner {
     return this.#open(bindProfile(profile), profileId);
   }
 
+  static async existing(profile: HostedProfile) {
+    const bound = bindProfile(profile);
+    const id = await Vault.profileId(bound);
+    return id ? this.#open(bound, id) : null;
+  }
+
   static async #open(profile: HostedProfile, id?: string) {
     const { vault, identity } = await Vault.open(profile, id);
     return new HostedSigner(profile, vault, identity);

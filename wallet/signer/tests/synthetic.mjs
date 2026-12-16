@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 // Generate a new synthetic binding and independently verified signatures for each run.
 // Keep signer bytes out of files, command arguments, logs and the product's WASM interface.
-export async function syntheticChannel(wallet) {
+export async function syntheticChannel(wallet, opening, check) {
   const dir = mkdtempSync("/tmp/fibernuts-v2-");
   const path = join(dir, "fixture");
   const server = createServer();
@@ -15,12 +15,15 @@ export async function syntheticChannel(wallet) {
     server.listen(path);
     await once(server, "listening");
     const read = once(server, "connection").then(async ([socket]) => {
+      if (opening) socket.end(JSON.stringify({ opening, check }));
       const chunks = [];
       for await (const chunk of socket) chunks.push(chunk);
       return JSON.parse(Buffer.concat(chunks).toString());
     });
+    const name = opening ? "peer_uses_only_the_requested_public_nonces" :
+      "verifies_both_v2_lanes_and_replays_only_the_committed_receipt";
     const run = promisify(execFile)("cargo", [
-      "test", "--locked", "--lib", "tests::v2::verifies_both_v2_lanes_and_replays_only_the_committed_receipt", "--", "--exact",
+      "test", "--locked", "--lib", "tests::v2::" + name, "--", "--exact",
     ], { cwd: fileURLToPath(new URL("..", import.meta.url)),
       env: { ...process.env, FIBERNUTS_SYNTHETIC_SIGNER_SOCKET: path,
         FIBERNUTS_SYNTHETIC_WALLET: JSON.stringify(wallet) }, timeout: 90_000 });

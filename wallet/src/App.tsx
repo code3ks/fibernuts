@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { UnknownKeysetError, type Proof } from "@cashu/cashu-ts";
 
 import { AppShell, type MintConnectionStatus } from "./components/AppShell";
@@ -19,6 +19,7 @@ import {
 import {
   createOperatorSettlementDeclaration,
   createSettlementContext,
+  type SettlementContext,
 } from "./domain/settlement-context";
 import { normalizeMintUrl, validatePaymentRequest, type DecodedPaymentRequest } from "./lib/payment-request";
 import { mintChoices, PUBLIC_RUSD_MINT } from "./lib/mint-profiles";
@@ -124,20 +125,31 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
   } as unknown as MintQuote;
 }
 
-export default function App() {
-  const [mintUrl, setMintUrl] = useState(() => loadActiveMint(DEFAULT_MINT));
-  // Switch the identity, balance and all temporary payment state in the same render.
-  return <WalletSession key={mintUrl} mintUrl={mintUrl} onSelectMint={setMintUrl} />;
+export interface HostedUI {
+  Entry: ComponentType<{ onOpen: () => void }>;
+  Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void }>;
+  returning: boolean;
+  busy: boolean;
+  leave(): void;
 }
 
-function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMint: (url: string) => void }) {
+export default function App({ hosted }: { hosted?: HostedUI }) {
+  const [mintUrl, setMintUrl] = useState(() => loadActiveMint(DEFAULT_MINT));
+  // Switch the identity, balance and all temporary payment state in the same render.
+  return <WalletSession key={mintUrl} mintUrl={mintUrl} onSelectMint={setMintUrl}
+    hosted={mintUrl === PUBLIC_RUSD_MINT ? hosted : undefined} />;
+}
+
+function WalletSession({ mintUrl, onSelectMint, hosted }: {
+  mintUrl: string; onSelectMint: (url: string) => void; hosted?: HostedUI;
+}) {
   const choice = MINTS.choices.find((item) => item.mintUrl === mintUrl);
   const [snapshot, setSnapshot] = useState<WalletSnapshot>(() => loadWalletSnapshot(mintUrl));
   const [wallet, setWallet] = useState<FibernutsWallet | null>(null);
   const [profile, setProfile] = useState<MintProfile | null>(null);
   const [status, setStatus] = useState<MintConnectionStatus>("connecting");
   const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<AppScreen>("home");
+  const [screen, setScreen] = useState<AppScreen>(hosted?.returning ? "setup" : "home");
   const [selectedOperationId, setSelectedOperationId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
@@ -961,6 +973,7 @@ function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMin
   }, [refreshOperation, status, wallet]);
 
   const navigate = (next: AppScreen) => {
+    if (screen === "setup" && next !== screen) hosted?.leave();
     if (next !== "operation") setSelectedOperationId(null);
     setScreen(next);
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -973,7 +986,7 @@ function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMin
   };
 
   const changeMint = (next: string) => {
-    if (inFlightRef.current.size > 0) {
+    if (inFlightRef.current.size > 0 || hosted?.busy) {
       setToast("Wait for the current wallet operation to finish before changing mint.");
       return;
     }
@@ -1021,7 +1034,10 @@ function WalletSession({ mintUrl, onSelectMint }: { mintUrl: string; onSelectMin
       status={status} connectionError={connectionError} operations={orderedOperations}
       onNavigate={navigate} onOpenOperation={openOperation} onRetry={() => setReloadKey((value) => value + 1)}
       mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint} busy={inFlightOperationIds.size > 0} />}
+      channelSetup={hosted && <hosted.Entry onOpen={() => navigate("setup")} />}
     />;
+  } else if (screen === "setup" && hosted) {
+    content = <hosted.Screen context={settlementContext} status={status} onDone={() => navigate("home")} />;
   } else if (screen === "pay") {
     content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
   } else if (screen === "request") {

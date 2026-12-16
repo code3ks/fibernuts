@@ -46,6 +46,7 @@ export async function simulatedJoyId() {
         const html = script => route.fulfill({ contentType: "text/html", body: "<script>" + script + "</script>" });
         const send = value => html("opener.postMessage(" + JSON.stringify(value) + "," + JSON.stringify(app) + ")");
         if (url.pathname === "/auth") {
+          if (test.mode === "unavailable") return send({ type: "Auth", error: "Synthetic provider unavailable" });
           const data = test.mode === "wrongNetwork" ? { ...identity, address: "ckb" + address.slice(3) } : identity;
           return send({ type: "Auth", data });
         }

@@ -24,6 +24,7 @@ export interface Checkpoint {
 
 export interface ChannelConfig {
   rpc: string;
+  monitor?: string;
   policy: {
     peer: Script;
     funding_lock: Script;
@@ -47,6 +48,8 @@ export interface ChannelConfig {
 export interface FundingReview {
   intent: OpeningIntent;
   binding: Binding;
+  review_started: boolean;
+  commitments_signed: boolean;
   inputs: Cell[];
   transaction: FundingTransaction;
   /** Decimal integers. RUSD quantities use base units and CKB costs use shannons. */
@@ -109,6 +112,9 @@ export class HostedChannel {
     return structuredClone(this.#owner.identity().channelIntent ?? null);
   }
 
+  get openingAttempted() { return this.#owner.identity().openingAttempted === true; }
+  get renewalPending() { return this.#owner.identity().renewalPending === true; }
+
   /** Explicit approval after expiry. Never changes an opening or dispatches funding. */
   renewOpening(expected: Checkpoint, expires: number) {
     return this.#run(expected, async signal => {
@@ -116,6 +122,7 @@ export class HostedChannel {
       if (renewal) {
         const result = await this.#owner.rpc.send("renew_opening", renewal, signal);
         check(result === "null", "UnknownData");
+        await this.#step({ kind: "renewal_accepted", expires });
       }
       return this.checkpoint!;
     });
@@ -270,17 +277,24 @@ export class HostedChannel {
       } catch (error) { failure = error; }
     }
     signal.throwIfAborted();
-    const request = await this.#step({ kind: "reconcile", chain, node, dispatch: dispatch && !!node });
+    const result = await this.#step<{ can_submit: true } | { channel_id: string; signed_funding_tx: FundingTransaction } | null>(
+      { kind: "reconcile", chain, node, dispatch: dispatch && !!node });
     if (failure && dispatch && this.checkpoint?.stage === "FundingDispatchRecorded") throw failure;
     if (failure instanceof SignerError && ["ReapprovalRequired", "AuthExpired"].includes(failure.reason)) throw failure;
-    return { request, node, live: chain.observation.type === "confirmed" && !!chain.observation.live };
+    const request = dispatch && node && result && "signed_funding_tx" in result ? result : null;
+    const canSubmit = !dispatch && !!result && "can_submit" in result && result.can_submit === true;
+    return { request, canSubmit, node, live: chain.observation.type === "confirmed" && !!chain.observation.live };
   }
 
-  reconcile(expected: Checkpoint, monitor?: ProtectionMonitor) {
+  observe(expected: Checkpoint, monitor?: ProtectionMonitor) {
     return this.#run(expected, async signal => {
-      await this.#observe(signal, false, monitor);
-      return this.checkpoint!;
+      const { canSubmit } = await this.#observe(signal, false, monitor);
+      return { checkpoint: this.checkpoint!, canSubmit };
     }, true);
+  }
+
+  async reconcile(expected: Checkpoint, monitor?: ProtectionMonitor) {
+    return (await this.observe(expected, monitor)).checkpoint;
   }
 
   submitFunding(expected: Checkpoint, monitor: ProtectionMonitor) {

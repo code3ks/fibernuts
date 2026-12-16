@@ -1,0 +1,107 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSettlementContext } from "../../domain/settlement-context";
+import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
+import type { Checkpoint, FundingReview } from "../channel";
+import { PUDGE, RUSD } from "../profile";
+import { protectionMonitor, supportsSetup } from "./config";
+import { exact, nextAction, parsePrincipal, permitted, ready, type Progress } from "./progress";
+
+const binding = { funding_tx_hash: "funding", channel_id: "channel" };
+const point: Checkpoint = { stage: "ProposalVerified", operation: "operation", binding,
+  version: 1, profile: "profile", revision: 1, tenant: "tenant" };
+const profile = { mint: PUBLIC_RUSD_MINT, unit: "rusd" as const, asset: RUSD, origin: "https://lsp.invalid",
+  chain: PUDGE, wallet: RUSD, shutdown: RUSD, node: "node" };
+const intent = { operation: point.operation, expires: 200, counterparty: profile.node, asset: RUSD,
+  amount: "1000000", tenant: point.tenant, chain: PUDGE };
+const view: Progress = { point, intent, connected: true, phase: "SignerReady", expiry: 300,
+  config: { address: "address", profile, preview: true } };
+
+describe("hosted setup", () => {
+  it("keeps testnet RUSD and CKB values exact, including the smallest fee and the u128 limit", () => {
+    for (const invalid of ["0", ".", "+1", "-2", "03", "1e-8", "0.000000001", "1.", "3,50", exact(1n << 128n)]) {
+      expect(parsePrincipal(invalid)).toBeNull();
+    }
+    for (const value of [1n, 4000n, 1000000n, (1n << 128n) - 1n]) {
+      expect(parsePrincipal(exact(value))).toBe(value.toString());
+    }
+    expect(exact("0x1")).toBe("0.00000001");
+    expect(exact(18_100_004_000)).toBe("181.00004");
+  });
+
+  it("requires the exact operator-declared Pudge RUSD profile and issuer", () => {
+    const ctx = createSettlementContext({ mintUrl: profile.mint, unit: "rusd",
+      operatorDeclaration: { mintUrl: profile.mint, network: "CKB Testnet / Fiber", assetTypeScript: RUSD } });
+    expect(supportsSetup(profile.mint, ctx)).toBe(true);
+    expect(supportsSetup("https://susd.fibernuts.xyz", ctx)).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, network: { ...ctx.network!, value: "Mainnet" } })).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, unit: { ...ctx.unit, value: "SUSD" } })).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, assetTypeScript: { source: "mint_response", value: RUSD } })).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, assetTypeScript: { source: "operator_configuration",
+      value: { ...RUSD, args: "0x00" } } })).toBe(false);
+  });
+
+  it("fences approvals while busy, after a lost opening, or past either deadline", () => {
+    const approved = { ...view, approval: "exit" as const };
+    expect(permitted(approved, "exit", 199)).toBe(true);
+    expect(permitted({ ...approved, busy: "exit" }, "exit", 199)).toBe(false);
+    expect(nextAction(approved, 200)).toBe("renew");
+    expect(nextAction(approved, 300)).toBe("register");
+    expect(nextAction({ ...approved, renewalPending: true }, 199)).toBe("sync");
+    const pending = { ...view, point: { ...point, stage: "FundingReview" as const, binding: undefined } };
+    expect(permitted(pending, "decline", 100)).toBe(true);
+    const attempted = { ...pending, attempted: true, connected: false };
+    expect(permitted(attempted, "decline", 100)).toBe(false);
+    expect(permitted(attempted, "resume", 200)).toBe(true);
+    expect(nextAction(attempted, 199)).toBe("resume");
+    expect(nextAction({ ...view, pendingReturn: true }, 100)).toBe("retryReturn");
+  });
+
+  it("never offers a fresh signature for signed bytes, including through reload and recovery", () => {
+    const saved: Progress = { ...view, connected: false, point: { ...point, stage: "FundingDispatchRecorded" } };
+    expect(nextAction(saved, 100)).toBe("check");
+    const retry = { ...saved, checked: true, review: { binding, intent } as FundingReview, readyUntil: 150 };
+    expect(nextAction(retry, 100)).toBe("submit");
+    expect(nextAction(retry, 150)).toBe("check");
+    for (const stage of ["FundingSubmitted", "ChannelPending", "Closing"] as const) {
+      expect(nextAction({ ...retry, point: { ...point, stage } }, 100)).toBe("check");
+    }
+  });
+
+  it("requires a live, unexpired, problem-free observation for readiness", () => {
+    const observed: Progress = { ...view, point: { ...point, stage: "ChannelReady" }, readyUntil: 180 };
+    expect(ready(observed, 179)).toBe(true);
+    expect(ready(observed, 180)).toBe(false);
+    expect(ready({ ...observed, readyUntil: undefined }, 100)).toBe(false);
+    expect(ready({ ...observed, phase: "SignedOut" }, 100)).toBe(false);
+    expect(ready({ ...observed, expiry: 100 }, 100)).toBe(false);
+    expect(ready({ ...observed, point: { ...observed.point!, problem: {
+      status: "Recoverable", reason: "ProtectionUnavailable" } } }, 100)).toBe(false);
+  });
+});
+
+describe("independent protection monitor", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("sends only public identifiers and rejects replayed, unrelated or stale evidence", async () => {
+    const origin = "https://monitor.invalid";
+    const monitor = protectionMonitor(origin);
+    const signal = new AbortController().signal;
+    const protected_until = Date.now() + 60_000;
+    const requests: RequestInit[] = [];
+    let reply: Record<string, unknown> = {};
+    vi.stubGlobal("fetch", vi.fn(async (url, options) => {
+      expect(url).toBe(origin + "/v1/protection");
+      const body = JSON.parse(options.body);
+      requests.push(options);
+      return Response.json({ ...body, protected_until, ...reply });
+    }));
+    expect(await monitor(point, signal)).toEqual({ binding, operation: point.operation, protected_until });
+    expect(requests[0]).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      method: "POST", headers: { "Content-Type": "application/json" } });
+    const sent = JSON.parse(String(requests[0].body));
+    expect(sent).toEqual({ binding, operation: point.operation, challenge: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    for (reply of [{ challenge: sent.challenge }, { operation: "other" }, { binding: { ...binding, channel_id: "other" } },
+      { binding: { ...binding, funding_tx_hash: "other" } }, { protected_until: Date.now() }, { extra: true }]) {
+      expect(await monitor(point, signal)).toBeNull();
+    }
+  });
+});

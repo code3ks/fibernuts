@@ -14,6 +14,7 @@ export function HomeScreen({
   ticker,
   mintName,
   mintSwitcher,
+  channelSetup,
   status,
   connectionError,
   operations,
@@ -26,6 +27,7 @@ export function HomeScreen({
   ticker: string;
   mintName: string;
   mintSwitcher: ReactNode;
+  channelSetup?: ReactNode;
   status: MintConnectionStatus;
   connectionError?: string | null;
   operations: WalletOperation[];
@@ -83,6 +85,7 @@ export function HomeScreen({
           </div>
         </section>
 
+        {channelSetup}
         {balance === 0 ? (
           <section className="empty-balance">
             <Landmark size={30} aria-hidden="true" />
