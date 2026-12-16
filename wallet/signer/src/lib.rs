@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod channel;
 mod inventory;
 mod signing;
 mod store;
@@ -38,13 +39,17 @@ struct State {
     records: Records,
     opening: Option<Opening>,
     bound: std::collections::BTreeMap<String, signing::BoundOpening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<channel::Journal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<channel::Journal>,
 }
 
 const PUDGE: &str = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
 const RUSD_CODE: &str = "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a";
 const RUSD_ARGS: &str = "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b";
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Opening {
     operation: String,
@@ -87,6 +92,11 @@ impl Drop for State {
 enum Command {
     Create,
     Inspect,
+    Checked,
+    Channel {
+        expected: Option<channel::Checkpoint>,
+        action: Box<channel::Action>,
+    },
     Begin,
     Finish {
         id: String,
@@ -172,7 +182,16 @@ fn finish(
         || tenant.root_signer_pubkey.map(|k| k.0) != Some(session.identity_public_key().serialize())
         || state.invoice.is_some_and(|key| key != invoice)
         || tenant.channels.iter().any(|c| {
-            session.binding(c.channel_id.into()).is_none()
+            (session.binding(c.channel_id.into()).is_none()
+                && !state.channel.as_ref().is_some_and(|channel| {
+                    channel.recovering_proposal()
+                        && tenant
+                            .channels
+                            .iter()
+                            .filter(|c| session.binding(c.channel_id.into()).is_none())
+                            .count()
+                            == 1
+                }))
                 || !seen.insert(c.channel_id.0)
                 || json!(c.funding_udt_type_script) != asset_script()
         })
@@ -190,6 +209,9 @@ fn finish(
     session.finish_registration(reply).map_err(|_| INVALID)?;
     state.attempt = None;
     state.invoice = Some(invoice);
+    if let Some(channel) = &mut state.channel {
+        channel.registered()?;
+    }
     Ok(())
 }
 
@@ -201,8 +223,13 @@ fn info(state: &State, session: &HostedSession<Transaction>) -> Value {
         "expires": session.state().token_expires_at_ms,
         "registering": state.attempt.is_some(),
         "pending": state.opening,
-        "channels": state.bound.keys().map(|id| format!("0x{id}")).collect::<Vec<_>>(),
-        "unresolved": state.bound.values().any(signing::BoundOpening::unresolved),
+        "channelIntent": state.channel.as_ref().map(channel::Journal::authorized_terms),
+        "checkpoint": state.channel.as_ref().map(|record| &record.point),
+        "channels": inventory::active(state).map(|id| format!("0x{id}")).collect::<Vec<_>>(),
+        "unresolved": session.state().bindings.keys().any(|id| {
+            state.bound.get(&hex::encode(id.as_ref())).is_some_and(signing::BoundOpening::unresolved)
+                && !state.channel.iter().chain(&state.retired).any(|c|c.acknowledged((*id).into()))
+        }),
     })
 }
 
@@ -214,6 +241,12 @@ async fn execute(
 ) -> Result<Value> {
     let reply = match command {
         Command::Create | Command::Inspect => info(state, &session),
+        Command::Channel { expected, action } => {
+            let mut reply =
+                Box::pin(channel::apply(state, &mut session, expected, *action, now)).await?;
+            reply["identity"] = info(state, &session);
+            reply
+        }
         Command::Begin => {
             let mut request = [0; 32];
             getrandom::fill(&mut request).map_err(|_| CONFLICT)?;
@@ -235,7 +268,8 @@ async fn execute(
             state.attempt = None;
             info(state, &session)
         }
-        Command::Access
+        Command::Checked
+        | Command::Access
         | Command::Channels { .. }
         | Command::Allocate { .. }
         | Command::Review { .. }
@@ -245,6 +279,12 @@ async fn execute(
             return Err(EXPIRED);
         }
         Command::Access => json!(session.tenant_token().ok_or(EXPIRED)?),
+        Command::Checked => {
+            if let Some(channel) = &mut state.channel {
+                channel.checked()?;
+            }
+            info(state, &session)
+        }
         Command::Channels {
             all,
             pending,
@@ -257,6 +297,9 @@ async fn execute(
             signing::process(state, &mut session, &status, Some(&approval), now).await?
         }
         Command::Allocate { intent } => {
+            if state.channel.is_some() {
+                return Err(CONFLICT);
+            }
             intent.check(session.tenant_id().as_str(), state.provider, now)?;
             if state.opening.as_ref().is_some_and(|old| *old != intent) {
                 return Err(CONFLICT);
@@ -305,6 +348,8 @@ async fn run(
             records: Records::default(),
             opening: None,
             bound: Default::default(),
+            channel: None,
+            retired: Vec::new(),
         };
         (state, store, created.root_signer)
     } else {
@@ -340,6 +385,7 @@ async fn run(
     let session = HostedSession::new(root)
         .with_policy(SigningPolicy::Manual)
         .with_state(std::mem::take(&mut state.session));
+    channel::validate_history(&state, &session)?;
     // Keep the SDK's large signing futures off the caller's stack.
     let reply = Box::pin(execute(&mut state, session, command, now)).await?;
     state.records = store.finish()?;

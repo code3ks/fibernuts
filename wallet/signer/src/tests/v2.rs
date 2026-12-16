@@ -1,9 +1,8 @@
-//! Synthetic, unfunded opening. The test installs its own SDK-verified baseline.
-//! No production command can install a binding supplied by a remote node.
+//! Synthetic opening verified by the SDK using independently supplied test cells.
 use super::*;
 use ckb_types::{
     core::{EpochNumberWithFraction, TransactionBuilder},
-    packed::{CellInput, CellOutput, OutPoint, Script},
+    packed::{CellDep, CellInput, CellOutput, OutPoint, Script},
     prelude::*,
 };
 use fiber_json_types::{
@@ -13,8 +12,7 @@ use fiber_json_types::{
 };
 use fiber_lsp_sdk::{
     json::{musig2_to_rpc, session_evidence_to_rpc},
-    CommitmentParameters, Musig2SignableContent, Musig2SigningContent, NoncePurpose, NonceSlot,
-    SigningSessionEvidence,
+    Musig2SignableContent, Musig2SigningContent, NoncePurpose, NonceSlot, SigningSessionEvidence,
 };
 use fiber_types::{
     blake2b_hash_with_salt, settlement_witness_hash, ChannelFeatures, InMemorySigner,
@@ -129,16 +127,7 @@ async fn check_inventory(private: &[u8], row: &Value) {
 
 #[tokio::test]
 async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
-    let (start, id, result) = enrollment().await;
-    let registered = apply(&start.private, finish_command(&id, &result))
-        .await
-        .unwrap();
-    let allocate = json!({"type":"allocate","intent":{
-        "operation":"cd".repeat(16),"chain":PUDGE,"tenant":result["tenant"]["tenant_id"],
-        "asset":{"codeHash":RUSD_CODE,"hashType":"type","args":RUSD_ARGS},
-        "counterparty":node(),"amount":"1000000","expires":TIME+4500,
-    }});
-    let pending = apply(&registered.private, allocate).await.unwrap();
+    let (_, pending) = recovery::prepare().await;
     let mut state: State = serde_json::from_slice(&pending.private).unwrap();
     let store = Transaction::start(std::mem::take(&mut state.records));
     let root = RootSigner::open(RootKey::import(state.root).unwrap(), store.clone())
@@ -167,21 +156,27 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         .args(hex::decode(&RUSD_ARGS[2..]).unwrap().pack())
         .build();
     let total = 1_000_000u128;
-    let capacity = 50_000_000_000u64;
+    let capacity = 36_200_000_000u64;
     let funding = TransactionBuilder::default()
+        .cell_dep(CellDep::default())
         .input(CellInput::new(input.clone(), 0))
+        .input(CellInput::new(OutPoint::new([22; 32].pack(), 0), 0))
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
                 .lock(
                     Script::new_builder()
+                        .code_hash([19; 32].pack())
+                        .hash_type(1u8)
                         .args(lock_prefix(participants).pack())
                         .build(),
                 )
-                .type_(Some(asset).pack())
+                .type_(Some(asset.clone()).pack())
                 .build(),
         )
         .output_data(total.to_le_bytes().to_vec().pack())
+        .witness(Vec::<u8>::new().pack())
+        .witness([8u8; 12].pack())
         .build()
         .data();
     let lock = Script::new_builder()
@@ -190,40 +185,35 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         .build();
     let delay = (0xa000_0000_0000_0000u64 | EpochNumberWithFraction::new(1, 0, 1).full_value())
         .to_le_bytes();
-    let fee = 1000;
-    let params = CommitmentParameters {
-        remote_funding_key: remote_key,
-        remote_settlement_key: peer.tlc_base_key.pubkey(),
-        remote_shutdown_script: Script::default(),
-        commitment_lock: lock.clone(),
-        delay_epoch: delay,
-        epoch_duration_ms: 2_000,
-        commitment_fee: fee,
-        local_amount: total,
-        remote_amount: 0,
-        local_reserved_ckb_amount: capacity / 2,
-        remote_reserved_ckb_amount: capacity / 2,
-    };
-    signer
-        .approve_opening(&funding, 0, Script::default(), &[input], params)
-        .await
-        .unwrap();
-    state.session.bindings.insert(channel.into(), key_id);
-    state.bound.insert(
-        hex::encode(channel),
-        signing::BoundOpening {
-            terms: state.opening.take().unwrap(),
-            outpoint: format!(
-                "0x{}",
-                hex::encode(OutPoint::new(funding.calc_tx_hash(), 0).as_slice())
-            ),
-            lanes: [None, None],
-        },
-    );
-    drop(signer);
-    drop(root);
-    state.records = store.finish().unwrap();
+    let fee = TransactionBuilder::default()
+        .cell_dep(CellDep::default())
+        .input(CellInput::default())
+        .output(
+            CellOutput::new_builder()
+                .lock(lock.clone().as_builder().args([0u8; 58].pack()).build())
+                .type_(Some(asset).pack())
+                .build(),
+        )
+        .output_data([0u8; 16].pack())
+        .witness([0u8; 112].pack())
+        .build()
+        .data()
+        .serialized_size_in_block() as u64;
+    let proposal = json!({
+        "channel_id":format!("0x{}",hex::encode(channel)),
+        "unsigned_funding_tx":ckb_jsonrpc_types::Transaction::from(funding.clone()),
+        "opening_context":{
+            "remote_funding_key":remote_key, "remote_settlement_key":peer.tlc_base_key.pubkey(),
+            "remote_shutdown_script":recovery::policy()["peer"], "commitment_delay_epoch":"0x10000000001",
+            "commitment_fee_rate":"0x3e8","local_amount":"0xf4240","remote_amount":"0x0",
+            "local_reserved_ckb_amount":format!("0x{:x}",capacity/2),
+            "remote_reserved_ckb_amount":format!("0x{:x}",capacity/2),
+        }
+    });
+    let bound = recovery::bind(&pending.private, &proposal).await;
+    let state: State = serde_json::from_slice(&bound.private).unwrap();
     let mut row = channel_row(&state, channel);
+    recovery::rejected(&bound.private, &row, &proposal).await;
     let mut vectors = Vec::new();
     let mut restored = serde_json::to_vec(&state).unwrap();
     let aggregate = KeyAggContext::new(participants).unwrap();
@@ -267,7 +257,7 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
             .build()
             .data();
         let tx_hash = format!("0x{}", hex::encode(commitment.calc_tx_hash().as_slice()));
-        let content = Musig2SignableContent::CommitmentTransaction(commitment);
+        let content = Musig2SignableContent::CommitmentTransaction(commitment.clone());
         let message = content.signing_message();
         let nonce = material.v2_nonces[index].clone();
         let mut entropy = [0; 32];
@@ -396,7 +386,8 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         )
         .unwrap();
         vectors.push(
-            json!({"row":row,"status":status,"partial":output(&signed)["partial_signature"]}),
+            json!({"row":row,"status":status,"partial":output(&signed)["partial_signature"],
+                "commitment":ckb_jsonrpc_types::Transaction::from(commitment)}),
         );
         if !remote {
             row["state"] = json!(ChannelState::SigningCommitment(SigningCommitmentFlags(
@@ -430,15 +421,21 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         restored = retry.private.to_vec();
     }
 
-    // The browser test receives only this unfunded, synthetic fixture over a
-    // private local socket. The product has no binding or key import command.
+    recovery::settle(&restored, &row, &proposal, &vectors[0]["commitment"]).await;
+    // Transfer only these unfunded, synthetic fixtures over a private socket.
     #[cfg(unix)]
     if let Some(path) = std::env::var_os("FIBERNUTS_SYNTHETIC_SIGNER_SOCKET") {
+        row["state"] = json!(ChannelState::SigningCommitment(SigningCommitmentFlags(
+            SigningCommitmentFlags::COMMITMENT_SIGNED_SENT
+        )));
         let socket = std::os::unix::net::UnixStream::connect(path).unwrap();
         serde_json::to_writer(
             socket,
             &json!({
                 "snapshot":state, "vectors":vectors, "now":TIME,
+                "pending":serde_json::from_slice::<Value>(&pending.private).unwrap(), "policy":recovery::policy(),
+                "complete":row,
+                "proposal":proposal, "inputs":recovery::inputs(&proposal),
             }),
         )
         .unwrap();

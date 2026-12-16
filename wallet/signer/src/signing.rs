@@ -41,6 +41,13 @@ impl BoundOpening {
         self.lanes[REMOTE].is_some()
     }
 
+    pub(super) fn both_signed(&self) -> bool {
+        self.lanes.iter().all(|lane| {
+            lane.as_ref()
+                .is_some_and(|review| review.response.is_some())
+        })
+    }
+
     pub(super) fn unresolved(&self) -> bool {
         self.lanes.iter().any(Option::is_some)
     }
@@ -57,13 +64,19 @@ pub(super) async fn process(
 ) -> Result<Value> {
     let wire: GetChannelSigningStatusResult = decode_rpc(raw)?;
     let channel = wire.channel_id;
+    if let Some(record) = &state.channel {
+        record.require_signing(channel)?;
+    }
     let bound = state
         .bound
         .get_mut(&hex::encode(channel.0))
         .ok_or(CONFLICT)?;
-    bound
-        .terms
-        .check(session.tenant_id().as_str(), state.provider, now)?;
+    let terms = state
+        .channel
+        .as_ref()
+        .map(|journal| journal.authorized_terms())
+        .unwrap_or_else(|| bound.terms.clone());
+    terms.check(session.tenant_id().as_str(), state.provider, now)?;
     let ChannelSigningStatus::SignatureRequired {
         request_id,
         transition,
@@ -103,7 +116,7 @@ pub(super) async fn process(
     }
     let summary = |approval: &str, signed: bool| {
         json!({
-            "approval": approval, "terms": bound.terms, "signed": signed,
+            "approval": approval, "terms": terms, "signed": signed,
             "channel": channel, "request": request_id, "transition": transition, "outpoint": bound.outpoint,
         })
     };

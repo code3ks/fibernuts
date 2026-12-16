@@ -20,7 +20,7 @@ const asset = {
   args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
 };
 
-function fixture(t, onRead) {
+function fixture(t, onRead, channels = false) {
   const dir = mkdtempSync(join(tmpdir(), "fibernuts-device-"));
   const path = join(dir, "test.sqlite");
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -39,12 +39,12 @@ function fixture(t, onRead) {
       return { tenant: { root_signer_pubkey: root, tenant_id: tenant }, access_token: token,
         expires_at_ms: "0x" + (Date.now() + 3_600_000).toString(16) };
     }
-    assert.ok(credential === token);
-    await onRead?.();
-    return { channels: [] };
+    assert.ok(credential === (method === "lsp_list_tenants" ? null : token));
+    const result = await onRead?.(method, params);
+    return result === undefined ? { channels: [] } : result;
   };
   enroll(path, approval);
-  let db = registry(path, approval, rpc);
+  let db = registry(path, approval, rpc, channels);
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   const signBody = p => {
     const input = header + "." + encode(p);
@@ -75,7 +75,7 @@ function fixture(t, onRead) {
           old.close();
         }
       }
-      db = registry(path, approval, rpc);
+      db = registry(path, approval, rpc, channels);
     },
   };
 }
@@ -180,6 +180,8 @@ test("valid device signatures cannot change scope, issue operator RPCs or smuggl
   for (const change of [
     { method: "lsp_revoke_tenant_tokens" }, { method: "open_channel" }, { method: "send_payment" },
     { method: "submit_channel_signature" }, { params: { ...auth.params, tenant_id: hash() } },
+    { method: "open_channel_with_external_funding" }, { method: "submit_signed_funding_tx" },
+    { method: "shutdown_channel" }, { method: "create_watch_channel" }, { method: "channel_online" },
     { method: "get_channel_signing_status", params: { channel_id: hash() } },
   ]) await assert.rejects(send(message(p.id, { ...auth, ...change }), token), denied(403));
   await assert.rejects(send(message(p.id, auth), hash()), denied(401));
@@ -298,4 +300,189 @@ test("a reservation RPC that returns after the signed request expires does not b
   await assert.rejects(late, denied(409));
   const next = reserve(expired.id);
   assert.equal((await send(next, token)).result, next.params.fingerprint);
+});
+
+function syntheticRequest(node, lock, script) {
+  const key = () => "02" + hash();
+  const nonce = () => "0x" + key() + key();
+  return {
+    pubkey: node, public: false, funding_amount: "0xf4240", funding_udt_type_script: script,
+    shutdown_script: lock, funding_lock_script: lock, funding_lock_script_cell_deps: [],
+    commitment_delay_epoch: "0x10000000001", commitment_fee_rate: "0x3e8", funding_fee_rate: "0x3e8",
+    tlc_expiry_delta: null, tlc_min_value: null, tlc_fee_proportional_millionths: null,
+    max_tlc_value_in_flight: null, max_tlc_number_in_flight: null,
+    external_channel_signer: { v2_nonces: Array.from({ length: 64 }, nonce),
+      base_public_keys: { funding_pubkey: key(), tlc_base_key: key() },
+      first_commitment_point: key(), second_commitment_point: key(),
+      commitment_nonce: nonce(), next_commitment_nonce: nonce(), revocation_nonce: nonce(),
+      channel_announcement_nonce: null },
+  };
+}
+
+test("an expired opening can read a cached proposal but needs fresh approval for any dispatch", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const channel_id = "0x" + hash();
+  const proposal = { channel_id, opening_context: {}, unsigned_funding_tx: { witnesses: ["0x"] } };
+  const { reserve, message, send, calls, token, approval, restart } = fixture(t, method => {
+    if (method === "list_channels") return { channels: [] };
+    assert.equal(method, "open_channel_with_external_funding");
+    return proposal;
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params) => {
+    const call = message(head, { method, params, bearer: digest(token) });
+    head = call.id;
+    return send(call, token);
+  };
+  const { intent } = reserve(head).params;
+  const request = syntheticRequest(approval.node, { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" },
+    { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args });
+  const open = overrides => dispatch("open_channel_with_external_funding", { intent, request, supersedes: null, ...overrides });
+  now = intent.expires;
+  await assert.rejects(open({ recover_only: true }), denied(409));
+  await assert.rejects(open(), denied(409));
+  assert.equal(calls.includes("open_channel_with_external_funding"), false);
+  const renewed_until = now + 5000;
+  assert.deepEqual(JSON.parse((await open({ renewed_until })).result), proposal);
+  restart();
+  now = renewed_until;
+  await assert.rejects(open({ recover_only: true, request: { ...request, funding_fee_rate: "0x1" } }), denied(409));
+  assert.deepEqual(JSON.parse((await open({ recover_only: true })).result), proposal);
+  const renewal = { operation: intent.operation, channel_id, expires: now + 5000 };
+  await assert.rejects(dispatch("renew_opening", { ...renewal, channel_id: "0x" + hash() }), denied(409));
+  await dispatch("renew_opening", renewal);
+  restart();
+  await dispatch("renew_opening", renewal);
+  await assert.rejects(dispatch("renew_opening", { ...renewal, expires: now + 6000 }), denied(409));
+  assert.equal(calls.filter(m => m === "open_channel_with_external_funding").length, 1);
+});
+
+test("channel opt-in binds exact attempts and scopes status without exposing operator data", async t => {
+  const channel_id = "0x" + hash();
+  const funding_tx_hash = "0x" + hash();
+  const script = { code_hash: asset.codeHash, hash_type: "type", args: asset.args };
+  const lock = { code_hash: "0x" + hash(), hash_type: "type", args: "0xaabb" };
+  const proposal = { channel_id, opening_context: { local_amount: "0xf4240", remote_amount: "0x0" },
+    unsigned_funding_tx: { witnesses: ["0x", "0xaa"] } };
+  let rows = [], pending = [];
+  const nextId = "0x" + hash();
+  const opening = Promise.withResolvers();
+  const funding = Promise.withResolvers();
+  const { reserve, message, send, calls, token, approval, restart, path } = fixture(t, (method, params) => {
+    if (method === "list_channels") return { channels: params.only_pending ? pending : rows };
+    if (method === "lsp_list_tenants") return { tenants: [{ tenant_id: hash() }, {
+      tenant_id: approval.tenant, root_signer_pubkey: approval.root,
+      channels: [{ channel_id, funding_udt_type_script: script, online: true }],
+    }] };
+    if (method === "open_channel_with_external_funding") {
+      if (calls.filter(m => m === method).length > 1) return { ...proposal, channel_id: nextId };
+      assert.deepEqual(params, request);
+      rows = [{ channel_id, state: { state_name: "ChannelReady" } }];
+      return opening.promise;
+    }
+    if (method === "submit_signed_funding_tx") {
+      assert.deepEqual(Object.keys(params).sort(), ["channel_id", "signed_funding_tx"]);
+      return funding.promise;
+    }
+    if (method === "shutdown_channel") return null;
+    throw new Error("Unexpected method");
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  for (const method of ["abandon_channel", "open_channel", "lsp_list_tenants", "lsp_register_tenant", "send_payment"]) {
+    await assert.rejects(send(message(head, { method, bearer: digest(token), params: {} }), token), denied(403));
+  }
+  const dispatch = (method, params) => {
+    const p = message(head, { method, params, bearer: digest(token) });
+    head = p.id;
+    return send(p, token);
+  };
+  const { intent } = reserve(head).params;
+  const { operation } = intent;
+  const request = syntheticRequest(approval.node, lock, script);
+  const open = params => dispatch("open_channel_with_external_funding", { intent, supersedes: null, request, ...params });
+  pending = [{ channel_id, state: { state_name: "NegotiatingFunding" } }];
+  await assert.rejects(open(), denied(409));
+  pending = [];
+  await assert.rejects(open({ request: { ...request, public: true } }), denied(403));
+  await assert.rejects(open({ request: { ...request, tenant_id: approval.tenant } }), denied(403));
+  await assert.rejects(open({ request: { ...request, funding_udt_type_script: lock } }), denied(403));
+  const interrupted = assert.rejects(open(), denied(409));
+  await new Promise(setImmediate);
+  const resumed = open();
+  await new Promise(setImmediate);
+  opening.resolve(proposal);
+  await interrupted;
+  assert.deepEqual(JSON.parse((await resumed).result), proposal);
+  restart();
+  assert.deepEqual(JSON.parse((await open()).result), proposal);
+  await assert.rejects(open({ request: { ...request, funding_fee_rate: "0x1" } }), denied(409));
+  await assert.rejects(open({ intent: reserve(head).params.intent, request: syntheticRequest(approval.node, lock, script) }), denied(409));
+  assert.equal(calls.filter(m => m === "open_channel_with_external_funding").length, 1);
+  await assert.rejects(dispatch("channel_online", { channel_id: "0x" + hash() }), denied(403));
+  assert.equal((await dispatch("channel_online", { channel_id })).result, "true");
+  const act = (method, args) => dispatch(method, { operation, request: { channel_id, ...args } });
+  await assert.rejects(act("create_watch_channel", { local_settlement_key: "forbidden" }), denied(403));
+  const submit = (signature, other = "0xaa") => dispatch("submit_signed_funding_tx",
+    { operation, funding_tx_hash, request: { channel_id, signed_funding_tx: { witnesses: [signature, other] } } });
+  const witness = "0x" + hash();
+  await assert.rejects(submit(witness, "0xbb"), denied(403));
+  await assert.rejects(submit("0x5500000010000000550000005500000041000000" + "00".repeat(65)), denied(403));
+  const earlier = assert.rejects(submit(witness), denied(409));
+  const retry = submit(witness);
+  funding.resolve({ channel_id, funding_tx_hash });
+  await earlier;
+  const receipt = await retry;
+  restart();
+  assert.equal((await submit(witness)).result, receipt.result);
+  await assert.rejects(submit("0x" + hash()), denied(409));
+  assert.equal(calls.filter(m => m === "submit_signed_funding_tx").length, 1);
+  await assert.rejects(act("shutdown_channel", { force: false, close_script: script, fee_rate: "0x1" }), denied(403));
+  await act("shutdown_channel", { force: true });
+  restart();
+  await act("shutdown_channel", { force: true });
+  assert.equal(calls.filter(m => m === "shutdown_channel").length, 1);
+  await assert.rejects(act("shutdown_channel", { force: false, close_script: lock, fee_rate: "0x1" }), denied(409));
+  const replacement = { intent: reserve(head).params.intent, supersedes: channel_id,
+    request: syntheticRequest(approval.node, lock, script) };
+  rows = [];
+  await assert.rejects(open(replacement), denied(409));
+  pending = [{ channel_id, state: { state_name: "NegotiatingFunding" } }];
+  await assert.rejects(open(replacement), denied(409));
+  assert.equal(calls.filter(m => m === "open_channel_with_external_funding").length, 1);
+  pending = [];
+  rows = [{ channel_id, pubkey: approval.node, is_public: false, is_one_way: false, is_acceptor: false,
+    channel_features: "0x1", channel_outpoint: funding_tx_hash + "00000000", pending_tlcs: [],
+    local_balance: "0xf4240", remote_balance: "0x0", offered_tlc_balance: "0x0", received_tlc_balance: "0x0",
+    funding_udt_type_script: script, shutdown_transaction_hash: "0x" + hash(),
+    state: { state_name: "Closed", state_flags: "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT" } }];
+  await assert.rejects(open(replacement), denied(409));
+  rows[0].state.state_flags = "UNCOOPERATIVE_LOCAL";
+  const complete = rows[0];
+  for (const mismatch of [{ local_balance: "0x1" }, { offered_tlc_balance: "0x1" },
+    { channel_outpoint: "0x" + hash() + "00000000" }, { is_acceptor: true }]) {
+    rows = [{ ...complete, ...mismatch }];
+    await assert.rejects(open(replacement), denied(409));
+  }
+  rows = [complete];
+  assert.equal(JSON.parse((await open(replacement)).result).channel_id, nextId);
+  const db = new DatabaseSync(path);
+  try {
+    const rows = [db.prepare("SELECT * FROM openings").all(), db.prepare("SELECT * FROM actions").all(),
+      db.prepare("SELECT * FROM receipts").all()];
+    assert.ok(!JSON.stringify(rows).includes(witness) && !JSON.stringify(rows).includes(token));
+  } finally { db.close(); }
+});
+
+test("only reviewed unit-returning RPCs accept null success", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ jsonrpc: "2.0", id: 1, result: null }));
+  for (const method of ["create_watch_channel", "shutdown_channel"]) {
+    assert.equal(await fiberRpc(method, {}, "synthetic", null), null);
+  }
+  await assert.rejects(fiberRpc("submit_signed_funding_tx", {}, "synthetic", null), denied(403));
+  await assert.rejects(fiberRpc("lsp_list_tenants", null, "synthetic", null), denied(403));
 });

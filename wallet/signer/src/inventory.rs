@@ -1,7 +1,8 @@
 use super::{asset_script, signing::BoundOpening, Result, State, Transaction, CONFLICT, INVALID};
 use fiber_json_types::{
-    Channel, ChannelSigningTransition, ChannelState, ListChannelsResult, NegotiatingFundingFlags,
-    SigningCommitmentFlags,
+    AwaitingChannelReadyFlags, AwaitingTxSignaturesFlags, Channel, ChannelSigningTransition,
+    ChannelState, CollaboratingFundingTxFlags, ListChannelsResult, NegotiatingFundingFlags,
+    ShuttingDownFlags, SigningCommitmentFlags,
 };
 use fiber_lsp_sdk::HostedSession;
 use serde_json::{json, Value};
@@ -14,16 +15,38 @@ const EXTERNAL: ChannelState = ChannelState::NegotiatingFunding(NegotiatingFundi
     NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING,
 ));
 
-fn decode(raw: &str) -> Result<BTreeMap<String, Channel>> {
+pub(super) fn decode(raw: &str) -> Result<BTreeMap<String, Channel>> {
     let mut list: ListChannelsResult = serde_json::from_str(raw).map_err(|_| INVALID)?;
     let wire: Value = serde_json::from_str(raw).map_err(|_| INVALID)?;
     let rows = wire["channels"].as_array().ok_or(INVALID)?;
     for (channel, row) in list.channels.iter_mut().zip(rows) {
-        // RC2 emits the composite COMMITMENT_SIGNED_SENT label when either bit
-        // is set, but parsing that label sets both bits. Accept only the exact
-        // SDK encoding of the peer-only state before the strict round trip.
-        if row["state"] == json!(PEER_SIGNED) {
-            channel.state = PEER_SIGNED;
+        // RC2 emits a composite flag when either bit is set, but parsing that
+        // label sets both. Recover only exact single-bit encodings from the SDK.
+        if row["state"] != json!(channel.state) {
+            for bit in [1, 2, 4, 8] {
+                let candidate = match channel.state {
+                    ChannelState::SigningCommitment(_) => {
+                        ChannelState::SigningCommitment(SigningCommitmentFlags(bit))
+                    }
+                    ChannelState::AwaitingTxSignatures(_) => {
+                        ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags(bit))
+                    }
+                    ChannelState::AwaitingChannelReady(_) => {
+                        ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags(bit))
+                    }
+                    ChannelState::ShuttingDown(_) => {
+                        ChannelState::ShuttingDown(ShuttingDownFlags(bit))
+                    }
+                    ChannelState::CollaboratingFundingTx(_) => {
+                        ChannelState::CollaboratingFundingTx(CollaboratingFundingTxFlags(bit))
+                    }
+                    _ => break,
+                };
+                if row["state"] == json!(candidate) {
+                    channel.state = candidate;
+                    break;
+                }
+            }
         }
     }
     if serde_json::to_value(&list).map_err(|_| INVALID)? != wire {
@@ -77,6 +100,41 @@ async fn opening_transition(
     Ok(None)
 }
 
+pub(super) fn matches_binding(state: &State, bound: &BoundOpening, row: &Channel) -> bool {
+    row.pubkey.0 == state.provider.0
+        && !row.is_public
+        && !row.is_acceptor
+        && !row.is_one_way
+        && row.channel_features.0 == 1
+        && json!(row.funding_udt_type_script) == asset_script()
+        && json!(row)["channel_outpoint"] == bound.outpoint
+}
+
+pub(super) fn active(state: &State) -> impl Iterator<Item = &String> {
+    state.bound.keys().filter(|id| {
+        !state
+            .channel
+            .iter()
+            .chain(&state.retired)
+            .any(|j| j.finished_id().as_ref() == Some(*id))
+    })
+}
+
+type Rows = BTreeMap<String, Channel>;
+
+// Completed channels may disappear from the actor index. A row that returns
+// with a different identity or a new obligation must still block new work.
+pub(super) fn current(state: &State, all: &str, pending: &str) -> Result<(Rows, Rows)> {
+    let mut rows = decode(all)?;
+    let mut openings = decode(pending)?;
+    for journal in state.channel.iter().chain(&state.retired) {
+        if let Some(id) = journal.finished_id() {
+            journal.check_finished(state, rows.remove(&id), openings.remove(&id))?;
+        }
+    }
+    Ok((rows, openings))
+}
+
 pub(super) async fn check(
     state: &State,
     session: &HostedSession<Transaction>,
@@ -84,23 +142,15 @@ pub(super) async fn check(
     pending: &str,
     requested: Option<&str>,
 ) -> Result<Value> {
-    let rows = decode(all)?;
-    let mut openings = decode(pending)?;
-    if rows.len() != state.bound.len() {
+    let (rows, mut openings) = current(state, all, pending)?;
+    if active(state).any(|id| !rows.contains_key(id)) {
         return Err(CONFLICT);
     }
     let mut ready = true;
     let mut opening = None;
     for (id, row) in rows {
         let bound = state.bound.get(&id).ok_or(CONFLICT)?;
-        if row.pubkey.0 != state.provider.0
-            || row.is_public
-            || row.is_acceptor
-            || row.is_one_way
-            || row.channel_features.0 != 1
-            || json!(row.funding_udt_type_script) != asset_script()
-            || json!(row)["channel_outpoint"] != bound.outpoint
-        {
+        if !matches_binding(state, bound, &row) {
             return Err(CONFLICT);
         }
         // Never combine incomplete or contradictory snapshots to infer readiness.
@@ -119,7 +169,11 @@ pub(super) async fn check(
         } else if row.state != ChannelState::ChannelReady
             || row.failure_detail.is_some()
             || row.shutdown_transaction_hash.is_some()
-            || bound.unresolved()
+            || (bound.unresolved()
+                && !state
+                    .channel
+                    .as_ref()
+                    .is_some_and(|c| c.acknowledged(row.channel_id)))
         {
             ready = false;
         }

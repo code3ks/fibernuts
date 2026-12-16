@@ -132,6 +132,8 @@ export class Vault {
       const identity = current
         ? await vault.step<PublicIdentity>({ type: "inspect" })
         : await vault.step<PublicIdentity>({ type: "create" }, { head: null, pending: null, checkedAt: null });
+      check(!identity.checkpoint || (profile.funding && identity.checkpoint.profile === "0x" + device.id &&
+        identity.checkpoint.tenant === identity.tenant), "SignerConflict");
       return { vault, identity };
     } catch (error) {
       db?.close();
@@ -198,6 +200,11 @@ export class Vault {
       if (error === "Credential expired") throw new SignerError("AuthExpired");
       if (error === "Invalid signer request") throw new SignerError("UnknownData");
       if (error === "Signer state conflict") throw new SignerError("SignerConflict");
+      if (error === "Insufficient capacity") throw new SignerError("InsufficientCapacity");
+      if (error === "Insufficient RUSD") throw new SignerError("InsufficientRUSD");
+      if (error === "Funding inputs changed") throw new SignerError("ChainConflict");
+      if (error === "Channel evidence incomplete") throw new SignerError("RecoveryRequired");
+      if (error === "Protection unavailable") throw new SignerError("ProtectionUnavailable");
       throw fault;
     } finally {
       plain?.fill(0);

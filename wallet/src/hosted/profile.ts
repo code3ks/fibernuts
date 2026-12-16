@@ -1,6 +1,7 @@
 import type { FiberAssetIdentity } from "../domain/settlement-context";
 import { parseFiberAssetIdentity } from "../domain/settlement-context";
 import { PUBLIC_RUSD_MINT } from "../lib/mint-profiles";
+import type { ChannelConfig, Checkpoint } from "./channel";
 
 export const PUDGE = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
 export const RUSD = Object.freeze({
@@ -18,6 +19,7 @@ export interface HostedProfile {
   asset: FiberAssetIdentity;
   wallet: FiberAssetIdentity;
   shutdown: FiberAssetIdentity;
+  funding?: ChannelConfig;
 }
 
 export interface PublicIdentity {
@@ -29,6 +31,8 @@ export interface PublicIdentity {
   pending: OpeningIntent | null;
   channels: string[];
   unresolved: boolean;
+  checkpoint?: Checkpoint | null;
+  channelIntent?: OpeningIntent | null;
 }
 
 export interface Approval {
@@ -53,7 +57,8 @@ export interface OpeningIntent {
 }
 
 export type SignerFault = "Busy" | "StorageFailure" | "ScopeMismatch" | "SignerConflict"
-  | "AuthExpired" | "ReapprovalRequired" | "SignedOut" | "Unavailable" | "UnknownData" | "RecoveryRequired";
+  | "AuthExpired" | "ReapprovalRequired" | "SignedOut" | "Unavailable" | "UnknownData" | "RecoveryRequired"
+  | "InsufficientCapacity" | "InsufficientRUSD" | "ChainConflict" | "ProtectionUnavailable";
 
 export class SignerError extends Error {
   constructor(readonly reason: SignerFault) {
@@ -92,15 +97,38 @@ function asset(input: FiberAssetIdentity) {
 /** Accept only an explicitly configured origin. Never derive this from a registration reply. */
 export function bindProfile(input: HostedProfile): Readonly<HostedProfile> {
   const p = snapshot(input);
-  fields(p, ["origin", "node", "chain", "mint", "unit", "asset", "wallet", "shutdown"]);
+  const keys = ["origin", "node", "chain", "mint", "unit", "asset", "wallet", "shutdown"];
+  fields(p, p?.funding === undefined ? keys : [...keys, "funding"]);
   check(typeof p.origin === "string" && typeof p.node === "string");
   let url: URL;
   try { url = new URL(p.origin); } catch { throw new SignerError("ScopeMismatch"); }
   check(url.protocol === "https:" && url.origin === p.origin && /^0[23][0-9a-f]{64}$/.test(p.node));
   check(p.chain === PUDGE && p.mint === PUBLIC_RUSD_MINT && p.unit === "rusd");
+  if (p.funding !== undefined) {
+    fields(p.funding, ["rpc", "policy"]);
+    const { rpc, policy } = p.funding;
+    let chain: URL;
+    try { chain = new URL(rpc); } catch { throw new SignerError("ScopeMismatch"); }
+    check(chain.protocol === "https:" && chain.origin === rpc && rpc !== p.origin && rpc !== p.mint);
+    fields(policy, ["peer", "funding_lock", "commitment_lock", "wallet_deps", "funding_deps",
+      "commitment_cell_deps", "epoch_duration_ms", "minimum_shutdown_fee", "commitment_delay_epoch",
+      "commitment_fee_rate", "funding_fee_rate", "max_fee", "max_reserve", "max_close_fee",
+      "max_close_fee_rate", "confirmations"]);
+    for (const [name, value] of Object.entries(policy)) {
+      if (["peer", "funding_lock", "commitment_lock"].includes(name)) fields(value, ["code_hash", "hash_type", "args"]);
+      else if (name.endsWith("_deps") && name !== "commitment_cell_deps") {
+        check(Array.isArray(value) && value.length <= 64);
+        for (const dep of value) {
+          fields(dep, ["out_point", "dep_type"]);
+          fields(dep.out_point, ["tx_hash", "index"]);
+        }
+      } else check(typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+    }
+  }
   return Object.freeze({
     origin: p.origin, node: p.node, chain: PUDGE, mint: p.mint, unit: p.unit,
     asset: asset(p.asset), wallet: script(p.wallet), shutdown: script(p.shutdown),
+    ...(p.funding && { funding: p.funding }),
   });
 }
 

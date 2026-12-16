@@ -1,4 +1,5 @@
 use super::*;
+mod recovery;
 mod v2;
 use fiber_lsp_sdk::{SignerStore, TenantRegistryPayload, TenantRegistrySignature};
 use fiber_types::{Hash256, Privkey};

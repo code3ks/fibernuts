@@ -1,0 +1,293 @@
+import { readFileSync } from "node:fs";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { expect, test } from "@playwright/test";
+import { withProvider } from "./provider.mjs";
+import { seed, syntheticChannel } from "./synthetic.mjs";
+
+const schema = new URL("../../../docs/hosted-channel-checkpoint.schema.json", import.meta.url);
+const validate = new Ajv2020({ strict: true }).compile(JSON.parse(readFileSync(schema, "utf8")));
+const config = ({ wallet, shutdown, ...policy }) => policy;
+
+test("checkpoint starts before registration and an unpublished signer can be retired once", async ({ baseURL }) => {
+  const { policy } = await syntheticChannel();
+  await withProvider(baseURL, async ({ page, restore }) => {
+    const first = await page.evaluate(async () => {
+      const c = client.channel;
+      const initial = await c.begin(null, "1000000", Date.now() + 60_000);
+      await client.register();
+      return [initial, c.checkpoint, await c.prepare(c.checkpoint)];
+    });
+    expect(first.map(p => p.stage)).toEqual(["Unregistered", "SignerRestored", "FundingReview"]);
+    expect(first.every(p => validate(p))).toBe(true);
+    expect(first[0].revision).toBe(0);
+    await restore();
+    const [restored, retired, fresh] = await page.evaluate(async () => {
+      const c = client.channel;
+      const point = c.checkpoint;
+      const retired = await c.decline(point);
+      return [point, retired, await c.begin(retired, "1000000", Date.now() + 60_000)];
+    });
+    expect(restored).toEqual(first[2]);
+    expect(retired.problem).toEqual({ status: "Failed", reason: "UserDeclined" });
+    expect(validate(retired)).toBe(true);
+    expect(fresh.operation).not.toBe(restored.operation);
+    const repeated = await page.evaluate(async () => {
+      const c = client.channel;
+      const review = await c.prepare(c.checkpoint);
+      return [review, await c.prepare(review)];
+    });
+    expect(repeated[0].revision).toBe(3);
+    expect(repeated[1]).toEqual(repeated[0]);
+  }, null, { policy: config(policy) });
+});
+
+test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {
+  test.setTimeout(120_000);
+  const { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel();
+  const node = complete.pubkey;
+  const channel_id = complete.channel_id;
+  pending.opening.expires = pending.channel.terms.expires = Date.now() + 100_000;
+  const setup = { invoice: pending.invoice, node, policy: config(policy),
+    seed: (page, origin) => seed(page, pending, node, config(policy), origin) };
+  await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
+    let opens = 0, signatures = 0, submissions = 0, closes = 0;
+    let row, online = false;
+    const idle = { channel_id, status: { type: "NoSignatureRequired" } };
+    control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
+      channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
+    control.rpc = (method, args) => {
+      switch (method) {
+        case "list_channels":
+          return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
+        case "open_channel_with_external_funding":
+          opens++;
+          row = vectors[0].row;
+          return proposal;
+        case "create_watch_channel":
+          if ("local_settlement_key" in args) throw new Error("Unexpected secret");
+          return null;
+        case "get_channel_signing_status": return vectors[signatures]?.status ?? idle;
+        case "get_watchtower_signing_status": return idle;
+        case "submit_channel_signature":
+          if (args.partial_signature !== vectors[signatures]?.partial) throw new Error("Wrong signature");
+          row = vectors[++signatures]?.row ?? complete;
+          return { type: "Applied" };
+        case "submit_signed_funding_tx":
+          submissions++;
+          row = { ...complete, state: { state_name: "ChannelReady" } };
+          return { channel_id, funding_tx_hash: complete.channel_outpoint.slice(0, -8) };
+        case "shutdown_channel":
+          closes++;
+          return null;
+        default: throw new Error("Unexpected RPC");
+      }
+    };
+    // Reloading clears the page mocks, so re-install only the synthetic chain
+    // reader and the precise response loss we want for each step.
+    const install = lose => page.evaluate(async ({ inputs, proposal, lose }) => {
+      const { PUDGE, sha256 } = await import("/src/hosted/profile.ts");
+      const send = window.fetch.bind(window);
+      window.point = () => client.channel.checkpoint;
+      window.digest = sha256;
+      window.fault = fn => Promise.resolve().then(fn).then(() => "released", e => e.reason);
+      window.monitor = async p => ({ operation: p.operation, binding: p.binding, protected_until: Date.now() + 60_000 });
+      window.signed = structuredClone(proposal.unsigned_funding_tx);
+      signed.witnesses[0] = "0xaabb";
+      window.fetch = async (url, init) => {
+        if (url === "https://chain.invalid") {
+          const { id, method, params } = JSON.parse(init.body);
+          const hash = point().binding?.funding_tx_hash;
+          const block = "0x" + "77".repeat(32);
+          let result;
+          if (method === "get_block_hash") result = params[0] === "0x0" ? PUDGE : block;
+          else if (method === "get_tip_block_number") result = "0x10";
+          else if (method === "get_transaction") result = window.mined ? {
+            transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
+          } : null;
+          else if (method === "get_transactions") result = { objects: [] };
+          else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
+          else if (method === "get_live_cell") {
+            const cell = hash && params[0].tx_hash === hash
+              ? { output: signed.outputs[0], data: signed.outputs_data[0] }
+              : inputs.find(i => i.out_point.tx_hash === params[0].tx_hash);
+            result = { status: "live", cell: { output: cell.output, data: { content: cell.data } } };
+          } else throw new Error("Unexpected chain query");
+          return Response.json({ id, jsonrpc: "2.0", result });
+        }
+        if (window.unreachable) throw new Error("Synthetic provider outage");
+        const response = await send(url, init);
+        const { method } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === lose && response.ok) {
+          lose = null;
+          throw new Error("Synthetic response loss");
+        }
+        return response;
+      };
+    }, { inputs, proposal, lose });
+
+    await install("open_channel_with_external_funding");
+    const lost = await page.evaluate(async () => {
+      await client.register();
+      const error = await fault(() => client.channel.open(point()));
+      return { error, point: point() };
+    });
+    expect(lost.error).toBe("Unavailable");
+    expect(lost.point.stage).toBe("FundingReview");
+    expect(opens).toBe(1);
+    await restart();
+    await restore();
+    await install("renew_opening");
+    // Both clocks advance past the opening deadline. The tenant is still authenticated.
+    const clock = Date.now;
+    Date.now = () => clock() + 110_000;
+    try {
+      const result = await page.evaluate(async () => {
+        const now = Date.now;
+        Date.now = () => now() + 110_000;
+        const c = client.channel;
+        const bound = await c.open(point());
+        const blocked = await fault(() => c.watch(bound));
+        const expires = Date.now() + 120_000;
+        const lost = await fault(() => c.renewOpening(point(), expires));
+        return { bound, blocked, lost, expires };
+      });
+      expect(result.bound.stage).toBe("ProposalVerified");
+      expect(result.blocked).toBe("RecoveryRequired");
+      expect(result.lost).toBe("Unavailable");
+      await restart();
+      await restore();
+      const renewed = await page.evaluate(async () => {
+        const now = Date.now;
+        Date.now = () => now() + 110_000;
+        const c = client.channel;
+        const before = c.checkpoint;
+        const after = await c.renewOpening(before, c.intent.expires);
+        return { before, after, expires: c.intent.expires };
+      });
+      expect(renewed.before).toEqual(renewed.after);
+      expect(renewed.expires).toBe(result.expires);
+      expect(renewed.after.binding).toEqual(result.bound.binding);
+      expect({ opens, signatures, submissions }).toEqual({ opens: 1, signatures: 0, submissions: 0 });
+    } finally {
+      Date.now = clock;
+    }
+    await restore();
+    await install();
+    const verified = await page.evaluate(async () => {
+      const c = client.channel;
+      const bound = point();
+      const review = await c.reviewFunding(bound);
+      if (review.costs.wallet_fee !== "1000" || review.costs.rusd !== "1000000") throw new Error("Unexpected debit");
+      await c.watch(bound);
+      const id = bound.binding.channel_id;
+      window.spent = true;
+      const conflict = await fault(() => c.reconcile(point()));
+      window.spent = false;
+      window.unreachable = true;
+      const offline = await c.reconcile(point());
+      window.unreachable = false;
+      const blockedReview = await fault(() => client.reviewOpening(id));
+      if (conflict !== "ChainConflict" || offline.problem?.reason !== "ChainConflict" ||
+          blockedReview !== "SignerConflict") throw new Error("Unresolved conflict allowed a signing review");
+      await c.reconcile(point());
+      for (let i = 0; i < 2; i++) {
+        const reviewed = await client.reviewOpening(id);
+        await client.submitOpening(reviewed.ticket);
+      }
+      window.spent = true;
+      const blocked = await fault(() => c.walletRequest(point()));
+      const frozen = point();
+      window.spent = false;
+      if (blocked !== "ChainConflict" || frozen.stage !== "ProposalVerified" ||
+          frozen.problem?.reason !== "ChainConflict") throw new Error("Spent input did not block wallet approval");
+      const wallet = await c.walletRequest(point());
+      sessionStorage.setItem("synthetic-digest", await digest(wallet.continuation));
+      return [bound, point()];
+    });
+    expect(opens).toBe(1);
+    expect(signatures).toBe(2);
+    expect(verified.map(p => p.stage)).toEqual(["ProposalVerified", "AwaitingWalletSignature"]);
+    await restore();
+    await install();
+    const interrupted = await page.evaluate(async () => {
+      const c = client.channel;
+      const { continuation } = await c.walletRequest(point());
+      const same = await digest(continuation) === sessionStorage.getItem("synthetic-digest");
+      sessionStorage.removeItem("synthetic-digest");
+      const save = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function () { this.transaction.abort(); };
+      const error = await fault(() => c.recordFunding(point(), continuation, signed));
+      IDBObjectStore.prototype.put = save;
+      return { same, error, point: point() };
+    });
+    expect(interrupted).toEqual({ same: true, error: "StorageFailure", point: verified[1] });
+    expect(submissions).toBe(0);
+    await restore();
+    await install("submit_signed_funding_tx");
+    const submitted = await page.evaluate(async () => {
+      const c = client.channel;
+      const old = point();
+      const { continuation } = await c.walletRequest(old);
+      const recorded = await c.recordFunding(old, continuation, signed);
+      const stale = await fault(() => c.recordFunding(old, continuation, signed));
+      const unprotected = await fault(() => c.submitFunding(point(), async () => null));
+      const expired = await fault(() => c.submitFunding(point(), async p => {
+        const lease = await monitor(p);
+        lease.protected_until = Date.now() + 5000;
+        const sign = crypto.subtle.sign.bind(crypto.subtle);
+        crypto.subtle.sign = async (...args) => {
+          const signature = await sign(...args);
+          crypto.subtle.sign = sign;
+          const clock = Date.now;
+          Date.now = () => lease.protected_until;
+          window.resetTime = () => { Date.now = clock; };
+          return signature;
+        };
+        return lease;
+      }));
+      window.resetTime();
+      const error = await fault(() => c.submitFunding(point(), monitor));
+      return { recorded, stale, unprotected, expired, error, point: point() };
+    });
+    expect(submitted.recorded.stage).toBe("FundingDispatchRecorded");
+    expect(submitted.stale).toBe("SignerConflict");
+    expect(submitted.unprotected).toBe("ProtectionUnavailable");
+    expect(submitted.expired).toBe("ProtectionUnavailable");
+    expect(submitted.error).toBe("Unavailable");
+    expect(submitted.point.problem.reason).toBe("UnknownOutcome");
+    expect(submissions).toBe(1);
+    await restart();
+    await restore();
+    await install();
+    const offline = await page.evaluate(async () => {
+      window.mined = true;
+      return client.channel.submitFunding(point(), monitor);
+    });
+    expect(offline.stage).toBe("ChannelPending");
+    online = true;
+    const [ready, repeat, interruptedReady, recovered, closing] = await page.evaluate(async () => {
+      const c = client.channel;
+      const ready = await c.reconcile(point(), monitor);
+      const repeat = await c.reconcile(point(), monitor);
+      window.unreachable = true;
+      const stopped = await c.reconcile(point(), monitor);
+      window.unreachable = false;
+      // Resolving the outage invalidates the review. Keep the newly verified
+      // checkpoint so the next explicit approval can act on it.
+      const stale = await fault(() => c.close(point(), { force: false, feeRate: 1000 }, monitor));
+      if (stale !== "SignerConflict") throw new Error("Stale close approval was accepted");
+      return [ready, repeat, stopped, point(),
+        await c.close(point(), { force: false, feeRate: 1000 }, monitor)];
+    });
+    expect(repeat).toEqual(ready);
+    expect(ready.stage).toBe("ChannelReady");
+    expect(interruptedReady).toMatchObject({ stage: "ChannelReady", binding: ready.binding,
+      problem: { status: "Recoverable", reason: "UnknownOutcome" } });
+    expect(recovered).toEqual({ ...ready, revision: ready.revision + 2 });
+    expect(closing.stage).toBe("Closing");
+    expect({ opens, submissions, closes }).toEqual({ opens: 1, submissions: 1, closes: 1 });
+    const states = [lost.point, ...verified, submitted.recorded, submitted.point, offline, ready, closing];
+    expect(states.every(p => validate(p) && p.operation === lost.point.operation && p.tenant === approval.tenant &&
+      p.profile === "0x" + approval.profile)).toBe(true);
+  }, null, setup);
+});

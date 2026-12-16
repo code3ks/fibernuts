@@ -1,19 +1,14 @@
 // Private provider boundary for a single, explicitly enrolled device. No RPC credentials here.
-import { createHash, createPublicKey, verify } from "node:crypto";
+import { createPublicKey, verify } from "node:crypto";
 import { openSync, closeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual as equal } from "node:util";
 
+import { asset, channel, Denied, digest, fields, genesis, hash, requireThat } from "./tenant-scope.mjs";
+import { channelMethods, channelLedger } from "./tenant-channels.mjs";
+export { Denied };
+
 const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })).toString("base64url");
-const genesis = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
-const asset = {
-  codeHash: "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a",
-  hashType: "type",
-  args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
-};
-const digest = bytes => createHash("sha256").update(bytes).digest("hex");
-const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-const channel = value => typeof value === "string" && /^0x[a-f0-9]{64}$/.test(value);
 const bearer = value => typeof value === "string" && value.length <= 16384 && /^[A-Za-z0-9_-]+={0,2}$/.test(value);
 
 export function checkProvider(info, node) {
@@ -22,22 +17,6 @@ export function checkProvider(info, node) {
     info.fiber_commit === "b6f722f-dirty 2026-12-02" &&
     equal(info.asset, { symbol: "RUSD", decimals: 8,
       script: { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args } }), 503);
-}
-
-export class Denied extends Error {
-  constructor(status) {
-    super("Request rejected");
-    this.status = status;
-  }
-}
-
-function requireThat(ok, status = 403) {
-  if (!ok) throw new Denied(status);
-}
-
-function fields(object, names) {
-  requireThat(object && typeof object === "object" && !Array.isArray(object) &&
-    equal(Object.keys(object).sort(), names.split(" ").sort()));
 }
 
 function deviceKey(approval) {
@@ -61,8 +40,8 @@ function decode(value) {
   return bytes;
 }
 
-function authenticate(body, token, approval, key, now) {
-  requireThat(typeof body === "string" && body.length <= 16384);
+function authenticate(body, token, approval, key, now, channels) {
+  requireThat(typeof body === "string" && body.length <= (channels ? 262144 : 16384));
   const parts = body.split(".");
   const [protectedPart, encoded, signature] = parts;
   requireThat(parts.length === 3 && protectedPart === header && signature.length === 86);
@@ -113,7 +92,7 @@ function authenticate(body, token, approval, key, now) {
         /^[1-9][0-9]{0,38}$/.test(op.amount) && BigInt(op.amount) < (1n << 128n));
       break;
     }
-    default: throw new Denied(403);
+    default: requireThat(channels && channelMethods.has(p.method));
   }
   return p;
 }
@@ -170,10 +149,11 @@ export function setSuspended(path, approval, suspended) {
   }
 }
 
-export function registry(path, expected, rpc) {
+export function registry(path, expected, rpc, channels = false) {
   const approval = Object.freeze(structuredClone(expected));
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
+  const opening = channels === true ? channelLedger(db, approval) : null;
   const get = db.prepare("SELECT * FROM device WHERE id=1");
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
   const prune = db.prepare("DELETE FROM requests WHERE expires <= ?");
@@ -236,7 +216,7 @@ export function registry(path, expected, rpc) {
     close: () => db.close(),
     async handle(body, token) {
       const now = Date.now();
-      const p = authenticate(body, token, approval, key, now);
+      const p = authenticate(body, token, approval, key, now, opening);
       // Persist replay protection before dispatch, including on a lost upstream reply.
       const state = claim(p, now);
       if (p.method === "head") {
@@ -256,18 +236,35 @@ export function registry(path, expected, rpc) {
           rotate.run(digest(registered.access_token), expires, p.id, state.enabled_at).changes === 1, 409);
         result = JSON.stringify(registered);
       } else if (p.method === "reserve_opening") {
-        // Check the actual Biscuit and epoch with FNN. No funding RPC exists at this boundary.
+        requireThat(!opening);
+        requireThat(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='openings'").get(), 409);
+        // The signer-only gateway cannot dispatch an opening.
         const list = await read("list_channels", { only_pending: true }, token, p, state);
         requireThat(equal(list, { channels: [] }) && Date.now() < Math.min(p.expires, p.params.intent.expires), 409);
         const intent = digest(JSON.stringify(p.params));
         requireThat(reserve.run(intent, p.id, state.enabled_at, p.bearer, intent).changes === 1, 409);
         result = p.params.fingerprint;
+      } else if (opening && channelMethods.has(p.method)) {
+        const guard = () => {
+          const current = get.get();
+          requireThat(current.head === p.id && !current.suspended && current.enabled_at === state.enabled_at &&
+            current.opening === null && current.bearer === p.bearer &&
+            Date.now() < Math.min(p.expires, current.bearer_expires), 409);
+        };
+        result = JSON.stringify(await opening(p, guard, (method, params) => {
+          guard();
+          return read(method, params, token, p, state);
+        }, () => {
+          guard();
+          return rpc("lsp_list_tenants", null, null);
+        }));
       } else {
         result = JSON.stringify(await read(p.method, p.params, token, p, state));
       }
       const current = get.get();
       requireThat(current.head === p.id && !current.suspended &&
         current.enabled_at === state.enabled_at && Date.now() < p.expires, 409);
+      requireThat(current.bearer_expires > Date.now(), 401);
       return { id: p.id, result };
     },
   };

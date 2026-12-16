@@ -40,7 +40,7 @@ describe("bound opening recovery", () => {
       return JSON.stringify({ channel_id: id, status: method === "get_channel_signing_status" ? channel : tower });
     });
     mock.step.mockReset().mockImplementation(async ({ type, approval }, update) => {
-      if (type === "inspect") return structuredClone(identity);
+      if (type === "inspect" || type === "checked") return structuredClone(identity);
       if (type === "channels") return { ready: true, opening: { transition: request.transition, remoteAmount: "0x0" } };
       if (type === "clear") return { ...identity, expires: null };
       if (type === "review") {
