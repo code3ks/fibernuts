@@ -37,6 +37,9 @@ tenant, restarts the node, then restores an encrypted snapshot to fresh volumes.
 the public, tenant and invoice identities across each restart. Only the disposable projects
 are removed on exit. No mint, funded wallet, channel or invoice payment is involved.
 
+See [Hosted recovery and interoperability](verification.md) for the separate funded devnet
+drill, the browser checks, the Pudge payment result and the limits of external support.
+
 ## Start a new installation
 
 Use a dedicated host with public DNS and ports 80 and 443 available. Work in `deploy/lsp`

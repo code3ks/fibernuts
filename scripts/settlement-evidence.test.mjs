@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -13,6 +14,19 @@ test("public evidence manifest covers every declared failure and redaction class
   assert.equal(summary.redaction_checks, 7);
   assert.equal(summary.live_scenarios.length, 3);
   assertNoSensitiveData(JSON.stringify(summary), "machine-readable settlement summary");
+});
+
+test("the public hosted verification notes pass the settlement privacy checks", () => {
+  const notes = readFileSync(new URL("../deploy/lsp/verification.md", import.meta.url), "utf8");
+  assertNoSensitiveData(notes, "hosted verification notes");
+});
+
+test("a malformed report cannot echo an invoice through a validator diagnostic", () => {
+  const manifest = loadManifest();
+  const invoice = "fibt250000001" + "q".repeat(60);
+  manifest.deterministic_evidence[0].selector = invoice;
+  assert.throws(() => validateManifest(manifest), error =>
+    error.message.includes("Fiber invoice") && !error.message.includes(invoice));
 });
 
 test("evidence commands must select the declared test", () => {
@@ -36,6 +50,12 @@ test("report scanner rejects every synthetic secret class", () => {
     `cashuB${"a".repeat(40)}`,
     `creqA${"b".repeat(40)}`,
     `fibt1${"q".repeat(50)}`,
+    `fibt250000001${"q".repeat(50)}`,
+    `Bearer ${"x".repeat(45)}==`,
+    `eyJ${"a".repeat(55)}.${"b".repeat(90)}.${"c".repeat(86)}`,
+    "root_signer=synthetic-signer-material",
+    "secret_nonce=synthetic-channel-material",
+    "signed_funding_tx=synthetic-wallet-witness",
     `ckt1${"c".repeat(50)}`,
     "person@example.test",
     `0x03${"44".repeat(32)}`,
@@ -55,4 +75,13 @@ test("report scanner rejects every synthetic secret class", () => {
   }
 
   assert.throws(() => assertNoSensitiveData(JSON.stringify({ refundPublicKey: "synthetic-public-key" })));
+  for (const value of [
+    { reservedProofs: [{ C: "synthetic" }] }, { witnesses: ["synthetic-witness"] },
+    { outputData: [{ blindingFactor: "synthetic-output" }] }, { signature: "synthetic-response" },
+    { root: [1, 2, 3] }, { v2_nonces: ["synthetic"] }, { mnemonic: "test words only" },
+    { secret: "test proof data" }, { tenant_token: "test" },
+  ]) {
+    assert.throws(() => assertNoSensitiveData(JSON.stringify(value)));
+    assert.throws(() => assertNoSensitiveData(JSON.stringify({ detail: JSON.stringify(value) })));
+  }
 });

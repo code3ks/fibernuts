@@ -49,7 +49,8 @@ The original add-cash and cash-out run used a 3-node Fiber devnet (`nervos/fiber
 The adapter now targets Fiber `v0.11.0-rc2` with stock CDK `v0.18.3` for devnet and testnet.
 Separate devnet runs each minted 200 synthetic ecash units and cashed out 100. The ordinary
 external invoice left 99 units after fees, and the hosted invoice paid through an LSP left 98.
-Hosted RUSD settlement in the browser still needs public-testnet verification.
+A supervised browser on Pudge also added and cashed out RUSD through a private RC2 setup.
+The [verification notes](deploy/lsp/verification.md) cover payment recovery and the remaining limits.
 
 The separate [testnet LSP](deploy/lsp/README.md) publishes its [health](https://lsp.fibernuts.xyz/healthz)
 and [node and asset identity](https://lsp.fibernuts.xyz/v1/info). It is unfunded. Public
@@ -234,9 +235,10 @@ If the invoice was paid but the custom Fiber status response omits change, the w
 NUT-09 to recover signatures for the original NUT-08 outputs. It keeps the reservation until
 the change fits the quoted fees. Checking again never submits another payment.
 
-Invoices are **standard**, never hold invoices. Omitting both `payment_preimage` and `payment_hash`
-is what makes the node generate a preimage and auto-settle; supplying only a hash would create a
-hold invoice whose TLC stalls until manually settled.
+For **Add cash**, the mint creates standard Fiber invoices. Omitting both `payment_preimage` and
+`payment_hash` makes the node generate a preimage and auto-settle. For a private **Cash out to
+channel**, the browser supplies only a hash. It releases the preimage for that hold invoice
+after checking channel protection and the remaining recovery time.
 
 ## What this cost to get right
 

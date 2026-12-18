@@ -255,6 +255,28 @@ test("suspending an in-flight reservation prevents any later write from that app
   assert.equal((await send(fresh, token)).result, fresh.params.fingerprint);
 });
 
+test("a revoked signing poll cannot deliver a late event or establish a subscription", async t => {
+  const pending = Promise.withResolvers();
+  const { path, approval, token, message, send, calls, restart } = fixture(t, () => pending.promise, true, "02" + hash());
+  const enrolled = message();
+  await send(enrolled);
+  const channel_id = "0x" + hash();
+  const bearer = digest(token);
+  for (const topic of ["channel_signing", "watchtower_signing"]) {
+    const subscription = message(enrolled.id, { method: "subscribe", bearer, params: { topic, channel_id } });
+    await assert.rejects(send(subscription, token), denied(403));
+  }
+  const poll = message(enrolled.id, { method: "get_channel_signing_status", bearer, params: { channel_id } });
+  const reply = send(poll, token);
+  setSuspended(path, approval, true);
+  pending.resolve({ channel_id, status: { type: "SignatureRequired", request_id: "synthetic-late-response" } });
+  await assert.rejects(reply, denied(409));
+  restart();
+  await assert.rejects(send(message(poll.id, { method: "get_watchtower_signing_status", bearer,
+    params: { channel_id } }), token), denied(423));
+  assert.deepEqual(calls, ["lsp_register_tenant", "get_channel_signing_status"]);
+});
+
 test("a late authentication error cannot suspend a reapproved device", async t => {
   const delayed = Promise.withResolvers();
   const { path, approval, token, send, message } = fixture(t, () => delayed.promise);
