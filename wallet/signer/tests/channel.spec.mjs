@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
 import { simulatedJoyId } from "./joyid.mjs";
+import { exerciseSetup } from "./setup.mjs";
 
 const schema = new URL("../../../docs/hosted-channel-checkpoint.schema.json", import.meta.url);
 const validate = new Ajv2020({ strict: true }).compile(JSON.parse(readFileSync(schema, "utf8")));
@@ -42,27 +43,34 @@ test("checkpoint starts before registration and an unpublished signer can be ret
   }, null, { policy: config(policy) });
 });
 
-async function withChannel(baseURL, run, wallet) {
+async function withChannel(baseURL, run, wallet, enrollDevice) {
   test.setTimeout(120_000);
-  const { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel(wallet);
+  let { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel(wallet);
   const node = complete.pubkey;
-  const channel_id = complete.channel_id;
+  let channel_id = complete.channel_id;
   pending.opening.expires = pending.channel.terms.expires = Date.now() + 100_000;
   const setup = { invoice: pending.invoice, node, policy: config(policy),
     lock: { codeHash: policy.wallet.code_hash, hashType: policy.wallet.hash_type, args: policy.wallet.args },
-    seed: (page, origin) => seed(page, pending, node, config(policy), origin) };
+    seed: (page, origin) => enrollDevice
+      ? enrollDevice(page, { origin, node, policy: setup.policy, lock: setup.lock }, installChain)
+      : seed(page, pending, node, config(policy), origin) };
   await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
     let opens = 0, signatures = 0, submissions = 0, closes = 0;
-    let row, online = false, submitted;
+    let row, online = false, submitted, opening;
     const idle = { channel_id, status: { type: "NoSignatureRequired" } };
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
-    control.rpc = (method, args) => {
+    control.rpc = async (method, args) => {
       switch (method) {
         case "list_channels":
           return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
         case "open_channel_with_external_funding":
           opens++;
+          if (enrollDevice) {
+            opening = args.external_channel_signer;
+            ({ vectors, complete, proposal, inputs } = await syntheticChannel(wallet, opening));
+            idle.channel_id = channel_id = complete.channel_id;
+          }
           row = vectors[0].row;
           return proposal;
         case "create_watch_channel":
@@ -71,7 +79,12 @@ async function withChannel(baseURL, run, wallet) {
         case "get_channel_signing_status": return vectors[signatures]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
-          if (args.partial_signature !== vectors[signatures]?.partial) throw new Error("Wrong signature");
+          if (enrollDevice) {
+            const checked = await syntheticChannel(wallet, opening, {
+              index: signatures, status: vectors[signatures].status, response: args,
+            });
+            if (checked !== true) throw new Error("Unverified signature");
+          } else if (args.partial_signature !== vectors[signatures]?.partial) throw new Error("Wrong signature");
           row = vectors[++signatures]?.row ?? complete;
           return { type: "Applied" };
         case "submit_signed_funding_tx":
@@ -85,12 +98,18 @@ async function withChannel(baseURL, run, wallet) {
         default: throw new Error("Unexpected RPC");
       }
     };
-    // Reloading clears the page mocks, so re-install only the synthetic chain
-    // reader and the precise response loss we want for each step.
-    const install = lose => page.evaluate(async ({ inputs, proposal, lose, wallet }) => {
+    await run({ page, approval, install: lose => installChain(page, lose), restore, restart,
+      counts: () => ({ opens, signatures, submissions, closes }), goOnline: () => { online = true; },
+      submitted: () => submitted });
+  }, null, setup);
+
+  // Reloading clears the page mocks, so re-install only the synthetic chain
+  // reader and the precise response loss we want for each step.
+  function installChain(page, lose) {
+    return page.evaluate(async ({ inputs, proposal, lose, wallet, fundingHash }) => {
       const { PUDGE, sha256 } = await import("/src/hosted/profile.ts");
       const send = window.fetch.bind(window);
-      window.point = () => client.channel.checkpoint;
+      window.point = () => window.client?.channel.checkpoint;
       window.digest = sha256;
       window.fault = fn => Promise.resolve().then(fn).then(() => "released", e => e.reason);
       window.monitor = async p => ({ operation: p.operation, binding: p.binding, protected_until: Date.now() + 60_000 });
@@ -99,7 +118,7 @@ async function withChannel(baseURL, run, wallet) {
       window.fetch = async (url, init) => {
         if (url === "https://chain.invalid") {
           const { id, method, params } = JSON.parse(init.body);
-          const hash = point().binding?.funding_tx_hash;
+          const hash = point()?.binding?.funding_tx_hash ?? fundingHash;
           const block = "0x" + "77".repeat(32);
           let result;
           if (method === "get_block_hash") result = params[0] === "0x0" ? window.genesis ?? PUDGE : block;
@@ -114,13 +133,13 @@ async function withChannel(baseURL, run, wallet) {
               { status: "live", cell: { output: { type: wallet.types[i] } } };
           }
           else if (method === "get_cells") result = {
-            objects: inputs.slice(0, 2).map(cell =>
+            objects: inputs.slice(0, window.lowCapacity ? 1 : 2).map(cell =>
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
           else if (method === "get_transaction") result = window.mined ? {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
-          } : null;
+          } : window.inPool ? { transaction: { ...signed, hash }, tx_status: { status: "pending" } } : null;
           else if (method === "get_transactions") result = { objects: [] };
           else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
           else if (method === "get_live_cell") {
@@ -132,6 +151,7 @@ async function withChannel(baseURL, run, wallet) {
           } else throw new Error("Unexpected chain query");
           return Response.json({ id, jsonrpc: "2.0", result });
         }
+        if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
         const response = await send(url, init);
         const { method } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
@@ -141,12 +161,14 @@ async function withChannel(baseURL, run, wallet) {
         }
         return response;
       };
-    }, { inputs, proposal, lose, wallet });
+    }, { inputs, proposal, lose, wallet, fundingHash: complete.channel_outpoint.slice(0, -8) });
+  }
+}
 
-    await run({ page, approval, install, restore, restart,
-      counts: () => ({ opens, signatures, submissions, closes }), goOnline: () => { online = true; },
-      submitted: () => submitted });
-  }, null, setup);
+for (const method of ["popup", "redirect"]) {
+  test("hosted setup with JoyID " + method + " reaches readiness after a lost submission", async ({ baseURL }) => {
+    await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
+  });
 }
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {
@@ -187,10 +209,18 @@ test("one opening and one funding survive lost replies, provider restart and bro
         Date.now = () => now() + 110_000;
         const c = client.channel;
         const before = c.checkpoint;
+        const pending = c.renewalPending;
         const after = await c.renewOpening(before, c.intent.expires);
-        return { before, after, expires: c.intent.expires };
+        const repeated = await c.renewOpening(after, c.intent.expires);
+        return { before, after, repeated, pending, accepted: !c.renewalPending, expires: c.intent.expires };
       });
-      expect(renewed.before).toEqual(renewed.after);
+      expect(renewed).toMatchObject({ pending: true, accepted: true });
+      expect(renewed.after).toEqual({ ...renewed.before, revision: renewed.before.revision + 1 });
+      expect(renewed.repeated).toEqual(renewed.after);
+      expect(await page.evaluate(async stale => {
+        try { await client.channel.reviewFunding(stale); return "accepted"; }
+        catch (error) { return error.reason; }
+      }, renewed.before)).toBe("SignerConflict");
       expect(renewed.expires).toBe(result.expires);
       expect(renewed.after.binding).toEqual(result.bound.binding);
       expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });

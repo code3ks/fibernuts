@@ -402,6 +402,19 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     assert!(act(&dispatch.private, record).await.is_err());
     let view = node_view(&dispatch.private, &row, true);
     let absent = json!({"type":"absent","inputs":inputs(proposal)});
+    let poll = |node| reconcile(&absent, node, false);
+    let held = act(&dispatch.private, poll(&Value::Null)).await.unwrap();
+    assert!(output(&held)["value"].is_null());
+    let verified = act(&dispatch.private, poll(&view)).await.unwrap();
+    assert_eq!(output(&verified)["value"], json!({"can_submit":true}));
+    let mut unprotected = view.clone();
+    unprotected["protection"] = Value::Null;
+    let paused = act(&dispatch.private, poll(&unprotected)).await.unwrap();
+    assert!(output(&paused)["value"].is_null());
+    assert_eq!(
+        checkpoint(&paused.private)["problem"]["reason"],
+        "ProtectionUnavailable"
+    );
     let send = reconcile(&absent, &view, true);
     let first = next(&dispatch.private, send.clone(), "FundingDispatchRecorded").await;
     let retry = next(&first.private, send, "FundingDispatchRecorded").await;

@@ -7,7 +7,7 @@ import { ChainReader, matches, script, type Cell } from "./chain";
 import type { ChannelConfig, Checkpoint, HostedChannel } from "./channel";
 import { account, checkProfile, JOYID, joyIdDependencies, signedFunding, signingRequest, testnet, walletResult,
   type Account } from "./joyid-transaction";
-import { check, hex, randomId, RUSD, sha256 } from "./profile";
+import { check, hex, randomId, RUSD, sha256, type HostedProfile } from "./profile";
 
 export class JoyIdError extends Error {
   constructor(readonly reason: "ProviderDisconnected" | "SignatureRejected" | "WalletTimeout" | "InvalidWalletResponse") {
@@ -116,9 +116,13 @@ export class JoyIdWallet {
     check(identity.keyType === "main_key" && "0x" + identity.publicKey === this.#owner.publicKey);
   }
 
-  async discover(channel: HostedChannel, amount: string, signal = new AbortController().signal) {
+  async verifyProfile(profile: HostedProfile, signal?: AbortSignal) {
     await this.#connected();
-    const config = await checkProfile(this.#owner, channel.profile, signal);
+    return checkProfile(this.#owner, profile, signal);
+  }
+
+  async discover(channel: HostedChannel, amount: string, signal = new AbortController().signal) {
+    const config = await this.verifyProfile(channel.profile, signal);
     const cells = await new ChainReader(config, signal).fundingCells(script(this.lock));
     return fundingPlan(cells, amount, config.policy);
   }
@@ -139,8 +143,7 @@ export class JoyIdWallet {
     const session = channel.session;
     check(point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature", "SignerConflict");
     const profile = channel.profile;
-    await this.#connected();
-    await checkProfile(this.#owner, profile);
+    await this.verifyProfile(profile);
     const review = await channel.reviewFunding(point);
     check(review.intent.expires > Date.now(), "ReapprovalRequired");
     const ticket = randomId();
@@ -164,8 +167,7 @@ export class JoyIdWallet {
         check(expires > Date.now(), "ReapprovalRequired");
       };
       current();
-      await this.#connected();
-      await checkProfile(this.#owner, channel.profile);
+      await this.verifyProfile(channel.profile);
       current();
       const { proposal, inputs, continuation } = await channel.walletRequest(review.point, true);
       const point = channel.checkpoint!;

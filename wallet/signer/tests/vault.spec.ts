@@ -42,6 +42,41 @@ test("seals the SDK identity and enforces one device writer across tabs", async 
   expect(await other.evaluate(restore, "00".repeat(32))).toBe("SignerConflict");
 });
 
+test("two tabs that loaded different profiles cannot strand the first device", async ({ page, context }) => {
+  const second = await context.newPage();
+  for (const tab of [page, second]) {
+    await tab.goto("/signer/tests/browser.html");
+    await tab.evaluate(setup);
+  }
+  const load = async (origin: string) => {
+    const { Vault, profile } = window as unknown as Fixture;
+    const selected = { ...profile, origin };
+    Object.assign(window, { profile: selected });
+    return Vault.profileId(selected);
+  };
+  const create = async () => {
+    const { Vault, profile } = window as unknown as Fixture;
+    try {
+      const { vault } = await Vault.open(profile);
+      vault.close();
+      return vault.device.id;
+    } catch (error) { return (error as Error).message; }
+  };
+  expect(await page.evaluate(load, "https://first.invalid")).toBeNull();
+  expect(await second.evaluate(load, "https://second.invalid")).toBeNull();
+  const id = await page.evaluate(create);
+  expect(id).toMatch(/^[0-9a-f]{64}$/);
+  expect(await second.evaluate(create)).toBe("SignerConflict");
+  await page.reload();
+  await page.evaluate(setup);
+  expect(await page.evaluate(load, "https://first.invalid")).toBe(id);
+  await page.evaluate(async id => {
+    const { Vault, profile } = window as unknown as Fixture;
+    const { vault } = await Vault.open(profile, id);
+    vault.close();
+  }, id);
+});
+
 test("creating a profile returns its restore ID without another fallible read after commit", async ({ page }) => {
   await page.goto("/signer/tests/browser.html");
   await page.evaluate(setup);

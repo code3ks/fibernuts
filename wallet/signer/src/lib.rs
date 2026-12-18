@@ -224,6 +224,8 @@ fn info(state: &State, session: &HostedSession<Transaction>) -> Value {
         "registering": state.attempt.is_some(),
         "pending": state.opening,
         "channelIntent": state.channel.as_ref().map(channel::Journal::authorized_terms),
+        "openingAttempted": state.channel.as_ref().is_some_and(channel::Journal::recovering_proposal),
+        "renewalPending": state.channel.as_ref().is_some_and(|record|record.renewal_pending),
         "checkpoint": state.channel.as_ref().map(|record| &record.point),
         "channels": inventory::active(state).map(|id| format!("0x{id}")).collect::<Vec<_>>(),
         "unresolved": session.state().bindings.keys().any(|id| {

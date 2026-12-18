@@ -127,6 +127,8 @@ pub(super) struct Journal {
     terms: Opening,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewed_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) renewal_pending: bool,
     policy: Policy,
     attempted: bool,
     request: Option<Box<fiber_json_types::OpenChannelWithExternalFundingParams>>,
@@ -222,6 +224,7 @@ impl Journal {
     ) -> Result<()> {
         let p = &self.point;
         if p.version != 1
+            || (self.renewal_pending && (self.renewed_until.is_none() || p.binding.is_none()))
             || self
                 .renewed_until
                 .is_some_and(|end| end <= self.terms.expires || end > MAX_REVISION)
@@ -347,6 +350,9 @@ pub(super) enum Action {
     Renew {
         expires: u64,
     },
+    RenewalAccepted {
+        expires: u64,
+    },
     Decline,
     Open,
     Bind {
@@ -450,6 +456,7 @@ pub(super) async fn apply(
             point,
             terms,
             renewed_until: None,
+            renewal_pending: false,
             policy: *policy,
             attempted: false,
             request: None,
@@ -516,6 +523,7 @@ pub(super) async fn apply(
                     return Err(CONFLICT);
                 }
                 record.renewed_until = Some(expires);
+                record.renewal_pending = record.point.binding.is_some();
                 record.point.bump()?;
             }
             match record.point.binding {
@@ -524,6 +532,13 @@ pub(super) async fn apply(
                 }
                 None => Value::Null,
             }
+        }
+        Action::RenewalAccepted { expires } if record.renewed_until == Some(expires) => {
+            if record.renewal_pending {
+                record.point.bump()?;
+                record.renewal_pending = false;
+            }
+            Value::Null
         }
         Action::Decline if stage == FundingReview && !record.attempted => {
             session
@@ -572,7 +587,9 @@ pub(super) async fn apply(
         Action::ReviewFunding if stage >= ProposalVerified => {
             let proposal = record.proposal.as_ref().ok_or(CONFLICT)?;
             let costs = funding::verify_inputs(&record.policy, proposal, &record.inputs)?;
+            let bound = record.bound(state)?;
             json!({"intent": record.authorized_terms(), "costs": costs, "binding": record.point.binding,
+                "review_started":bound.unresolved(), "commitments_signed":bound.both_signed(),
                 "inputs":record.inputs, "transaction":proposal.unsigned_funding_tx})
         }
         Action::Wallet { node, chain, fresh }

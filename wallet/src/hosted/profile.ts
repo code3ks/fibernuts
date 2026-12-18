@@ -33,6 +33,8 @@ export interface PublicIdentity {
   unresolved: boolean;
   checkpoint?: Checkpoint | null;
   channelIntent?: OpeningIntent | null;
+  openingAttempted?: boolean;
+  renewalPending?: boolean;
 }
 
 export interface Approval {
@@ -105,11 +107,16 @@ export function bindProfile(input: HostedProfile): Readonly<HostedProfile> {
   check(url.protocol === "https:" && url.origin === p.origin && /^0[23][0-9a-f]{64}$/.test(p.node));
   check(p.chain === PUDGE && p.mint === PUBLIC_RUSD_MINT && p.unit === "rusd");
   if (p.funding !== undefined) {
-    fields(p.funding, ["rpc", "policy"]);
-    const { rpc, policy } = p.funding;
+    fields(p.funding, p.funding?.monitor === undefined ? ["rpc", "policy"] : ["rpc", "policy", "monitor"]);
+    const { rpc, policy, monitor } = p.funding;
     let chain: URL;
     try { chain = new URL(rpc); } catch { throw new SignerError("ScopeMismatch"); }
     check(chain.protocol === "https:" && chain.origin === rpc && rpc !== p.origin && rpc !== p.mint);
+    if (monitor !== undefined) {
+      let url: URL;
+      try { url = new URL(monitor); } catch { throw new SignerError("ScopeMismatch"); }
+      check(url.protocol === "https:" && url.origin === monitor && ![p.origin, p.mint, rpc].includes(monitor));
+    }
     fields(policy, ["peer", "funding_lock", "commitment_lock", "wallet_deps", "funding_deps",
       "commitment_cell_deps", "epoch_duration_ms", "minimum_shutdown_fee", "commitment_delay_epoch",
       "commitment_fee_rate", "funding_fee_rate", "max_fee", "max_reserve", "max_close_fee",

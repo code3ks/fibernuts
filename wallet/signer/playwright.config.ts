@@ -1,4 +1,6 @@
 import { defineConfig } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 
 const port = Number(process.env.SIGNER_TEST_PORT ?? 15180);
 export default defineConfig({
@@ -14,6 +16,10 @@ export default defineConfig({
     video: "off",
   },
   webServer: {
+    env: {
+      ...parseEnv(readFileSync(new URL("../.env.example", import.meta.url), "utf8")),
+      VITE_SUSD_MINT_URL: "https://susd.fibernuts.xyz",
+    },
     command: "npm --prefix .. run dev -- --host 127.0.0.1 --strictPort --port " + port,
     url: "http://127.0.0.1:" + port,
     reuseExistingServer: false,
