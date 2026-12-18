@@ -4,7 +4,7 @@ import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-s
 
 export const channelMethods = new Set([
   "open_channel_with_external_funding", "renew_opening", "create_watch_channel", "submit_channel_signature",
-  "submit_signed_funding_tx", "channel_online", "shutdown_channel",
+  "submit_signed_funding_tx", "channel_online", "shutdown_channel", "submit_watchtower_signature",
 ]);
 
 const rusd = { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args };
@@ -76,6 +76,29 @@ function checkFunding(req, proposal) {
     Array.isArray(signed.witnesses) && witness !== blankSignature &&
     ["0x", blankSignature, undefined].includes(original.witnesses[0]) &&
     equal(signed, { ...original, witnesses: [witness, ...original.witnesses.slice(1)] }));
+}
+
+// Only an existing RUSD balance may cover this withdrawal. Preserve every
+// template field except the placeholder payout lock and its bounded fee.
+function checkPayout(req, current, shutdown) {
+  fields(req, "channel_id request_id signature signed_transaction");
+  requireThat(channel(req.request_id) && typeof req.signature === "string" &&
+    /^0x[0-9a-f]{128}0[0-3]$/.test(req.signature));
+  const pending = current?.status;
+  requireThat(current?.channel_id === req.channel_id && pending?.type === "ExternalFundingRequired" &&
+    pending.request_id === req.request_id && rate(pending.expires_at_ms) &&
+    Date.now() < Number(pending.expires_at_ms) && pending.required_expiry_since == null &&
+    equal(pending.content?.key_purpose, { type: "Settlement" }), 409);
+  const template = pending.content.transaction;
+  const outputs = template?.outputs;
+  requireThat(Array.isArray(outputs) && [1, 2].includes(outputs.length) && template.inputs?.length === 1 &&
+    template.witnesses?.length === 1 && template.outputs_data?.length === outputs.length, 409);
+  const last = outputs.at(-1);
+  const capacity = req.signed_transaction?.outputs?.[outputs.length - 1]?.capacity;
+  requireThat(equal(last?.type, rusd) && rate(last.capacity) && rate(capacity));
+  const fee = BigInt(last.capacity) - BigInt(capacity);
+  requireThat(fee > 0n && fee <= 1_000_000n && equal(req.signed_transaction, { ...template,
+    outputs: [...outputs.slice(0, -1), { ...last, lock: shutdown, capacity }] }));
 }
 
 // RC2 may retain a failed opening only in the pending index after actor cleanup.
@@ -263,6 +286,17 @@ export function channelLedger(db, approval) {
           equal(pending.settlement.tlcs, []), 409);
       }
       kind += pending.transition;
+    } else if (method === "submit_watchtower_signature") {
+      const rows = (await rpc("list_channels", { include_closed: true })).channels.filter(c => c.channel_id === saved.channel);
+      const row = rows[0];
+      requireThat(rows.length === 1 && row.state?.state_name === "Closed" &&
+        /^UNCOOPERATIVE_(LOCAL|REMOTE)\|WAITING_ONCHAIN_SETTLEMENT$/.test(row.state.state_flags) &&
+        channel(row.shutdown_transaction_hash) && equal(row.funding_udt_type_script, rusd) &&
+        equal(row.pending_tlcs, []) && row.offered_tlc_balance === "0x0" && row.received_tlc_balance === "0x0", 409);
+      const current = await rpc("get_watchtower_signing_status", { channel_id: saved.channel });
+      checkPayout(req, current, JSON.parse(saved.shutdown));
+      kind += req.request_id;
+      closing = true;
     } else if (funding) {
       requireThat(channel(params.funding_tx_hash));
       checkFunding(req, proposal);

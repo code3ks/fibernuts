@@ -226,7 +226,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
     await press(page, /Fiber channel setup/);
     await expect(page.getByText(/device or channel records disagree/)).toBeVisible();
     await expect(btn(page, "Create device signer")).toHaveCount(0);
-    expect(counts()).toEqual({ opens: 1, signatures: 2, submissions: 1, closes: 0 });
+    expect(counts()).toEqual({ opens: 1, signatures: 2, submissions: 1, closes: 0, closingPolls: 0 });
     expect(provider.prompts).toBe(2);
   }, provider.wallet, enroll, payments);
 }

@@ -302,6 +302,30 @@ export class ChainReader {
     return { genesis, observation };
   }
 
+  // Locate the commitment from the enrolled funding outpoint. An LSP
+  // template alone cannot select an input or establish its relative age.
+  async payout(binding: Binding) {
+    const genesis = await this.anchorTip();
+    const tip = this.anchors.values().next().value;
+    hash(tip);
+    const view = await this.observe(binding, []);
+    check(view.type === "confirmed" && view.spend && !view.live && view.settlements.length <= 1, "ChainConflict");
+    const parent = view.settlements[0] ?? view.spend;
+    const epoch = async (block: string, number: number) => {
+      const header = await this.rpc<{ hash: string; number: string; epoch: string }>("get_header", block);
+      check(header?.hash === block && quantity(header.number) === number, "ChainConflict");
+      return quantity(header.epoch);
+    };
+    const [live, mined_epoch, tip_epoch, time] = await Promise.all([
+      this.live({ tx_hash: parent.hash, index: "0x0" }, true),
+      epoch(parent.block_hash, this.tip - parent.confirmations + 1),
+      epoch(tip, this.tip), this.rpc("get_block_median_time", tip),
+    ]);
+    check(live && quantity(time) > 0, "ChainConflict");
+    await this.verifyAnchors();
+    return { genesis, spend: view.spend, child: view.settlements[0] ?? null, live, mined_epoch, tip_epoch, median: quantity(time) };
+  }
+
   async payment(binding: Binding) {
     const genesis = await this.anchorTip();
     const block = this.anchors.values().next().value;

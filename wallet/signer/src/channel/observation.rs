@@ -283,15 +283,15 @@ enum Observation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Mined {
-    hash: Hash256,
-    transaction: FundingTx,
+pub(super) struct Mined {
+    pub(super) hash: Hash256,
+    pub(super) transaction: FundingTx,
     block_hash: Hash256,
-    confirmations: u64,
+    pub(super) confirmations: u64,
 }
 
 impl Mined {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.hash != funding::hash(&self.transaction)
             || self.block_hash.0 == [0; 32]
             || self.confirmations == 0
@@ -353,6 +353,43 @@ impl Journal {
             })
             .map(|r| Hash256(r.reference.tx_hash.into()))
             .ok_or(PENDING)
+    }
+
+    pub(super) async fn published(
+        &self,
+        session: &HostedSession<Transaction>,
+        spend: &Mined,
+    ) -> Result<fiber_lsp_sdk::RecoveryRecord> {
+        spend.check()?;
+        let signer = session
+            .channel_signer(self.binding()?.channel_id.into())
+            .await
+            .map_err(|_| CONFLICT)?;
+        // RC2 resolves cell dependencies again at broadcast. Check the actual
+        // mined hash above, then compare the signed message as FundingLock does.
+        let message = fiber_types::compute_tx_message(&spend.transaction.clone().into());
+        let record = signer
+            .recovery_records()
+            .await
+            .map_err(|_| CONFLICT)?
+            .into_iter()
+            .rev()
+            .find(|r| fiber_types::compute_tx_message(&r.transaction) == message)
+            .ok_or(CONFLICT)?;
+        if self
+            .commitment(session, record.reference.for_remote)
+            .await?
+            != record.reference.tx_hash.into()
+            || signer
+                .revocation_records()
+                .await
+                .map_err(|_| CONFLICT)?
+                .iter()
+                .any(|rev| rev.context.revoked == record.reference)
+        {
+            return Err(CONFLICT);
+        }
+        Ok(record)
     }
 
     pub(super) async fn check_exit(
@@ -727,7 +764,7 @@ impl Journal {
             return Err(CONFLICT);
         }
         let remote = flags.0 == CloseFlags::UNCOOPERATIVE_REMOTE;
-        if spend.hash != self.commitment(session, remote).await? {
+        if self.published(session, spend).await?.reference.for_remote != remote {
             return Err(CONFLICT);
         }
         let mut parents = HashMap::new();
@@ -808,13 +845,32 @@ impl Journal {
                 }
             }
         }
+        let mut required = ctx
+            .local_reserved_ckb_amount
+            .saturating_sub(self.policy.max_close_fee);
+        if let Some((_, signed)) = &self.payout_signature {
+            let approved = &signed.signed_transaction;
+            if !settlements
+                .iter()
+                .any(|tx| tx.hash == funding::hash(approved))
+            {
+                return Ok(false);
+            }
+            // RC2 leaves exactly the occupied capacity for the last party,
+            // which can be less than its opening reserve. Only the exact
+            // authorized withdrawal of that mined residual can use this floor.
+            if let ([input], [output]) = (&approved.inputs[..], &approved.outputs[..]) {
+                if input.since.value() != 0 || output.lock != self.policy.shutdown {
+                    return Err(CONFLICT);
+                }
+                required = output.capacity.value();
+            }
+        }
         Ok(pending.is_empty()
             && paid == row.local_balance
-            && capacity.checked_sub(sponsored).is_some_and(|net| {
-                net >= ctx
-                    .local_reserved_ckb_amount
-                    .saturating_sub(self.policy.max_close_fee)
-            }))
+            && capacity
+                .checked_sub(sponsored)
+                .is_some_and(|net| net >= required))
     }
 
     pub(super) async fn closing_status(

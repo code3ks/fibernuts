@@ -1,6 +1,7 @@
 //! Synthetic CKB cells and provider observations. Every step reopens the prior snapshot.
 use super::*;
 mod payment;
+mod payout;
 use ckb_types::prelude::*;
 use fiber_json_types::{ChannelState, CloseFlags, SigningCommitmentFlags};
 
@@ -37,10 +38,10 @@ fn checkpoint(private: &[u8]) -> Value {
 }
 
 async fn act(private: &[u8], action: Value) -> Result<Transition> {
-    apply(
+    Box::pin(apply(
         private,
         json!({"type":"channel","expected":checkpoint(private),"action":action}),
-    )
+    ))
     .await
 }
 
@@ -521,6 +522,13 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     assert_eq!(checkpoint(&ready.private), checkpoint(&again.private));
     if std::env::var_os("FIBERNUTS_SYNTHETIC_SIGNER_SOCKET").is_none() {
         payment::roundtrip(&ready.private, row.clone(), &observation).await;
+        Box::pin(payout::withdraw(
+            &ready.private,
+            &row,
+            &observation,
+            commitment,
+        ))
+        .await;
     }
     close_and_abort(
         &dispatch.private,

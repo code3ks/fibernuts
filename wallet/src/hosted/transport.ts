@@ -3,7 +3,7 @@ import type { Vault } from "./vault";
 
 type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
   | "send_payment" | "get_payment" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
-  | "get_watchtower_signing_status" | "reserve_opening"
+  | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
 const MAX_RESPONSE = 256 * 1024;
@@ -96,7 +96,7 @@ export class Transport {
       };
       fresh();
       // The signer and pending cursor writes may outlive a protection lease.
-      if (signedPayment || method === "submit_signed_funding_tx") {
+      if (signedPayment || method === "submit_signed_funding_tx" || method === "submit_watchtower_signature") {
         check(Number.isSafeInteger(protectedUntil), "ProtectionUnavailable");
       }
       const response = await fetch(profile.origin + "/v1/tenant", {

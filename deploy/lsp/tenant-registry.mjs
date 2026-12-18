@@ -59,7 +59,8 @@ function authenticate(body, token, approval, key, now, channels, payments) {
     Number.isSafeInteger(p.issued) && p.issued <= now + 5000 && Number.isSafeInteger(p.expires) && now < p.expires &&
     (p.expires === p.issued + 30_000 || (p.expires > p.issued && p.expires < p.issued + 30_000 &&
       ((payments && paymentMethods.has(p.method)) || (channels &&
-        ["submit_signed_funding_tx", "shutdown_channel", "submit_channel_signature"].includes(p.method))))));
+        ["submit_signed_funding_tx", "shutdown_channel", "submit_channel_signature",
+          "submit_watchtower_signature"].includes(p.method))))));
   const anonymous = p.method === "register" || p.method === "head";
   requireThat(anonymous ? token === null && p.bearer === null :
     bearer(token) && p.bearer === digest(token), 401);

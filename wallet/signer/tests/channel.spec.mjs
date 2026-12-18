@@ -55,7 +55,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       ? enrollDevice(page, { origin, node, policy: setup.policy, lock: setup.lock }, installChain)
       : seed(page, pending, node, config(policy), origin) };
   await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
-    let opens = 0, signatures = 0, submissions = 0, closes = 0;
+    let opens = 0, signatures = 0, submissions = 0, closes = 0, closingPolls = 0;
     let row, online = false, submitted, opening;
     const idle = { channel_id, status: { type: "NoSignatureRequired" } };
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
@@ -78,7 +78,9 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
         case "create_watch_channel":
           if ("local_settlement_key" in args) throw new Error("Unexpected secret");
           return null;
-        case "get_channel_signing_status": return vectors[signatures]?.status ?? idle;
+        case "get_channel_signing_status":
+          if (closes) closingPolls++;
+          return vectors[signatures]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
           if (enrollDevice) {
@@ -101,7 +103,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       }
     };
     await run({ page, approval, install: lose => installChain(page, lose), restore, restart,
-      counts: () => ({ opens, signatures, submissions, closes }), goOnline: () => { online = true; },
+      counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
 
@@ -350,6 +352,7 @@ test("one opening and one funding survive lost replies, provider restart and bro
       problem: { status: "Recoverable", reason: "UnknownOutcome" } });
     expect(recovered).toEqual({ ...ready, revision: ready.revision + 2 });
     expect(closing.stage).toBe("Closing");
+    expect(counts().closingPolls).toBeGreaterThan(1);
     expect(counts()).toMatchObject({ opens: 1, submissions: 1, closes: 1 });
     const states = [lost.point, ...verified, submitted.recorded, submitted.point, offline, ready, closing];
     expect(states.every(p => validate(p) && p.operation === lost.point.operation && p.tenant === approval.tenant &&

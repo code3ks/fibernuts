@@ -228,12 +228,30 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    and the entire approved transaction before answering. If interrupted, reconcile
    and use `channel.continueClose(checkpoint, monitor)` for the original approval.
    An RPC acknowledgement or Fiber's waiting flag cannot establish payout.
-   Keep monitoring the original
-   funding outpoint and any residual commitment until settlements are confirmed.
+   Keep monitoring the original funding outpoint and any residual commitment
+   until settlements are confirmed.
    A cooperative close needs both agreed payouts. A force close needs the matching
    commitment and net wallet payout after deducting any CKB supplied for settlement.
    Missing source transactions keep the close pending. If reconciliation changes the
    checkpoint, review it again before approving a close.
+6. If a peer publishes its commitment, reconcile the original channel. When
+   the watchtower requests a final balance withdrawal, use
+   `channel.reviewPayout(checkpoint, feeRate, cellDeps)` with the reviewed
+   CommitmentLock, authentication and RUSD dependencies. The chain RPC must
+   support `get_header`, block median time and pool-aware live cells. The signer
+   checks the published commitment, exact epoch delay or confirmed residual,
+   destination, RUSD amount and fee. It only supports settled balances with
+   no outstanding TLCs. The payout itself covers the fee. No extra wallet
+   inputs are accepted. The last party can recover less CKB than its original
+   reserve because the first withdrawal leaves only the residual cell's
+   occupied capacity.
+
+   Approve that transaction with `channel.submitPayout(checkpoint, review)`.
+   After interruption, check the chain and current request before resuming.
+   An identical outstanding request reuses the saved response. A spent input,
+   changed request, expired deadline or watchtower backoff requires another
+   observation. Keep the device and ledger until the confirmed withdrawal and
+   the terminal channel state agree.
 
 ## Private RUSD payments
 

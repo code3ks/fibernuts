@@ -369,10 +369,13 @@ test("channel opt-in binds exact attempts and scopes status without exposing ope
     unsigned_funding_tx: { witnesses: ["0x", "0xaa"] } };
   let rows = [], pending = [];
   const nextId = "0x" + hash();
+  let tower = { type: "NoSignatureRequired" };
   const opening = Promise.withResolvers();
   const funding = Promise.withResolvers();
   const { reserve, message, send, calls, token, approval, restart, path } = fixture(t, (method, params) => {
     if (method === "list_channels") return { channels: params.only_pending ? pending : rows };
+    if (method === "get_watchtower_signing_status") return { channel_id, status: tower };
+    if (method === "submit_watchtower_signature") return { type: "Applied" };
     if (method === "lsp_list_tenants") return { tenants: [{ tenant_id: hash() }, {
       tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: script, online: true }],
@@ -461,7 +464,31 @@ test("channel opt-in binds exact attempts and scopes status without exposing ope
     funding_udt_type_script: script, shutdown_transaction_hash: "0x" + hash(),
     state: { state_name: "Closed", state_flags: "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT" } }];
   await assert.rejects(open(replacement), denied(409));
+  const template = { inputs: [{ since: "0x0" }], outputs: [{ type: script, lock: {}, capacity: "0x100000000" }],
+    outputs_data: ["0x" + "00".repeat(16)], witnesses: ["0xaa"] };
+  const signed = { ...template, outputs: [{ type: script, lock, capacity: "0xfffffffe" }] };
+  const request_id = "0x" + hash();
+  const signature = "0x" + hash() + hash() + "01";
+  const withdraw = (tx = signed, extra = {}) => act("submit_watchtower_signature",
+    { signature, request_id, signed_transaction: tx, ...extra });
+  await assert.rejects(withdraw(), denied(409));
+  tower = { type: "ExternalFundingRequired", request_id, expires_at_ms: "0x" + (Date.now() + 15000).toString(16),
+    content: { key_purpose: { type: "Settlement" }, transaction: template } };
+  await assert.rejects(withdraw(signed, { request_id: "0x" + hash() }), denied(409));
+  for (const change of [
+    { inputs: [...signed.inputs, {}] }, { witnesses: ["0xcc"] }, { outputs_data: ["0xff"] },
+    { outputs: [{ ...signed.outputs[0], capacity: "0x1" }] },
+    { outputs: [{ ...signed.outputs[0], lock: script }] },
+    { outputs: [{ ...signed.outputs[0], type: lock }] },
+  ]) await assert.rejects(withdraw({ ...signed, ...change }), denied(403));
+  assert.ok(!calls.includes("submit_watchtower_signature"));
+  await withdraw();
+  restart();
+  await assert.rejects(withdraw(signed, { signature: "0x" + hash() + hash() + "00" }), denied(409));
+  await withdraw();
+  assert.equal(calls.filter(m => m === "submit_watchtower_signature").length, 2);
   rows[0].state.state_flags = "UNCOOPERATIVE_LOCAL";
+  await assert.rejects(withdraw(), denied(409));
   const complete = rows[0];
   for (const mismatch of [{ local_balance: "0x1" }, { offered_tlc_balance: "0x1" },
     { channel_outpoint: "0x" + hash() + "00000000" }, { is_acceptor: true }]) {
@@ -474,7 +501,8 @@ test("channel opt-in binds exact attempts and scopes status without exposing ope
   try {
     const rows = [db.prepare("SELECT * FROM openings").all(), db.prepare("SELECT * FROM actions").all(),
       db.prepare("SELECT * FROM receipts").all()];
-    assert.ok(!JSON.stringify(rows).includes(witness) && !JSON.stringify(rows).includes(token));
+    assert.ok(!JSON.stringify(rows).includes(witness) && !JSON.stringify(rows).includes(token) &&
+      !JSON.stringify(rows).includes(signature));
   } finally { db.close(); }
 });
 

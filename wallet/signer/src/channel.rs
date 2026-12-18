@@ -3,6 +3,7 @@ mod closing;
 mod funding;
 mod observation;
 mod payment;
+mod payout;
 
 use super::{
     canonical_hex, decode_rpc, signing::BoundOpening, Opening, Result, State, Transaction,
@@ -144,6 +145,11 @@ pub(super) struct Journal {
     approved_close: Option<closing::CloseReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing_signature: Option<([u8; 32], fiber_json_types::SubmitChannelSignatureParams)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payout_signature: Option<(
+        [u8; 32],
+        Box<fiber_json_types::SubmitWatchtowerSignatureParams>,
+    )>,
     spend: Option<Hash256>,
     evidence: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +268,7 @@ impl Journal {
             || self.approved_close.is_some()
                 && self.close.as_ref().is_none_or(|c| c["force"] != false)
             || (self.closing_signature.is_some() && self.approved_close.is_none())
+            || (self.payout_signature.is_some() && self.spend.is_none())
             || (p.stage >= Closing && self.close.is_none() && self.spend.is_none())
             || (p.stage >= FundingSubmitted && self.evidence.is_none())
             || (!current && !p.terminal())
@@ -408,6 +415,11 @@ pub(super) enum Action {
         chain: Box<Chain>,
         node: Node,
     },
+    Payout {
+        tower: String,
+        chain: Box<payout::Evidence>,
+        intent: Box<payout::Intent>,
+    },
     Payment {
         command: Box<payment::Command>,
     },
@@ -491,6 +503,7 @@ pub(super) async fn apply(
             close_ack: false,
             approved_close: None,
             closing_signature: None,
+            payout_signature: None,
             spend: None,
             evidence: None,
             transfers: Vec::new(),
@@ -718,6 +731,13 @@ pub(super) async fn apply(
             let value = Box::pin(record.sign_close(state, session, node, now)).await?;
             record.point.bump()?;
             value
+        }
+        Action::Payout {
+            tower,
+            chain,
+            intent,
+        } if stage == Closing && !record.payment_pending() => {
+            Box::pin(record.payout(session, &tower, *chain, *intent, now)).await?
         }
         Action::Problem { reason } => {
             record.point.problem(reason)?;
