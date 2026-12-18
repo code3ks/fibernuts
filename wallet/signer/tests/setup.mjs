@@ -56,7 +56,7 @@ async function layouts(page, stage) {
   }
 }
 
-export async function exerciseSetup(baseURL, provider, withChannel, method) {
+export async function exerciseSetup(baseURL, provider, withChannel, method, closeWhileRecovering = false) {
   const payments = method === "popup" ? simulatedPayments(provider.wallet) : undefined;
   let covered = false, changedMonitor = false, invalidProfile = "asset";
   const enroll = async (page, settings, install) => {
@@ -122,7 +122,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
     return approval;
   };
 
-  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted }) => {
+  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose }) => {
     await page.evaluate(() => { window.unreachable = true; });
     await press(page, "Register device");
     await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
@@ -211,16 +211,17 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
     await title(page, "Channel ready");
     await layouts(page, "ready");
     if (payments) await payments.run({ page, press, layouts, install, submitted, restart,
+      close: closeWhileRecovering ? observeClose : undefined,
       coverage: value => { covered = value; } });
     await page.context().setOffline(true);
     await expect(page.getByText("You’re offline")).toBeVisible();
-    await title(page, "Check channel readiness");
-    await expect(btn(page, "Check status")).toBeDisabled();
+    await title(page, closeWhileRecovering ? "Channel closed" : "Check channel readiness");
+    await expect(btn(page, closeWhileRecovering ? "Start another setup" : "Check status")).toBeDisabled();
     await layouts(page, "offline");
     await page.context().setOffline(false);
     await page.reload();
     await press(page, /Fiber channel setup/);
-    await title(page, "Check channel readiness");
+    await title(page, closeWhileRecovering ? "Channel closed" : "Check channel readiness");
     changedMonitor = true;
     await page.reload();
     await press(page, /Fiber channel setup/);

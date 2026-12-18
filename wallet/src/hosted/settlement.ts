@@ -54,7 +54,9 @@ function mintState(quote: MintQuote) {
 function receipt(channel: HostedChannel, payment: PaymentView): Receipt {
   const point = channel.checkpoint;
   const { origin, node, chain } = channel.profile;
-  check(point?.binding && point.stage === "ChannelReady", "SignerConflict");
+  const closing = point?.stage === "Closing" || point?.stage === "Closed";
+  check(point?.binding && (point.stage === "ChannelReady" || (closing && (!payment.prepared || payment.balanced))),
+    "SignerConflict");
   return { profile: point.profile, tenant: point.tenant, origin, node, channel: point.binding.channel_id,
     chain, mintKey: payment.mintKey, routeFee: payment.fee };
 }
@@ -103,11 +105,18 @@ function validate(op: Transfer, channel: HostedChannel, payment: PaymentView) {
 }
 
 function stored(account: Account, channel: HostedChannel, payment: PaymentView): Transfer | undefined {
-  const matches = requireAccount(account, channel).operations.filter(op => op.id === payment.id);
+  const snapshot = requireAccount(account, channel);
+  const matches = snapshot.operations.filter(op => op.id === payment.id);
   if (!matches.length) return;
   check(matches.length === 1 && "hosted" in matches[0] && matches[0].hosted, "SignerConflict");
   const op = matches[0] as Transfer;
   validate(op, channel, payment);
+  if (op.kind === "cashout" && operationNeedsAttention(op)) {
+    const reserved = op.reservedProofs;
+    check(reserved?.length && (!account.wallet || account.wallet.recognizesProofKeysets(reserved)), "SignerConflict");
+    const all = [...snapshot.proofs, ...reserved];
+    check(new Set(all.map(p => p.secret)).size === all.length, "SignerConflict");
+  }
   return op;
 }
 
@@ -144,6 +153,11 @@ function checkSelection(proofs: Proof[], reserved: Proof[], keep: Proof[]) {
   check(available.size === 0, "SignerConflict");
 }
 
+// Signer calls serialize individually. Keep the same channel exclusive across
+// mint requests and the wallet commit, including calls from another view.
+const inFlight = new WeakSet<HostedChannel>();
+type Start = { amount: number; inbound: boolean };
+
 export class Settlement {
   constructor(readonly channel: HostedChannel, readonly mintKey: string, private readonly monitor: ProtectionMonitor,
     private readonly progress?: () => void) {}
@@ -154,7 +168,30 @@ export class Settlement {
     return payment;
   }
 
-  async review(account: Account, start?: { amount: number; inbound: boolean }): Promise<PaymentReview> {
+  async #exclusive<T>(run: () => Promise<T>) {
+    check(!inFlight.has(this.channel), "Busy");
+    inFlight.add(this.channel);
+    try { return await run(); }
+    finally { inFlight.delete(this.channel); }
+  }
+
+  review(account: Account, start?: Start) {
+    return this.#exclusive(() => this.#review(account, start));
+  }
+
+  discard(account: Account) {
+    return this.#exclusive(() => this.#discard(account));
+  }
+
+  confirm(account: Account, review: PaymentReview) {
+    return this.#exclusive(() => this.#confirm(account, review));
+  }
+
+  reconcile(account: Account) {
+    return this.#exclusive(() => this.#reconcile(account));
+  }
+
+  async #review(account: Account, start?: Start): Promise<PaymentReview> {
     const { channel } = this;
     const snapshot = requireAccount(account, channel);
     const wallet = connected(account);
@@ -225,7 +262,7 @@ export class Settlement {
     return { session, operation, keep, source: snapshot.proofs, reserved: false };
   }
 
-  async discard(account: Account) {
+  async #discard(account: Account) {
     const { channel } = this;
     const payment = this.#payment();
     const op = stored(account, channel, payment);
@@ -252,7 +289,7 @@ export class Settlement {
     });
   }
 
-  async confirm(account: Account, review: PaymentReview) {
+  async #confirm(account: Account, review: PaymentReview) {
     const { channel } = this;
     const wallet = connected(account);
     const payment = this.#payment();
@@ -260,7 +297,8 @@ export class Settlement {
     const scope = validate(op, channel, payment);
     const digest = await commitment(op, scope);
     const quote = quoteOf(op);
-    check(channel.session === review.session && !payment.prepared && !payment.finished && payment.status === "Review" &&
+    check(channel.checkpoint?.stage === "ChannelReady" && channel.session === review.session &&
+      !payment.prepared && !payment.finished && payment.status === "Review" &&
       digest === op.hosted.prepared && Math.min(payment.expires, quote.expires) > Date.now(), "SignerConflict");
     const current = requireAccount(account, channel);
     check(current.proofs === review.source, "SignerConflict");
@@ -284,10 +322,10 @@ export class Settlement {
         inputFee: op.cashuFee, keysetId: op.keysetId, outputData: op.outputData, reservedProofs: op.reservedProofs,
       }).catch(() => null);
     }
-    return this.reconcile(account, direct);
+    return this.#reconcile(account, direct);
   }
 
-  async reconcile(account: Account, direct?: Promise<MeltExecution | null>) {
+  async #reconcile(account: Account, direct?: Promise<MeltExecution | null>) {
     const { channel } = this;
     let payment = this.#payment();
     const op = stored(account, channel, payment);

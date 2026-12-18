@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { JsonRpcTransformers } from "@ckb-ccc/ccc/advanced";
 import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
@@ -102,7 +103,19 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
         default: throw new Error("Unexpected RPC");
       }
     };
-    await run({ page, approval, install: lose => installChain(page, lose), restore, restart,
+    const observeClose = async () => {
+      const payout = (lock, fee) => ({ capacity: "0x" + (18_100_000_000 - fee).toString(16), lock,
+        type: submitted.outputs[0].type });
+      const tx = { version: "0x0", header_deps: [], cell_deps: policy.funding_deps, witnesses: [],
+        inputs: [{ previous_output: { tx_hash: row.channel_outpoint.slice(0, -8), index: "0x0" }, since: "0x0" }],
+        outputs: [payout(policy.shutdown, 1000), payout(policy.peer, 0)],
+        outputs_data: [submitted.outputs_data[0], "0x" + "00".repeat(16)] };
+      const hash = JsonRpcTransformers.transactionTo(tx).hash();
+      row.state = { state_name: "Closed", state_flags: "COOPERATIVE" };
+      row.shutdown_transaction_hash = hash;
+      await page.evaluate(tx => { window.spent = true; window.payout = tx; }, { ...tx, hash });
+    };
+    await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
       counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
@@ -142,10 +155,14 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           };
           else if (method === "get_tip_block_number") result = "0x10";
           else if (method === "get_block_median_time") result = "0x" + (Date.now() - 5000).toString(16);
+          else if (method === "get_transaction" && params[0] === window.payout?.hash) result = {
+            transaction: window.payout, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
+          };
           else if (method === "get_transaction") result = window.mined ? {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
           } : window.inPool ? { transaction: { ...signed, hash }, tx_status: { status: "pending" } } : null;
-          else if (method === "get_transactions") result = { objects: [] };
+          else if (method === "get_transactions") result = { objects: window.payout
+            ? [{ io_type: "input", tx_hash: window.payout.hash }] : [] };
           else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
@@ -181,6 +198,10 @@ for (const method of ["popup", "redirect"]) {
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
   });
 }
+
+test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
+});
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {
   await withChannel(baseURL, async ({ page, approval, install, restore, restart, counts, goOnline }) => {

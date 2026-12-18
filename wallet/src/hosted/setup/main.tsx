@@ -91,8 +91,12 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
   const keyChanged = view.payment && view.payment.mintKey !== view.config?.mintNode;
-  const payments = view.config?.mintNode && !keyChanged && view.point?.stage === "ChannelReady";
   const activePayment = view.payment && !view.payment.finished;
+  const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
+  const payments = view.point?.stage === "ChannelReady" || (closing && !view.another &&
+    (activePayment || view.payment?.balanced));
+  const canObserve = action === "check" && (view.point?.stage === "Closing" ||
+    (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
 
   useEffect(() => {
     if (compatible && online && !view.config && !busy && !view.fault) void setup.run(view, "load");
@@ -132,11 +136,12 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
         {issue === "Unavailable" && !view.config ? "Ask the operator to check the private setup profile, then retry." : problems[issue]}
       </Notice>}
-      {keyChanged && view.point?.stage === "ChannelReady" &&
+      {keyChanged && payments &&
         <Notice tone="recoverable" title="Channel payments paused">
           Ask the operator to restore the original RUSD mint node in the private profile. Keep your browser data.
         </Notice>}
-      {payments && <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
+      {payments && view.config?.mintNode && !keyChanged &&
+        <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
         value={amount} onChange={setAmount} disabled={!!busy} hint="Use up to eight decimal places." />}
       {pending ? <details className="channel-receipt">
@@ -156,7 +161,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         {action === "register" && view.enrollment &&
           <Button variant="secondary" icon={Download} onClick={downloadEnrollment} disabled={!!busy}>Download public enrollment</Button>}
         {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {(!activePayment || action === "register") && button(action, !done)}
+        {(!activePayment || action === "register" || action === "load" || canObserve) &&
+          button(action, !done && !activePayment)}
         {action === "propose" && button("edit")}
         {action === "wallet" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}

@@ -73,6 +73,9 @@ export function nextAction(view: Progress, now: number): Action {
   const point = view.another && terminal(view.point) ? null : view.point;
   if (!view.config) return "load";
   if (view.fault === "StorageFailure" || view.fault === "Busy") return "load";
+  if (point?.stage === "Closed" && view.payment && !view.payment.finished) {
+    return needsAccess(view, now) ? "register" : "check";
+  }
   if (terminal(point)) return "another";
   if (view.pendingReturn) return "retryReturn";
   if (needsAccess(view, now)) return "register";

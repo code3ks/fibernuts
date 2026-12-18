@@ -22,7 +22,7 @@ function fixture(inbound = true) {
   const reserve = proof(4, "synthetic-reserve");
   const outputs = { keysetId: "synthetic", outputData: [{ data: "synthetic-blinded" }] };
   const wallet = {
-    mintUrl: mint, unit: "rusd", recognizesProofKeysets: () => true,
+    mintUrl: mint, unit: "rusd", recognizesProofKeysets: (_proofs: Proof[]) => true,
     withoutAutomaticRetries() { return this; },
     requestMint: vi.fn(async () => ({ ...quote, state: "UNPAID" })),
     prepareMint: vi.fn(async () => outputs),
@@ -153,6 +153,23 @@ describe("hosted settlement", () => {
     expect(payment.finished).toBe(true);
   });
 
+  it("rechecks reserved proof keysets and excludes spendable copies before resuming a cash-out", async () => {
+    const { account, channel, interrupt, service, wallet } = fixture();
+    channel.dispatchPayment.mockRejectedValueOnce(new Error("synthetic interruption"));
+    const { operation } = await interrupt();
+    const terms = await service().review(account);
+    wallet.recognizesProofKeysets = proofs => proofs.length === 0;
+    await expect(service().confirm(account, terms)).rejects.toThrow("SignerConflict");
+    wallet.recognizesProofKeysets = () => true;
+    if (operation.kind !== "cashout") throw new Error("Unexpected fixture");
+    account.snapshot().proofs.push(...operation.reservedProofs!);
+    await expect(service().review(account)).rejects.toThrow("SignerConflict");
+    await expect(service().discard(account)).rejects.toThrow("SignerConflict");
+    expect(channel.dispatchPayment).toHaveBeenCalledOnce();
+    expect(wallet.executeMelt).not.toHaveBeenCalled();
+    expect(wallet.checkMeltQuote).not.toHaveBeenCalled();
+  });
+
   it("can resume signing while CDK is still waiting for the same melt to finish", async () => {
     const { wallet, interrupt, account, channel, payment, service, melt } = fixture();
     let respond!: (value: typeof melt) => void;
@@ -244,6 +261,25 @@ describe("hosted settlement", () => {
     expect(wallet.completeMint.mock.calls[0]).toEqual(wallet.completeMint.mock.calls[1]);
   });
 
+  it("blocks an overlapping check while the mint is still issuing, even from a fresh service", async () => {
+    const { interrupt, account, wallet, payment, service } = fixture(false);
+    await interrupt();
+    Object.assign(payment, { status: "Success", balanced: true });
+    let reply!: (value: Proof[]) => void;
+    wallet.completeMint.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    const pending = service().reconcile(account);
+    await vi.waitFor(() => expect(wallet.completeMint).toHaveBeenCalledOnce());
+    try {
+      await expect(service().reconcile(account)).rejects.toThrow("Busy");
+    } finally {
+      reply([proof(2, "synthetic-issued")]);
+      await pending;
+    }
+    expect(wallet.completeMint).toHaveBeenCalledOnce();
+    expect(sumProofs(account.snapshot().proofs)).toBe(2);
+    expect(account.snapshot().operations[0].state).toBe("settled");
+  });
+
   it("keeps inputs reserved on cancellation until both balances, the quote and proof states agree", async () => {
     const { account, interrupt, service, payment, wallet, melt } = fixture();
     await interrupt();
@@ -273,5 +309,36 @@ describe("hosted settlement", () => {
     await expect(service().reconcile(account)).rejects.toThrow();
     expect(channel.advancePayment).toHaveBeenCalledTimes(1);
     expect(wallet.checkMintQuote).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["Closing", "Closed"])("can cancel a saved reservation in %s without permitting dispatch", async stage => {
+    const { account, channel, service, interrupt, wallet, melt } = fixture();
+    channel.dispatchPayment.mockRejectedValueOnce(new Error("synthetic interruption"));
+    await interrupt();
+    const review = await service().review(account);
+    channel.checkpoint.stage = stage;
+    await expect(service().confirm(account, review)).rejects.toThrow();
+    await expect(service().review(account)).rejects.toThrow();
+    await expect(service().discard(account)).rejects.toThrow("RecoveryRequired");
+    wallet.checkMeltQuote.mockResolvedValue(melt);
+    await service().discard(account);
+    expect(sumProofs(account.snapshot().proofs)).toBe(4);
+    expect(channel.dispatchPayment).toHaveBeenCalledOnce();
+    expect(wallet.executeMelt).not.toHaveBeenCalled();
+  });
+
+  it.each(["Closing", "Closed"])("can restore change for signed balances in %s only once", async stage => {
+    const { account, service, interrupt, payment, wallet, channel, melt } = fixture();
+    await interrupt();
+    Object.assign(payment, { status: "Paid", released: true, balanced: true });
+    channel.checkpoint.stage = stage;
+    wallet.checkMeltQuote.mockResolvedValue({ ...melt, state: "PAID" });
+    await service().reconcile(account);
+    await expect(service().reconcile(account)).rejects.toThrow();
+    expect(channel.finishPayment).toHaveBeenCalledOnce();
+    expect(channel.advancePayment).toHaveBeenCalledOnce();
+    expect(wallet.executeMelt).toHaveBeenCalledOnce();
+    expect(wallet.recoverMeltChange).toHaveBeenCalledOnce();
+    expect(sumProofs(account.snapshot().proofs)).toBe(1);
   });
 });

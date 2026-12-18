@@ -225,6 +225,12 @@ impl Journal {
         self.transfers.last().is_some_and(|t| !t.finished)
     }
 
+    pub(super) fn unsettled_payment(&self) -> bool {
+        self.transfers
+            .last()
+            .is_some_and(|t| t.prepared.is_some() && !t.balanced)
+    }
+
     // Only an independently reconciled pair of signed exit states changes the
     // baseline used for the next payment or for verifying an on-chain payout.
     pub(super) fn balances(&self) -> Result<(u128, u128)> {

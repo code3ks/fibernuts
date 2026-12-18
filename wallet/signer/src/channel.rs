@@ -450,10 +450,9 @@ pub(super) async fn apply(
             .is_some_and(|v| canonical_hex(v, 64))
             || state.opening.is_some()
             || session.pending_channel_key_id().is_some()
-            || state
-                .channel
-                .as_ref()
-                .is_some_and(|old| !old.point.terminal() || old.point.profile != profile)
+            || state.channel.as_ref().is_some_and(|old| {
+                !old.point.terminal() || old.payment_pending() || old.point.profile != profile
+            })
         {
             return Err(CONFLICT);
         }
@@ -511,7 +510,12 @@ pub(super) async fn apply(
         return Ok(reply);
     }
     let mut record = state.channel.take().ok_or(CONFLICT)?;
-    if record.point.terminal() {
+    // A peer can close between the signed balance update and the Cashu
+    // wallet commit. Only the existing transfer may finish or be discarded.
+    let completing = matches!(record.point.stage, Closing | Closed)
+        && matches!(&action, Action::Payment { command } if matches!(command.as_ref(),
+            payment::Command::Discard { .. } | payment::Command::Finish { .. }));
+    if record.point.terminal() && !completing {
         return Err(CONFLICT);
     }
     if !matches!(
@@ -686,9 +690,11 @@ pub(super) async fn apply(
             record.point.advance(FundingSubmitted, None)?;
             Value::Null
         }
-        Action::Payment { command } if stage == ChannelReady => {
+        Action::Payment { command } if stage == ChannelReady || completing => {
             let value = Box::pin(record.payment(state, session, *command, now)).await?;
-            record.point.bump()?;
+            if stage != Closed {
+                record.point.bump()?;
+            }
             value
         }
         Action::ReviewClose {
@@ -736,7 +742,7 @@ pub(super) async fn apply(
             tower,
             chain,
             intent,
-        } if stage == Closing && !record.payment_pending() => {
+        } if stage == Closing && !record.unsettled_payment() => {
             Box::pin(record.payout(session, &tower, *chain, *intent, now)).await?
         }
         Action::Problem { reason } => {

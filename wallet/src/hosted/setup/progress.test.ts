@@ -77,6 +77,15 @@ describe("hosted setup", () => {
     expect(ready({ ...observed, point: { ...observed.point!, problem: {
       status: "Recoverable", reason: "ProtectionUnavailable" } } }, 100)).toBe(false);
   });
+
+  it("keeps a closed channel's unfinished transfer accessible across credential expiry", () => {
+    const payment = { id: "synthetic", mintKey: "node", amount: 1, inbound: true, hash: "hash",
+      expires: 160, fee: "0", status: "Paid" as const, prepared: "digest", released: true, balanced: true, finished: false };
+    const closed: Progress = { ...view, point: { ...point, stage: "Closed" }, payment };
+    expect(permitted(closed, "another", 250)).toBe(false);
+    expect(permitted(closed, "register", 300)).toBe(true);
+    expect(permitted({ ...closed, payment: { ...payment, finished: true } }, "another", 300)).toBe(true);
+  });
 });
 
 describe("independent protection monitor", () => {

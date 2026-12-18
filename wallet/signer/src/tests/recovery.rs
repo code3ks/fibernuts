@@ -521,14 +521,7 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     .await;
     assert_eq!(checkpoint(&ready.private), checkpoint(&again.private));
     if std::env::var_os("FIBERNUTS_SYNTHETIC_SIGNER_SOCKET").is_none() {
-        payment::roundtrip(&ready.private, row.clone(), &observation).await;
-        Box::pin(payout::withdraw(
-            &ready.private,
-            &row,
-            &observation,
-            commitment,
-        ))
-        .await;
+        payment::roundtrip(&ready.private, row.clone(), &observation, commitment).await;
     }
     close_and_abort(
         &dispatch.private,

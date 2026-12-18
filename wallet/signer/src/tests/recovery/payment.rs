@@ -5,7 +5,46 @@ async fn step(private: &[u8], command: Value) -> Result<Transition> {
     act(private, json!({"kind":"payment","command":command})).await
 }
 
-pub(super) async fn roundtrip(private: &[u8], mut row: Value, observation: &Value) {
+async fn interrupted_handoff(
+    pending: &[u8],
+    resolved: &[u8],
+    row: &Value,
+    observation: &Value,
+    command: Value,
+) {
+    let review =
+        json!({"kind":"review_close","fee_rate":1000,"cell_deps":policy()["funding_deps"]});
+    assert!(act(pending, review.clone()).await.is_err());
+    let proposal = output(&act(resolved, review).await.unwrap());
+    let mut spent = observation.clone();
+    spent["live"] = Value::Null;
+    spent["spend"] = mined(&proposal["value"]["transaction"]);
+    let mut actor = row.clone();
+    actor["state"] = json!(ChannelState::Closed(CloseFlags(CloseFlags::COOPERATIVE)));
+    actor["shutdown_transaction_hash"] = spent["spend"]["hash"].clone();
+    let closing = next(pending, reconcile(&spent, &Value::Null, false), "Closing").await;
+    let node = node_view(pending, &actor, false);
+    let closed = next(&closing.private, reconcile(&spent, &node, false), "Closed").await;
+    assert!(act(&closed.private, start()).await.is_err());
+    for prior in [&closing.private, &closed.private] {
+        let id = &command["id"];
+        assert!(step(prior, json!({"kind":"review","id":id})).await.is_err());
+        let done = step(prior, command.clone()).await.unwrap();
+        assert_eq!(output(&done)["identity"]["payment"]["finished"], true);
+        assert!(step(&done.private, command.clone()).await.is_err());
+        if checkpoint(prior)["stage"] == "Closed" {
+            assert_eq!(checkpoint(&done.private), checkpoint(prior));
+            next(&done.private, start(), "Unregistered").await;
+        }
+    }
+}
+
+pub(super) async fn roundtrip(
+    private: &[u8],
+    mut row: Value,
+    observation: &Value,
+    commitment: &Value,
+) {
     let saved: Value = serde_json::from_slice(private).unwrap();
     let material = || {
         serde_json::from_value(saved["channel"]["request"]["external_channel_signer"].clone())
@@ -77,6 +116,23 @@ pub(super) async fn roundtrip(private: &[u8], mut row: Value, observation: &Valu
         let discard = json!({"kind":"discard","id":id});
         let discarded = step(&review.private, discard.clone()).await.unwrap();
         assert_eq!(output(&discarded)["identity"]["payment"]["finished"], true);
+        if !inbound {
+            Box::pin(payout::withdraw(
+                &review.private,
+                &row,
+                observation,
+                commitment,
+            ))
+            .await;
+        }
+        Box::pin(interrupted_handoff(
+            &review.private,
+            &discarded.private,
+            &row,
+            observation,
+            discard.clone(),
+        ))
+        .await;
         let commit = "ab".repeat(32);
         let dispatch = json!({"kind":"dispatch","id":id,"fee":"0","prepared":commit,"quote":quote(&test),"evidence":evidence(&row)});
         let mut changed = dispatch.clone();
@@ -179,12 +235,16 @@ pub(super) async fn roundtrip(private: &[u8], mut row: Value, observation: &Valu
         row["remote_balance"] = json!(if inbound { "0x0" } else { "0xf4240" });
         let current = step(&snapshot, poll(&reply, &row)).await.unwrap();
         assert_eq!(output(&current)["identity"]["payment"]["balanced"], true);
-        let finished = step(
+        let finish = json!({"kind":"finish","id":id,"prepared":commit});
+        let finished = step(&current.private, finish.clone()).await.unwrap();
+        Box::pin(interrupted_handoff(
             &current.private,
-            json!({"kind":"finish","id":id,"prepared":commit}),
-        )
-        .await
-        .unwrap();
+            &finished.private,
+            &row,
+            observation,
+            finish,
+        ))
+        .await;
         let ready = next(
             &finished.private,
             reconcile(observation, &node_view(private, &row, false), false),

@@ -65,7 +65,7 @@ export function simulatedPayments(wallet) {
         }
       }
     },
-    async run({ page, press, layouts, install, submitted, restart, coverage }) {
+    async run({ page, press, layouts, install, submitted, restart, coverage, close }) {
       protect = coverage;
       await vectors();
       peer.started = true;
@@ -191,10 +191,22 @@ export function simulatedPayments(wallet) {
       await expect.poll(() => counts.restored, { timeout: 20_000 }).toBe(1);
       await check("Paid · checking change");
       await layouts(page, "hosted missing change");
+      if (close) {
+        await close();
+        await press(page, "Check status");
+        await check("Channel closed");
+        await expect(page.getByRole("button", { name: "Start another setup" })).toHaveCount(0);
+        await layouts(page, "closed with missing change");
+      }
       restore = true;
       await reload();
+      if (close) await check("Channel closed");
       await press(page, "Check transfer");
       await check("Cash out complete");
+      if (close) {
+        await check("Start another setup");
+        await expect(page.getByRole("button", { name: /cash .*channel/i })).toHaveCount(0);
+      }
       await page.getByText("Transfer costs", { exact: true }).focus();
       await page.keyboard.press("Enter");
       await check("Fiber fee charged by mint");

@@ -38,7 +38,11 @@ export const problems: Record<SetupFault | "SignerUnavailable" | "UnknownOutcome
 
 export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
   const stage = view.point?.stage;
-  if (terminal(view.point) && !view.another) {
+  if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
+    return [stage === "Closing" ? "Waiting for settlement" : "Channel closed",
+      "Check your saved transfer separately from the channel payout. Keep this browser data."];
+  }
+  if (terminal(view.point) && !view.another && action !== "register") {
     if (stage === "Closed") return ["Channel closed", "The signer confirmed the closing payout. Your ecash balance is separate."];
     switch (view.point?.problem?.reason) {
       case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your JoyID balance."];

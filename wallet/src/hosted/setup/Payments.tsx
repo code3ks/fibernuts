@@ -78,6 +78,8 @@ export function Payments({ setup, view, account, ready, online }: {
   const p = view.payment;
   const active = p && !p.finished;
   const submitted = active && p.prepared;
+  const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
+  const unresolved = closing && submitted && !p.balanced;
   const op = account.snapshot().operations.find(o => o.id === p?.id);
   const completed = p?.finished && p.balanced;
   const busy = view.paying || !!view.busy;
@@ -88,8 +90,9 @@ export function Payments({ setup, view, account, ready, online }: {
   const problem = view.point?.problem;
   const warning = error || (active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable"
     ? problems[problem.reason] : "");
-  const title = submitted ? "Check settlement" : review ? "Review transfer" :
-    mode !== null ? label : "Your balances";
+  const idleTitle = mode === null ? "Your balances" : label;
+  const reviewTitle = closing ? "Cancel review" : review ? "Review transfer" : label;
+  const title = submitted ? "Check settlement" : active ? reviewTitle : closing ? "Last transfer" : idleTitle;
 
   useEffect(() => { if (active || mode !== null) heading.current?.focus(); }, [title, active, mode]);
 
@@ -116,7 +119,7 @@ export function Payments({ setup, view, account, ready, online }: {
   // interruption needs an explicit check of the existing transfer.
   const waitingForMint = p?.balanced && account.wallet && (op?.kind === "add" && op.state === "awaiting_payment" ||
     op?.kind === "cashout" && op.state === "pending" && !isChangePending(op));
-  const polling = watching && submitted && (!p.balanced || waitingForMint) && !disabled;
+  const polling = watching && submitted && !closing && (!p.balanced || waitingForMint) && !disabled;
   useEffect(() => {
     if (!polling) return;
     const timer = window.setTimeout(() => {
@@ -145,15 +148,19 @@ export function Payments({ setup, view, account, ready, online }: {
       {active && <div className="review-receipt__amount">
         <strong>{fmt(p.amount)}</strong><span>RUSD · {label}</span>
       </div>}
-      {review && !submitted && <Terms view={view} op={review.operation} />}
+      {review && !submitted && !closing && <Terms view={view} op={review.operation} />}
       {submitted && <>
         <dl className="detail-list" aria-live="polite">
           <div><dt>Fiber</dt><dd>{fiberProgress(p)}</dd></div>
           <div><dt>Signed balances</dt><dd>{p.balanced ? "Confirmed" : "Waiting for both sides"}</dd></div>
           <div><dt>Mint</dt><dd>{mintProgress(op)}</dd></div>
         </dl>
-        <p>{polling && "Checking automatically. "}{p.balanced ? "Signing is complete. You can leave and return here to finish checking the mint."
-          : "Keep this tab open while signing. If interrupted, check this transfer here."} Do not pay again.</p>
+        {unresolved ? <Notice tone="recoverable">
+          The channel closed before both balances were confirmed. Keep this browser data and contact the operator.
+          Do not pay again.
+        </Notice> : <p>{polling && "Checking automatically. "}{p.balanced
+          ? "Signing is complete. You can leave and return here to finish checking the mint."
+          : "Keep this tab open while signing. If interrupted, check this transfer here."} Do not pay again.</p>}
       </>}
       {completed && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}
         title={p.status === "Failed" ? "Payment stopped" : p.inbound ? "Cash out complete" : "Cash added"}>
@@ -164,9 +171,9 @@ export function Payments({ setup, view, account, ready, online }: {
       {!account.wallet && <p>Waiting for the RUSD mint. Saved channel requests can still be checked.</p>}
       {warning && <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
       {view.paying && <Notice tone="processing">Checking the saved terms and current status. Keep this tab open.</Notice>}
-      <div className="channel-actions">
-        {submitted ? <Button disabled={disabled} onClick={() => void resume()}>Check transfer</Button> : active ? <>
-          {op?.state === "failed" ? <p>No payment was sent. Finish cancelling this review.</p>
+      {(!closing || active) && <div className="channel-actions">
+        {submitted ? !unresolved && <Button disabled={disabled} onClick={() => void resume()}>Check transfer</Button> : active ? <>
+          {closing || op?.state === "failed" ? <p>No payment was sent. Finish cancelling this review.</p>
             : expired ? <p>This payment approval expired. No new payment can be sent.</p> : review ? <>
             <p>Confirming allows this browser to sign the channel updates for this amount and fee only.</p>
             <Button disabled={disabled || !account.wallet} onClick={() => void run(s => s.confirm(account, review))}>
@@ -190,7 +197,7 @@ export function Payments({ setup, view, account, ready, online }: {
             onClick={() => void run(s => s.review(account, { inbound: mode, amount: units! }))}>Review transfer</Button>
           <Button variant="secondary" disabled={busy} onClick={() => { choose(null); setError(""); }}>Cancel</Button>
         </>}
-      </div>
+      </div>}
     </section>
   );
 }
