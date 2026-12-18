@@ -211,10 +211,16 @@ test("one opening and one funding survive lost replies, provider restart and bro
         const before = c.checkpoint;
         const pending = c.renewalPending;
         const after = await c.renewOpening(before, c.intent.expires);
-        return { before, after, pending, accepted: !c.renewalPending, expires: c.intent.expires };
+        const repeated = await c.renewOpening(after, c.intent.expires);
+        return { before, after, repeated, pending, accepted: !c.renewalPending, expires: c.intent.expires };
       });
       expect(renewed).toMatchObject({ pending: true, accepted: true });
-      expect(renewed.before).toEqual(renewed.after);
+      expect(renewed.after).toEqual({ ...renewed.before, revision: renewed.before.revision + 1 });
+      expect(renewed.repeated).toEqual(renewed.after);
+      expect(await page.evaluate(async stale => {
+        try { await client.channel.reviewFunding(stale); return "accepted"; }
+        catch (error) { return error.reason; }
+      }, renewed.before)).toBe("SignerConflict");
       expect(renewed.expires).toBe(result.expires);
       expect(renewed.after.binding).toEqual(result.bound.binding);
       expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });

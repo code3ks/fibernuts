@@ -534,7 +534,10 @@ pub(super) async fn apply(
             }
         }
         Action::RenewalAccepted { expires } if record.renewed_until == Some(expires) => {
-            record.renewal_pending = false;
+            if record.renewal_pending {
+                record.point.bump()?;
+                record.renewal_pending = false;
+            }
             Value::Null
         }
         Action::Decline if stage == FundingReview && !record.attempted => {

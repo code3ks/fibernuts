@@ -68,12 +68,15 @@ function access(db: IDBDatabase, key: string, change?: { previous?: Stored; next
   return new Promise<Stored | undefined>((resolve, reject) => {
     const tx = db.transaction("profiles", change ? "readwrite" : "readonly", { durability: "strict" });
     const profiles = tx.objectStore("profiles");
+    // Tabs with different operator settings hold different Web Locks. Enforce
+    // the private wallet's single device in the transaction that creates it.
+    const occupied = change && !change.previous ? profiles.count() : undefined;
     const request = profiles.get(key);
     let conflict = false;
     request.onsuccess = () => {
       if (!change) return;
       const old = request.result as Stored | undefined;
-      if (old?.revision !== change.previous?.revision || old?.tag !== change.previous?.tag ||
+      if (occupied?.result || old?.revision !== change.previous?.revision || old?.tag !== change.previous?.tag ||
           (old === undefined) !== (change.previous === undefined)) {
         conflict = true;
         tx.abort();

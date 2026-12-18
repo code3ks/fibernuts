@@ -141,8 +141,10 @@ root, device or untrusted snapshot requires separate recovery. Keep the hold in 
   after the signed deadline or a suspension. Fiber receives only its declared parameters.
   The tenant Biscuit travels in the authorization header. Registration uses the SDK's
   separate secp256k1 proof and can run without an existing token.
-- A Web Lock serializes one origin. A strict IndexedDB transaction compares the previous
-  revision and random tag, then commits the entire AES-GCM snapshot, including opaque SDK
+- A Web Lock allows one writer per profile. Enrollment checks that the origin's signer
+  store is empty in the same transaction that saves the device. Two tabs with different
+  operator settings cannot create competing profiles. Subsequent IndexedDB writes compare
+  the previous revision and random tag, then commit the entire AES-GCM snapshot, including opaque SDK
   records, registration attempt, nonce pool, authorization and replay cursor. Only then
   may the vault release output. Restore validates the cursor and proves that the device
   key matches the enrolled public key. The provider recognizes only the last local cursor or
@@ -196,7 +198,8 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    a new opening. Review `channel.intent` and any bound proposal and explicitly call
    `channel.renewOpening(checkpoint, expires)` to approve a fresh deadline for the same
    operation. After a lost renewal reply, retry with the saved `channel.intent.expires`.
-   Renewal preserves keys, witnesses and earlier signatures. It cannot submit funding.
+   The first acknowledgment advances the checkpoint revision once. Refresh the checkpoint
+   before continuing. Renewal preserves keys, witnesses and earlier signatures and cannot submit funding.
 2. Inspect `channel.reviewFunding` before approving either signature. Costs show RUSD
    base units and CKB shannons. This implementation accepts a single wallet lock group
    starting at input zero, one peer funding lock and no separate service fee.
