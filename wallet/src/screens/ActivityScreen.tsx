@@ -59,11 +59,11 @@ export function OperationDetailScreen({
   const guidance = operationGuidance(operation);
   const bearer = operationHasBearerSecret(operation) ? operation.token : undefined;
   const isBusy = busy || checking;
-  const canRefresh =
+  const canRefresh = !("hosted" in operation) && (
     (operation.kind === "add" && !["settled", "failed", "expired"].includes(operation.state)) ||
     (operation.kind === "send" && !["accepted", "reclaimed"].includes(operation.state)) ||
     (operation.kind === "receive" && !["settled", "rejected", "spent", "discarded", "failed"].includes(operation.state)) ||
-    (operation.kind === "cashout" && !["paid", "failed"].includes(operation.state));
+    (operation.kind === "cashout" && !["paid", "failed"].includes(operation.state)));
   const canReclaim = operation.kind === "send" && Boolean(operation.token) && !operation.swap && ["awaiting_acceptance", "recovery_required"].includes(operation.state);
   const canDiscard = operation.kind === "receive" && Boolean(operation.token) && !operation.swap && operation.state !== "settled";
 

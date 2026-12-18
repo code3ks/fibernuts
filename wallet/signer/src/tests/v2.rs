@@ -1,5 +1,6 @@
 //! Synthetic opening verified by the SDK using independently supplied test cells.
 use super::*;
+pub(super) mod payment;
 use ckb_types::{
     core::{EpochNumberWithFraction, TransactionBuilder},
     packed::{CellDep, CellInput, CellOutput, OutPoint, Script},
@@ -381,7 +382,14 @@ async fn peer_uses_only_the_requested_public_nonces() {
         let input: Value = serde_json::from_reader(&socket).unwrap();
         let material: fiber_json_types::ChannelOpenSignerMaterial =
             serde_json::from_value(input["opening"].clone()).unwrap();
-        if let Some(check) = input.get("check") {
+        if let Some(params) = input.pointer("/check/payment") {
+            let hash = serde_json::from_value(params["hash"].clone()).unwrap();
+            serde_json::to_writer(
+                socket,
+                &payment::vectors(material, hash, params["now"].as_u64().unwrap()),
+            )
+            .unwrap();
+        } else if let Some(check) = input.get("check") {
             let index = check["index"].as_u64().unwrap() as usize;
             verify_response(
                 &serde_json::from_value(check["status"].clone()).unwrap(),

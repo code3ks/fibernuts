@@ -1,5 +1,6 @@
 //! Synthetic CKB cells and provider observations. Every step reopens the prior snapshot.
 use super::*;
+mod payment;
 use ckb_types::prelude::*;
 use fiber_json_types::{ChannelState, CloseFlags, SigningCommitmentFlags};
 
@@ -518,6 +519,9 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     )
     .await;
     assert_eq!(checkpoint(&ready.private), checkpoint(&again.private));
+    if std::env::var_os("FIBERNUTS_SYNTHETIC_SIGNER_SOCKET").is_none() {
+        payment::roundtrip(&ready.private, row.clone(), &observation).await;
+    }
     close_and_abort(
         &dispatch.private,
         &pending.private,
@@ -537,8 +541,24 @@ async fn close_and_abort(
     observation: &Value,
     (outpoint, commitment): (&Value, &Value),
 ) {
-    let coop =
-        json!({"kind":"close","force":false,"fee_rate":1000,"node":node_view(ready,row,false)});
+    let review =
+        json!({"kind":"review_close","fee_rate":1000,"cell_deps":policy()["funding_deps"]});
+    let approval = output(&next(ready, review, "ChannelReady").await)["value"].clone();
+    assert_eq!(approval["remote_fee"], 0);
+    assert!(approval["local_fee"].as_u64().unwrap() > 0);
+    let coop = json!({"kind":"close","force":false,"fee_rate":1000,"approval":approval,"node":node_view(ready,row,false)});
+    for (field, bad) in [
+        ("local_fee", json!(99)),
+        ("remote_fee", json!(1)),
+        ("fee_rate", json!(999)),
+    ] {
+        let mut other = coop.clone();
+        other["approval"][field] = bad;
+        assert!(act(ready, other).await.is_err());
+    }
+    let mut other = coop.clone();
+    other["approval"]["transaction"]["outputs"][0]["capacity"] = json!("0x1");
+    assert!(act(ready, other).await.is_err());
     assert!(act(pending, coop.clone()).await.is_err());
     let cooperative = next(ready, coop.clone(), "Closing").await;
     assert_eq!(

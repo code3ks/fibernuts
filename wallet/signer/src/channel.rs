@@ -1,6 +1,8 @@
 //! The v1 checkpoint is an index. Its private evidence and SDK state share one vault commit.
+mod closing;
 mod funding;
 mod observation;
+mod payment;
 
 use super::{
     canonical_hex, decode_rpc, signing::BoundOpening, Opening, Result, State, Transaction,
@@ -138,8 +140,14 @@ pub(super) struct Journal {
     signed: Option<FundingTx>,
     close: Option<Value>,
     close_ack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_close: Option<closing::CloseReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing_signature: Option<([u8; 32], fiber_json_types::SubmitChannelSignatureParams)>,
     spend: Option<Hash256>,
     evidence: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transfers: Vec<payment::Transfer>,
 }
 
 fn id<const N: usize>() -> Result<String> {
@@ -251,6 +259,9 @@ impl Journal {
             || (p.stage != Unregistered && p.revision == 0)
             || (p.stage < Closing && (self.spend.is_some() || self.close.is_some()))
             || (self.close_ack && self.close.is_none())
+            || self.approved_close.is_some()
+                && self.close.as_ref().is_none_or(|c| c["force"] != false)
+            || (self.closing_signature.is_some() && self.approved_close.is_none())
             || (p.stage >= Closing && self.close.is_none() && self.spend.is_none())
             || (p.stage >= FundingSubmitted && self.evidence.is_none())
             || (!current && !p.terminal())
@@ -382,12 +393,24 @@ pub(super) enum Action {
     Submitted {
         receipt: String,
     },
+    ReviewClose {
+        fee_rate: u64,
+        cell_deps: Vec<ckb_jsonrpc_types::CellDep>,
+    },
     Close {
+        approval: Option<Box<closing::CloseReview>>,
         force: bool,
         fee_rate: u64,
         node: Node,
     },
     CloseAccepted,
+    SignClose {
+        chain: Box<Chain>,
+        node: Node,
+    },
+    Payment {
+        command: Box<payment::Command>,
+    },
     Problem {
         reason: Reason,
     },
@@ -466,8 +489,11 @@ pub(super) async fn apply(
             signed: None,
             close: None,
             close_ack: false,
+            approved_close: None,
+            closing_signature: None,
             spend: None,
             evidence: None,
+            transfers: Vec::new(),
         });
         return Ok(reply);
     }
@@ -647,11 +673,35 @@ pub(super) async fn apply(
             record.point.advance(FundingSubmitted, None)?;
             Value::Null
         }
+        Action::Payment { command } if stage == ChannelReady => {
+            let value = Box::pin(record.payment(state, session, *command, now)).await?;
+            record.point.bump()?;
+            value
+        }
+        Action::ReviewClose {
+            fee_rate,
+            cell_deps,
+        } if stage == ChannelReady && record.point.problem.is_none() => {
+            json!(record.close_review(fee_rate, cell_deps)?)
+        }
         Action::Close {
+            approval,
             force,
             fee_rate,
             node,
-        } => {
+        } if !record.payment_pending() => {
+            let approved = approval.map(|value| *value);
+            if force != approved.is_none()
+                || (record.close.is_some() && record.approved_close != approved)
+            {
+                return Err(CONFLICT);
+            }
+            if let Some(review) = &approved {
+                if *review != record.close_review(fee_rate, review.transaction.cell_deps.clone())? {
+                    return Err(CONFLICT);
+                }
+            }
+            record.approved_close = approved;
             record
                 .close(state, session, force, fee_rate, node, now)
                 .await?
@@ -662,6 +712,12 @@ pub(super) async fn apply(
             record.close_ack = true;
             record.point.bump()?;
             Value::Null
+        }
+        Action::SignClose { chain, node } if stage == Closing && !record.payment_pending() => {
+            chain.payment_cell(&record)?;
+            let value = Box::pin(record.sign_close(state, session, node, now)).await?;
+            record.point.bump()?;
+            value
         }
         Action::Problem { reason } => {
             record.point.problem(reason)?;

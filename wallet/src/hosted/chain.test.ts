@@ -38,6 +38,31 @@ function reader(reply: (method: string, param: unknown) => unknown) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe("payment protection", () => {
+  it.each(["live", "spent", "reorg", "no median", "unconfirmed"])("checks the funding cell at a consistent tip (%s)", async state => {
+    let tips = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+      if (method === "get_transaction" && state !== "unconfirmed") return mined(binding.funding_tx_hash, coin.out_point);
+      if (method === "get_live_cell") return state === "spent" ? { status: "dead", cell: null }
+        : { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
+      if (method === "get_block_median_time") {
+        expect(param).toBe(id("5"));
+        return state === "no median" ? "0x0" : "0x123";
+      }
+    });
+    if (state !== "live") {
+      await expect(chain.payment(binding)).rejects.toMatchObject({ reason: "ChainConflict" });
+      return;
+    }
+    const result = await chain.payment(binding);
+    expect(result.median).toBe(0x123);
+    expect(result.chain.observation.funding.confirmations).toBe(4);
+    const queries = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(queries.find(q => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+  });
+});
+
 describe("wallet cell discovery", () => {
   const indexed = { out_point: coin.out_point, output: { lock, type: script(RUSD), capacity: "0x43aeb1900" },
     output_data: "0x40420f" + "00".repeat(13), tx_index: "0x2", block_number: "0x12" };

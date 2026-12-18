@@ -46,7 +46,12 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
   }
-  if (isReady) return ["Channel ready", "Funding is confirmed, the peer is online and protection is current. Hosted payments are still disabled."];
+  if (view.payment && !view.payment.finished && action !== "register") {
+    return ["Fiber channel", "Keep this browser data until your channel and mint both confirm the result."];
+  }
+  if (isReady) return ["Channel ready", view.config?.mintNode
+    ? "Move RUSD between this channel and your browser’s ecash balance."
+    : "Funding is confirmed, the peer is online and protection is current. Hosted payments are still disabled."];
   if (action === "check" && (stage === "ChannelPending" || stage === "ChannelReady") &&
       view.point?.problem?.reason === "ProtectionUnavailable") {
     return ["Waiting for protection", "Funding was confirmed. Recheck the monitor before relying on this channel."];

@@ -1,4 +1,4 @@
-import type { Checkpoint, FundingReview } from "../channel";
+import type { Checkpoint, FundingReview, PaymentView } from "../channel";
 import type { Phase } from "../client";
 import type { JoyIdError, fundingPlan } from "../joyid";
 import type { OpeningIntent, SignerFault } from "../profile";
@@ -24,6 +24,9 @@ export interface Progress {
   pendingReturn?: boolean;
   readyUntil?: number;
   busy?: Action;
+  paying?: boolean;
+  payment?: PaymentView | null;
+  balances?: { local: string; remote: string } | null;
   fault?: SetupFault;
 }
 
@@ -92,7 +95,7 @@ export function nextAction(view: Progress, now: number): Action {
 }
 
 export function permitted(s: Progress, action: Action, now: number) {
-  if (s.busy) return false;
+  if (s.busy || s.paying) return false;
   const next = nextAction(s, now);
   switch (action) {
     case "disconnect": return s.connected;

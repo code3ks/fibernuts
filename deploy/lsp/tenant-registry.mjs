@@ -6,6 +6,7 @@ import { isDeepStrictEqual as equal } from "node:util";
 
 import { asset, channel, Denied, digest, fields, genesis, hash, requireThat } from "./tenant-scope.mjs";
 import { channelMethods, channelLedger } from "./tenant-channels.mjs";
+import { paymentMethods, paymentLedger } from "./tenant-payments.mjs";
 export { Denied };
 
 const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })).toString("base64url");
@@ -40,7 +41,7 @@ function decode(value) {
   return bytes;
 }
 
-function authenticate(body, token, approval, key, now, channels) {
+function authenticate(body, token, approval, key, now, channels, payments) {
   requireThat(typeof body === "string" && body.length <= (channels ? 262144 : 16384));
   const parts = body.split(".");
   const [protectedPart, encoded, signature] = parts;
@@ -55,7 +56,10 @@ function authenticate(body, token, approval, key, now, channels) {
     p.aud === approval.origin && p.node === approval.node && p.chain === genesis && equal(p.asset, asset) &&
     p.mint === "https://mint.fibernuts.xyz" && p.unit === "rusd");
   requireThat(hash(p.id) && p.id !== p.previous && (p.previous === null || hash(p.previous)) &&
-    Number.isSafeInteger(p.issued) && p.issued <= now + 5000 && p.expires === p.issued + 30_000 && now < p.expires);
+    Number.isSafeInteger(p.issued) && p.issued <= now + 5000 && Number.isSafeInteger(p.expires) && now < p.expires &&
+    (p.expires === p.issued + 30_000 || (p.expires > p.issued && p.expires < p.issued + 30_000 &&
+      ((payments && paymentMethods.has(p.method)) || (channels &&
+        ["submit_signed_funding_tx", "shutdown_channel", "submit_channel_signature"].includes(p.method))))));
   const anonymous = p.method === "register" || p.method === "head";
   requireThat(anonymous ? token === null && p.bearer === null :
     bearer(token) && p.bearer === digest(token), 401);
@@ -92,7 +96,7 @@ function authenticate(body, token, approval, key, now, channels) {
         /^[1-9][0-9]{0,38}$/.test(op.amount) && BigInt(op.amount) < (1n << 128n));
       break;
     }
-    default: requireThat(channels && channelMethods.has(p.method));
+    default: requireThat((channels && channelMethods.has(p.method)) || (payments && paymentMethods.has(p.method)));
   }
   return p;
 }
@@ -149,11 +153,12 @@ export function setSuspended(path, approval, suspended) {
   }
 }
 
-export function registry(path, expected, rpc, channels = false) {
+export function registry(path, expected, rpc, channels = false, mintNode) {
   const approval = Object.freeze(structuredClone(expected));
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
   const opening = channels === true ? channelLedger(db, approval) : null;
+  const payments = opening && mintNode !== undefined ? paymentLedger(db, approval, mintNode) : null;
   const get = db.prepare("SELECT * FROM device WHERE id=1");
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
   const prune = db.prepare("DELETE FROM requests WHERE expires <= ?");
@@ -198,9 +203,9 @@ export function registry(path, expected, rpc, channels = false) {
     }
   }
 
-  async function read(method, params, token, p, state) {
+  async function read(method, params, token, p, state, guard) {
     try {
-      const result = await rpc(method, params, token);
+      const result = await rpc(method, params, token, guard);
       requireThat(Date.now() < state.bearer_expires, 401);
       return result;
     } catch (error) {
@@ -216,7 +221,7 @@ export function registry(path, expected, rpc, channels = false) {
     close: () => db.close(),
     async handle(body, token) {
       const now = Date.now();
-      const p = authenticate(body, token, approval, key, now, opening);
+      const p = authenticate(body, token, approval, key, now, opening, payments);
       // Persist replay protection before dispatch, including on a lost upstream reply.
       const state = claim(p, now);
       if (p.method === "head") {
@@ -244,16 +249,17 @@ export function registry(path, expected, rpc, channels = false) {
         const intent = digest(JSON.stringify(p.params));
         requireThat(reserve.run(intent, p.id, state.enabled_at, p.bearer, intent).changes === 1, 409);
         result = p.params.fingerprint;
-      } else if (opening && channelMethods.has(p.method)) {
+      } else if (opening && (channelMethods.has(p.method) || paymentMethods.has(p.method))) {
         const guard = () => {
           const current = get.get();
           requireThat(current.head === p.id && !current.suspended && current.enabled_at === state.enabled_at &&
             current.opening === null && current.bearer === p.bearer &&
             Date.now() < Math.min(p.expires, current.bearer_expires), 409);
         };
-        result = JSON.stringify(await opening(p, guard, (method, params) => {
+        const handler = paymentMethods.has(p.method) ? payments : opening;
+        result = JSON.stringify(await handler(p, guard, (method, params) => {
           guard();
-          return read(method, params, token, p, state);
+          return read(method, params, token, p, state, guard);
         }, () => {
           guard();
           return rpc("lsp_list_tenants", null, null);

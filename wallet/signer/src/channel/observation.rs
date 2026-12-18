@@ -50,11 +50,11 @@ impl Node {
         })
     }
 
-    fn row(&self, journal: &Journal, state: &State) -> Result<Channel> {
+    fn bound_row(&self, journal: &Journal, state: &State) -> Result<Channel> {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (mut all, mut pending) = inventory::current(state, &self.all, &self.pending)?;
         let row = all.remove(&id).ok_or(PENDING)?;
-        if !journal.matches_actor(state, &row)?
+        if !inventory::matches_binding(state, journal.bound(state)?, &row)
             || row.state.is_pending() != pending.contains_key(&id)
             || pending
                 .remove(&id)
@@ -65,6 +65,45 @@ impl Node {
             return Err(CONFLICT);
         }
         Ok(row)
+    }
+
+    fn row(&self, journal: &Journal, state: &State) -> Result<Channel> {
+        let row = self.bound_row(journal, state)?;
+        if !journal.matches_actor(state, &row)? {
+            return Err(CONFLICT);
+        }
+        Ok(row)
+    }
+
+    pub(super) fn payment_status(
+        &self,
+        journal: &Journal,
+        state: &State,
+        now: u64,
+    ) -> Result<(Channel, GetChannelSigningStatusResult)> {
+        let row = self.bound_row(journal, state)?;
+        let status: GetChannelSigningStatusResult =
+            decode_rpc(self.signing.as_deref().ok_or(PENDING)?)?;
+        let tower: GetWatchtowerSigningStatusResult =
+            decode_rpc(self.tower.as_deref().ok_or(PENDING)?)?;
+        if row.state != ChannelState::ChannelReady
+            || !row.enabled
+            || self.online != Some(true)
+            || row.failure_detail.is_some()
+            || row.shutdown_transaction_hash.is_some()
+            || status.channel_id != row.channel_id
+            || tower.channel_id != row.channel_id
+        {
+            return Err(PENDING);
+        }
+        if !matches!(
+            tower.status,
+            fiber_json_types::WatchtowerSigningStatus::NoSignatureRequired
+        ) || !self.protected(journal, now)
+        {
+            return Err("Protection unavailable");
+        }
+        Ok((row, status))
     }
 
     fn aborted(&self, journal: &Journal, state: &State, exit: Option<Hash256>) -> Result<bool> {
@@ -93,17 +132,12 @@ impl Node {
 }
 
 impl Journal {
-    // This profile supports the opening balances only. A later payment needs
-    // its own verified commitment before it can change either side.
-    fn matches_actor(&self, state: &State, row: &Channel) -> Result<bool> {
-        let ctx = self
-            .proposal
-            .as_ref()
-            .and_then(|p| p.opening_context.as_ref())
-            .ok_or(CONFLICT)?;
+    // Start from the opening and include only fully reconciled signed updates.
+    pub(super) fn matches_actor(&self, state: &State, row: &Channel) -> Result<bool> {
+        let (local, remote) = self.balances()?;
         Ok(inventory::matches_binding(state, self.bound(state)?, row)
-            && row.local_balance == ctx.local_amount
-            && row.remote_balance == ctx.remote_amount)
+            && row.local_balance == local
+            && row.remote_balance == remote)
     }
 
     fn tombstone(&self, state: &State, row: &Channel) -> bool {
@@ -166,7 +200,7 @@ impl Journal {
     }
 }
 
-fn clear(row: &Channel) -> bool {
+pub(super) fn clear(row: &Channel) -> bool {
     row.pending_tlcs.is_empty() && row.offered_tlc_balance == 0 && row.received_tlc_balance == 0
 }
 
@@ -191,6 +225,34 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
+    pub(super) fn payment_cell(&self, journal: &Journal) -> Result<&Input> {
+        let Observation::Confirmed {
+            funding,
+            live: Some(live),
+            spend: None,
+            settlements,
+            sponsors,
+        } = &self.observation
+        else {
+            return Err("Funding inputs changed");
+        };
+        let hash = journal.binding()?.funding_tx_hash;
+        funding.check()?;
+        journal.original(&funding.transaction)?;
+        if self.genesis != PUDGE
+            || !settlements.is_empty()
+            || !sponsors.is_empty()
+            || funding.hash != hash
+            || funding.confirmations < journal.policy.confirmations
+            || live.out_point != point(hash, 0)?
+            || funding.transaction.outputs.first() != Some(&live.output)
+            || funding.transaction.outputs_data.first() != Some(&live.data)
+        {
+            return Err("Funding inputs changed");
+        }
+        Ok(live)
+    }
+
     pub(super) fn inputs_live(&self, saved: &[Input]) -> bool {
         self.genesis == PUDGE
             && matches!(&self.observation, Observation::Absent { inputs } if inputs == saved)
@@ -260,7 +322,7 @@ fn point(hash: Hash256, index: usize) -> Result<OutPoint> {
 }
 
 impl Journal {
-    async fn exit(&self, session: &HostedSession<Transaction>) -> Result<Hash256> {
+    pub(super) async fn exit(&self, session: &HostedSession<Transaction>) -> Result<Hash256> {
         self.commitment(session, false).await
     }
 
@@ -285,10 +347,9 @@ impl Journal {
             .await
             .map_err(|_| CONFLICT)?
             .into_iter()
+            .rev()
             .find(|r| {
-                r.reference.for_remote == remote
-                    && r.reference.version == 1
-                    && (remote || r.complete_signature.is_some())
+                r.reference.for_remote == remote && (remote || r.complete_signature.is_some())
             })
             .map(|r| Hash256(r.reference.tx_hash.into()))
             .ok_or(PENDING)
@@ -644,8 +705,8 @@ impl Journal {
                     || b.lock != ctx.remote_shutdown_script
                     || a.type_.is_none()
                     || b.type_.is_none()
-                    || funding::amount(a, &tx.outputs_data[local])? != ctx.local_amount
-                    || funding::amount(b, &tx.outputs_data[remote])? != ctx.remote_amount
+                    || funding::amount(a, &tx.outputs_data[local])? != row.local_balance
+                    || funding::amount(b, &tx.outputs_data[remote])? != row.remote_balance
                 {
                     continue;
                 }
@@ -748,12 +809,44 @@ impl Journal {
             }
         }
         Ok(pending.is_empty()
-            && paid == ctx.local_amount
+            && paid == row.local_balance
             && capacity.checked_sub(sponsored).is_some_and(|net| {
                 net >= ctx
                     .local_reserved_ckb_amount
                     .saturating_sub(self.policy.max_close_fee)
             }))
+    }
+
+    pub(super) async fn closing_status(
+        &self,
+        state: &State,
+        session: &HostedSession<Transaction>,
+        node: Node,
+        now: u64,
+    ) -> Result<GetChannelSigningStatusResult> {
+        let row = node.row(self, state)?;
+        let wire: GetChannelSigningStatusResult =
+            decode_rpc(node.signing.as_deref().ok_or(PENDING)?)?;
+        let tower: GetWatchtowerSigningStatusResult =
+            decode_rpc(node.tower.as_deref().ok_or(PENDING)?)?;
+        if self.spend.is_some()
+            || self.point.problem == Some(Problem::Recoverable(Reason::ChainConflict))
+            || !matches!(row.state, ChannelState::ShuttingDown(_))
+            || !clear(&row)
+            || row.failure_detail.is_some()
+            || row.shutdown_transaction_hash.is_some()
+            || row.latest_commitment_transaction_hash != Some(self.exit(session).await?.0.into())
+            || wire.channel_id != row.channel_id
+            || tower.channel_id != row.channel_id
+            || !matches!(
+                tower.status,
+                fiber_json_types::WatchtowerSigningStatus::NoSignatureRequired
+            )
+            || !node.protected(self, now)
+        {
+            return Err(CONFLICT);
+        }
+        Ok(wire)
     }
 
     pub(super) async fn close(

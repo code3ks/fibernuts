@@ -16,6 +16,20 @@ export interface WalletSnapshot {
   openRequest?: DecodedPaymentRequest;
 }
 
+// Remember the actual encoded revision, including fields normalized on load.
+// A stale wallet tab must not overwrite a newer reservation or issuance.
+const revisions = new WeakMap<WalletSnapshot, string | null>();
+
+export class WalletChanged extends Error {
+  constructor() { super("This wallet changed in another tab. Close the other tab and reload before continuing."); }
+}
+
+export function checkWalletSnapshot(mintUrl: string, current: WalletSnapshot, storage?: Storage) {
+  if (revisions.has(current) && revisions.get(current) !== (storage ?? localStorage).getItem(stateKey(mintUrl))) {
+    throw new WalletChanged();
+  }
+}
+
 function stateKey(mintUrl: string): string {
   return `fibernuts:wallet:v${STATE_VERSION}:${mintUrl}`;
 }
@@ -199,7 +213,7 @@ export function loadWalletSnapshot(mintUrl: string, storage: Storage = localStor
         .filter((operation) => belongsToMint(operation, mintUrl));
       const operationUnits = [...new Set(normalizedOperations.map((operation) => operation.unit.toLowerCase()))];
       const unit = normalizeUnit(parsed.unit) ?? (operationUnits.length === 1 ? normalizeUnit(operationUnits[0]) : undefined);
-      return {
+      const snapshot: WalletSnapshot = {
         version: STATE_VERSION,
         unit,
         proofs: normalizeProofs(parsed.proofs),
@@ -211,10 +225,16 @@ export function loadWalletSnapshot(mintUrl: string, storage: Storage = localStor
           return !unit || request?.unit.toLowerCase() === unit ? request : undefined;
         })(),
       };
+      revisions.set(snapshot, encoded);
+      return snapshot;
     }
 
     const legacy = storage.getItem(legacyProofKey(mintUrl));
-    if (!legacy) return emptyWalletSnapshot();
+    if (!legacy) {
+      const empty = emptyWalletSnapshot();
+      revisions.set(empty, null);
+      return empty;
+    }
 
     const migrated = {
       version: STATE_VERSION,
@@ -234,17 +254,18 @@ export function saveWalletSnapshot(
   mintUrl: string,
   snapshot: WalletSnapshot,
   storage: Storage = localStorage,
+  previous: WalletSnapshot = snapshot,
 ): void {
-  storage.setItem(
-    stateKey(mintUrl),
-    JSON.stringify({
-      version: STATE_VERSION,
-      unit: normalizeUnit(snapshot.unit),
-      proofs: snapshot.proofs,
-      operations: snapshot.operations,
-      openRequest: snapshot.openRequest,
-    }),
-  );
+  const encoded = JSON.stringify({
+    version: STATE_VERSION,
+    unit: normalizeUnit(snapshot.unit),
+    proofs: snapshot.proofs,
+    operations: snapshot.operations,
+    openRequest: snapshot.openRequest,
+  });
+  checkWalletSnapshot(mintUrl, previous, storage);
+  storage.setItem(stateKey(mintUrl), encoded);
+  revisions.set(snapshot, encoded);
 }
 
 export function loadActiveMint(fallback: string, storage: Storage = localStorage): string {

@@ -32,6 +32,22 @@ class MemoryStorage implements Storage {
 }
 
 describe("wallet storage", () => {
+  it("refuses a stale tab's write before it can undo a new reservation", () => {
+    const storage = new MemoryStorage();
+    const mint = "https://mint.example";
+    const current = loadWalletSnapshot(mint, storage);
+    const stale = loadWalletSnapshot(mint, storage);
+    const bound = { ...current, unit: "rusd" };
+    saveWalletSnapshot(mint, bound, storage, current);
+    const prior = loadWalletSnapshot(mint, storage);
+    const reserved = { ...bound, operations: [{ kind: "add" as const, id: "synthetic", state: "awaiting_payment" as const,
+      amount: 1, unit: "rusd", mintUrl: mint, createdAt: 1, updatedAt: 1, invoice: "synthetic", quoteId: "fake" }] };
+    saveWalletSnapshot(mint, reserved, storage, bound);
+    expect(() => saveWalletSnapshot(mint, stale, storage)).toThrow(/another tab/);
+    expect(() => saveWalletSnapshot(mint, { ...prior }, storage, prior)).toThrow(/another tab/);
+    expect(loadWalletSnapshot(mint, storage).operations).toHaveLength(1);
+  });
+
   it("stores proofs, operations, and the open request in one versioned snapshot", () => {
     const storage = new MemoryStorage();
     const mintUrl = "https://mint.example";

@@ -27,6 +27,20 @@ export interface StoredSwapPreview {
   unselectedProofs?: Proof[];
 }
 
+/** Public binding for a private channel transfer. Signatures and hold secrets stay in the signer. */
+export interface ChannelPayment {
+  profile: string;
+  tenant: string;
+  origin: string;
+  node: string;
+  channel: string;
+  chain: string;
+  mintKey: string;
+  routeFee: string;
+  prepared: string;
+  settledFee?: number;
+}
+
 export type AddCashState =
   | "awaiting_payment"
   | "payment_observed"
@@ -37,6 +51,7 @@ export type AddCashState =
   | "failed";
 
 export interface AddCashOperation extends BaseOperation {
+  hosted?: ChannelPayment;
   kind: "add";
   state: AddCashState;
   quoteId: string;
@@ -102,6 +117,7 @@ export interface StoredMeltQuote {
 }
 
 export interface CashOutOperation extends BaseOperation {
+  hosted?: ChannelPayment;
   kind: "cashout";
   state: CashOutState;
   invoice: string;
@@ -193,6 +209,14 @@ export function presentOperation(operation: WalletOperation): OperationPresentat
       tone: "recoverable", phase: "recoverable", direction: "out",
     };
   }
+  if ("hosted" in operation && operation.hosted && operationNeedsAttention(operation)) {
+    const add = operation.kind === "add";
+    return {
+      title: add ? "Add cash from channel" : "Cash out to channel",
+      stateLabel: "Checking channel settlement", stateShort: "Check channel",
+      tone: "recoverable", phase: "recoverable", direction: add ? "in" : "out",
+    };
+  }
   const item = PRESENTATION[operation.kind][operation.state];
   return { ...item, direction: operation.kind === "add" || operation.kind === "receive" ? "in" : "out" };
 }
@@ -221,6 +245,14 @@ export interface OperationGuidance {
 }
 
 export function operationGuidance(operation: WalletOperation): OperationGuidance {
+  if ("hosted" in operation && operation.hosted && operationNeedsAttention(operation)) {
+    return {
+      known: "This transfer is linked to the private Fiber channel on this browser.",
+      valueStatus: operation.kind === "add" ? "The wallet credits only stored, issued ecash."
+        : "The original payment inputs stay reserved while the result or change is pending.",
+      nextAction: "Open your Fiber channel to check settlement. Do not pay the invoice again.",
+    };
+  }
   if (operation.kind === "add") {
     if (operation.state === "settled") return {
       known: "The mint completed issuance and the resulting proofs were stored.",

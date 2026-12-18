@@ -99,8 +99,11 @@ export class ChainReader {
   }
 
   private async verifyAnchors() {
-    for (const [height, block] of this.anchors) {
-      check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
+    const anchors = [...this.anchors];
+    for (let i = 0; i < anchors.length; i += 2) {
+      await Promise.all(anchors.slice(i, i + 2).map(async ([height, block]) => {
+        check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
+      }));
     }
     check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
   }
@@ -297,5 +300,24 @@ export class ChainReader {
     const observation = await this.observe(binding, inputs);
     await this.verifyAnchors();
     return { genesis, observation };
+  }
+
+  async payment(binding: Binding) {
+    const genesis = await this.anchorTip();
+    const block = this.anchors.values().next().value;
+    hash(block);
+    // Read these at the same anchored tip on every signing turn. Include
+    // pool spends so a funding cell being closed cannot protect a release.
+    const [funding, live, time] = await Promise.all([
+      this.locate(binding.funding_tx_hash),
+      this.live({ tx_hash: binding.funding_tx_hash, index: "0x0" }, true),
+      this.rpc("get_block_median_time", block),
+    ]);
+    check(funding?.hash && live, "ChainConflict");
+    const median = quantity(time);
+    check(median > 0, "ChainConflict");
+    await this.verifyAnchors();
+    const observation = { type: "confirmed", funding, live, spend: null, settlements: [] };
+    return { chain: { genesis, observation }, median };
   }
 }

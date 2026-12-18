@@ -43,13 +43,13 @@ test("checkpoint starts before registration and an unpublished signer can be ret
   }, null, { policy: config(policy) });
 });
 
-async function withChannel(baseURL, run, wallet, enrollDevice) {
+async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
   test.setTimeout(120_000);
   let { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel(wallet);
   const node = complete.pubkey;
   let channel_id = complete.channel_id;
   pending.opening.expires = pending.channel.terms.expires = Date.now() + 100_000;
-  const setup = { invoice: pending.invoice, node, policy: config(policy),
+  const setup = { invoice: pending.invoice, node, policy: config(policy), mintNode: payments?.mintNode,
     lock: { codeHash: policy.wallet.code_hash, hashType: policy.wallet.hash_type, args: policy.wallet.args },
     seed: (page, origin) => enrollDevice
       ? enrollDevice(page, { origin, node, policy: setup.policy, lock: setup.lock }, installChain)
@@ -61,6 +61,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
     control.rpc = async (method, args) => {
+      if (payments?.started && payments.handles(method)) return payments.rpc(method, args, row, idle);
       switch (method) {
         case "list_channels":
           return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
@@ -68,6 +69,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
           opens++;
           if (enrollDevice) {
             opening = args.external_channel_signer;
+            if (payments) payments.opening = opening;
             ({ vectors, complete, proposal, inputs } = await syntheticChannel(wallet, opening));
             idle.channel_id = channel_id = complete.channel_id;
           }
@@ -137,6 +139,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
+          else if (method === "get_block_median_time") result = "0x" + (Date.now() - 5000).toString(16);
           else if (method === "get_transaction") result = window.mined ? {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
           } : window.inPool ? { transaction: { ...signed, hash }, tx_status: { status: "pending" } } : null;
@@ -154,7 +157,11 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
         const response = await send(url, init);
-        const { method } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        const { method, params } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === window.losePayment && !params.request?.dry_run && response.ok) {
+          window.losePayment = null;
+          throw new Error("Synthetic response loss");
+        }
         if (method === lose && response.ok) {
           lose = null;
           throw new Error("Synthetic response loss");
@@ -166,7 +173,9 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
 }
 
 for (const method of ["popup", "redirect"]) {
-  test("hosted setup with JoyID " + method + " reaches readiness after a lost submission", async ({ baseURL }) => {
+  const outcome = method === "popup" ? "recovers RUSD payments after lost replies" : "reaches readiness after a lost submission";
+  test("hosted setup with JoyID " + method + " " + outcome, async ({ baseURL }) => {
+    test.setTimeout(90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
   });
 }
@@ -324,15 +333,16 @@ test("one opening and one funding survive lost replies, provider restart and bro
       const c = client.channel;
       const ready = await c.reconcile(point(), monitor);
       const repeat = await c.reconcile(point(), monitor);
+      const review = await c.reviewClose(point(), 1000, c.profile.funding.policy.funding_deps);
       window.unreachable = true;
       const stopped = await c.reconcile(point(), monitor);
       window.unreachable = false;
       // Resolving the outage invalidates the review. Keep the newly verified
       // checkpoint so the next explicit approval can act on it.
-      const stale = await fault(() => c.close(point(), { force: false, feeRate: 1000 }, monitor));
+      const stale = await fault(() => c.close(point(), { force: false, review }, monitor));
       if (stale !== "SignerConflict") throw new Error("Stale close approval was accepted");
       return [ready, repeat, stopped, point(),
-        await c.close(point(), { force: false, feeRate: 1000 }, monitor)];
+        await c.close(point(), { force: false, review }, monitor)];
     });
     expect(repeat).toEqual(ready);
     expect(ready.stage).toBe("ChannelReady");

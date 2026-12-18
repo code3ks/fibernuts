@@ -1,0 +1,197 @@
+use super::*;
+use fiber_types::HashAlgorithm;
+
+async fn step(private: &[u8], command: Value) -> Result<Transition> {
+    act(private, json!({"kind":"payment","command":command})).await
+}
+
+pub(super) async fn roundtrip(private: &[u8], mut row: Value, observation: &Value) {
+    let saved: Value = serde_json::from_slice(private).unwrap();
+    let material = || {
+        serde_json::from_value(saved["channel"]["request"]["external_channel_signer"].clone())
+            .unwrap()
+    };
+    let mut snapshot = private.to_vec();
+    let evidence = |row: &Value| {
+        json!({"node":node_view(private,row,false),
+        "chain":{"genesis":PUDGE,"observation":observation},"median":TIME-100})
+    };
+    let mut test = v2::payment::vectors(material(), None, TIME);
+    for inbound in [false, true] {
+        let quote = |test: &Value| {
+            json!({"mint":"https://mint.fibernuts.xyz","unit":"rusd","amount":1,
+            "invoice":test["invoice"]["invoice_address"],"expires":TIME+50_000,"id":if inbound{"melt"}else{"mint"}})
+        };
+        let start = json!({"kind":"start","amount":1,"mint_key":test["mintKey"],"evidence":evidence(&row),
+            "quote":if inbound{Value::Null}else{quote(&test)}});
+        if !inbound {
+            for (path, v) in [
+                ("/quote/mint", json!("https://susd.fibernuts.xyz")),
+                ("/quote/unit", json!("susd")),
+                ("/quote/expires", json!(TIME)),
+                ("/quote/amount", json!(2)),
+                ("/mint_key", json!(node())),
+                ("/quote/invoice", json!("fibt1invalid")),
+                ("/quote/invoice", test["mpp"].clone()),
+                ("/evidence/node/protection", Value::Null),
+            ] {
+                let mut altered = start.clone();
+                *altered.pointer_mut(path).unwrap() = v;
+                assert!(step(&snapshot, altered).await.is_err(), "{path}");
+            }
+        }
+        let initial = step(&snapshot, start.clone()).await.unwrap();
+        assert!(step(&initial.private, start).await.is_err());
+        let params = output(&initial)["value"].clone();
+        assert!(params.get("payment_preimage").is_none());
+        if inbound {
+            assert_eq!(params["allow_mpp"], false);
+            test = v2::payment::vectors(
+                material(),
+                serde_json::from_value(params["payment_hash"].clone()).unwrap(),
+                TIME,
+            );
+        } else {
+            assert_eq!(params["dry_run"], true);
+            assert_eq!(params["max_parts"], "0x1");
+            assert_eq!(params["trampoline_hops"], json!([node()]));
+            assert_eq!(params["max_fee_amount"], "0x1388");
+        }
+        let id = output(&initial)["identity"]["payment"]["id"].clone();
+        let mut reply = if inbound {
+            test["invoice"].clone()
+        } else {
+            json!({"payment_hash":test["hash"],"payment_preimage":null,"status":"Created","fee":"0x0",
+              "created_at":"0x1","last_updated_at":"0x1","failed_error":null,"custom_records":null})
+        };
+        let prepared =
+            |r: &Value| json!({"kind":"prepared","id":id,"lookup":false,"result":r.to_string()});
+        let mut changed = reply.clone();
+        if inbound {
+            changed["invoice"]["currency"] = json!("Fibb");
+        } else {
+            changed["fee"] = json!("0x1389");
+        }
+        assert!(step(&initial.private, prepared(&changed)).await.is_err());
+        let review = step(&initial.private, prepared(&reply)).await.unwrap();
+        let discard = json!({"kind":"discard","id":id});
+        let discarded = step(&review.private, discard.clone()).await.unwrap();
+        assert_eq!(output(&discarded)["identity"]["payment"]["finished"], true);
+        let commit = "ab".repeat(32);
+        let dispatch = json!({"kind":"dispatch","id":id,"fee":"0","prepared":commit,"quote":quote(&test),"evidence":evidence(&row)});
+        let mut changed = dispatch.clone();
+        changed["quote"]["invoice"] = json!("fibt1invalid");
+        assert!(step(&review.private, changed).await.is_err());
+        let authorized = step(&review.private, dispatch.clone()).await.unwrap();
+        assert!(step(&authorized.private, discard).await.is_err());
+        if !inbound {
+            let sent = output(&authorized)["value"].clone();
+            assert_eq!(sent["dry_run"], false);
+            assert_eq!(sent["trampoline_hops"], json!([node()]));
+            assert_eq!(sent["max_fee_amount"], "0x0");
+            assert_eq!(sent["max_fee_rate"], "0x0");
+        }
+        assert!(step(&authorized.private, dispatch).await.is_err());
+        snapshot = authorized.private.to_vec();
+        let poll = |r: &Value, row: &Value| json!({"kind":"poll","id":id,"prepared":commit,"result":r.to_string(),"evidence":evidence(row)});
+        reply["status"] = json!(if inbound { "Open" } else { "Inflight" });
+        let pending = step(&snapshot, poll(&reply, &row)).await.unwrap();
+        assert_eq!(output(&pending)["identity"]["payment"]["balanced"], false);
+        snapshot = pending.private.to_vec();
+        let latest = |i: usize| test["vectors"][i]["latest"].clone();
+        row["pending_tlcs"] = json!([test["tlc"]]);
+        for (i, vector) in test["vectors"].as_array().unwrap().iter().enumerate() {
+            if i == 4 {
+                if inbound {
+                    reply["status"] = json!("Received");
+                    let release = poll(&reply, &row);
+                    let mut status = release.clone();
+                    status["evidence"] = Value::Null;
+                    let held = step(&snapshot, status).await.unwrap();
+                    assert!(output(&held)["value"].is_null());
+                    assert_eq!(output(&held)["identity"]["payment"]["status"], "Received");
+                    assert_eq!(output(&held)["identity"]["payment"]["released"], false);
+                    snapshot = held.private.to_vec();
+                    let mut invalid = release.clone();
+                    invalid["evidence"]["median"] = json!(TIME + 90_000_000);
+                    assert!(step(&snapshot, invalid).await.is_err());
+                    let mut invalid = release.clone();
+                    invalid["evidence"]["chain"]["observation"]["live"] = Value::Null;
+                    assert!(step(&snapshot, invalid).await.is_err());
+                    let released = step(&snapshot, release.clone()).await.unwrap();
+                    let repeat = step(&released.private, release).await.unwrap();
+                    assert!(output(&released)["value"] == output(&repeat)["value"]);
+                    let secret: Hash256 = serde_json::from_value(
+                        output(&released)["value"]["settle"]["payment_preimage"].clone(),
+                    )
+                    .unwrap();
+                    assert!(
+                        json!(Hash256::from(HashAlgorithm::CkbHash.hash(secret))) == test["hash"]
+                    );
+                    let mut expired = reply.clone();
+                    expired["status"] = json!("Expired");
+                    assert!(step(&repeat.private, poll(&expired, &row)).await.is_err());
+                    snapshot = repeat.private.to_vec();
+                    reply["status"] = json!("Paid");
+                } else {
+                    reply["status"] = json!("Success");
+                    reply["payment_preimage"] = json!(Hash256::from([42; 32]));
+                    assert!(step(&snapshot, poll(&reply, &row)).await.is_err());
+                    reply["payment_preimage"] = json!(Hash256::from([41; 32]));
+                }
+            }
+            let mut request = poll(&reply, &row);
+            request["evidence"]["node"]["signing"] = json!(vector["status"].to_string());
+            if i == 0 {
+                for (field, value) in [
+                    ("payment_amount", json!("0x1")),
+                    ("inbound", json!(!inbound)),
+                    ("expiry", json!(format!("0x{:x}", TIME + 1000))),
+                    ("expiry", json!(format!("0x{:x}", TIME + 15 * 86_400_000))),
+                    ("hash_algorithm", json!("sha256")),
+                ] {
+                    let mut invalid = request.clone();
+                    let mut status = vector["status"].clone();
+                    status["status"]["settlement"]["tlcs"][0][field] = value;
+                    invalid["evidence"]["node"]["signing"] = json!(status.to_string());
+                    assert!(step(&snapshot, invalid).await.is_err(), "{field}");
+                }
+            }
+            let signed = step(&snapshot, request.clone())
+                .await
+                .unwrap_or_else(|e| panic!("inbound={inbound} transition={i} {e}"));
+            assert!(output(&signed)["value"]["signature"].is_object());
+            let replay = step(&signed.private, request).await.unwrap();
+            assert!(output(&signed)["value"] == output(&replay)["value"]);
+            snapshot = replay.private.to_vec();
+            row["latest_commitment_transaction_hash"] = latest(i);
+            if inbound && i == 2 {
+                let mut held = reply.clone();
+                held["status"] = json!("Received");
+                // The old peer commitment is still unrevoked.
+                assert!(step(&snapshot, poll(&held, &row)).await.is_err());
+            }
+        }
+        row["pending_tlcs"] = json!([]);
+        let stale = step(&snapshot, poll(&reply, &row)).await.unwrap();
+        assert_eq!(output(&stale)["identity"]["payment"]["balanced"], false);
+        row["local_balance"] = json!(if inbound { "0xf4240" } else { "0x0" });
+        row["remote_balance"] = json!(if inbound { "0x0" } else { "0xf4240" });
+        let current = step(&snapshot, poll(&reply, &row)).await.unwrap();
+        assert_eq!(output(&current)["identity"]["payment"]["balanced"], true);
+        let finished = step(
+            &current.private,
+            json!({"kind":"finish","id":id,"prepared":commit}),
+        )
+        .await
+        .unwrap();
+        let ready = next(
+            &finished.private,
+            reconcile(observation, &node_view(private, &row, false), false),
+            "ChannelReady",
+        )
+        .await;
+        assert!(checkpoint(&ready.private)["problem"].is_null());
+        snapshot = ready.private.to_vec();
+    }
+}

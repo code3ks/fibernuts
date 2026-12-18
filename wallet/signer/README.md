@@ -33,7 +33,9 @@ with native Rust after interruptions on either side of the durable write. The ch
 tests also drop opening and funding replies, restart the private gateway, abort a
 wallet-return write and check the resulting checkpoints against the published schema.
 Chrome runs the pinned CCC signer against a simulated JoyID origin and an ephemeral
-P-256 key. The peer, CKB responses, protection monitor and wallet accounts are synthetic.
+P-256 key. The payment test checks 16 more partial signatures, interrupts both
+payment directions and restores issued ecash and cash-out change after lost replies.
+The peer, mint, CKB responses, protection monitor and wallet accounts are synthetic.
 
 To check the JoyID witness with `ckb-debugger` 1.1.1 installed, run
 `(cd wallet && FIBERNUTS_JOYID_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
@@ -44,7 +46,8 @@ It never sends the transaction, contacts the mint or validates the other scripts
 For the opt-in test, start Docker with Compose and run `deploy/lsp/verify-signer.sh` after
 building. It provisions a disposable RC2 node, connects to Pudge and tests registration,
 lost-response recovery, nonce allocation, reload, renewal, epoch revocation and operator
-reapproval in Chrome.
+reapproval in Chrome. It also creates a hash-only RUSD invoice on the disposable
+tenant and checks the open status, expiry bounds, payee and Public T hint.
 The test does not contact the RUSD mint, open a channel, use a funded key or move value.
 It checks for zero open and pending channels and removes the disposable installation.
 
@@ -52,8 +55,9 @@ It checks for zero open and pending channels and removes the disposable installa
 
 The separate `hosted.html` entry adds **Fiber channel setup** to the RUSD home
 screen. SUSD keeps its existing invoice path. Use the same device and browser
-profile to return to a saved opening. Clearing site data can lose the channel
-signer even if JoyID still works. The setup never credits a Cashu balance.
+profile to return to a saved opening or payment. Clearing site data can lose the
+channel signer and ecash even if JoyID still works. Funding a channel alone never
+credits a Cashu balance.
 
 After building the signer, use the reviewed RUSD values in
 [`.env.example`](../.env.example) and set `VITE_SUSD_MINT_URL=https://susd.fibernuts.xyz`
@@ -63,7 +67,7 @@ query logging for the JoyID return and use no third-party resources. Keep this
 origin stable and separate from the public wallet.
 
 Supply `/channel-profile.json` privately, outside the checkout and build output,
-as compact `application/json` with no trailing whitespace. Use exactly two fields,
+as compact `application/json` with no trailing whitespace. For channel setup, use two fields,
 `profile` matching [HostedProfile](../src/hosted/profile.ts) and `preview` set to
 `false`. Include the reviewed [funding policy](../src/hosted/channel.ts), Pudge RPC
 and separate HTTPS `profile.funding.monitor` origin. Use the same native JoyID
@@ -84,7 +88,7 @@ the specified channel and funding hash may it return the same `operation`,
 compact JSON. A challenge echo alone cannot establish coverage. This repository
 does not supply a live monitor. Missing or stale evidence blocks dispatch and
 readiness. The UI requires a new check after navigation, reload, disconnection,
-credential expiry or at most 30 seconds. Readiness does not enable hosted payments.
+credential expiry or at most 30 seconds. Payments require a separate opt-in.
 
 The browser suite runs both JoyID paths from an empty wallet with simulated
 funding and protection, including a lost reply and an issuer change. Run
@@ -215,13 +219,59 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
 4. Inspect both stage and problem. A past `ChannelReady` checkpoint cannot authorize
    a payment. The caller must supply fresh independent protection evidence for the
    same operation and binding. A missing monitor blocks dispatch and readiness.
-   A reviewed `channel.close` request starts reconciliation. An RPC acknowledgement
-   or Fiber's waiting flag cannot establish payout. Keep monitoring the original
+5. For a cooperative close, call `channel.reviewClose(checkpoint, feeRate, cellDeps)`
+   with the independently verified closing dependencies. Check both destination
+   scripts, amounts and fee shares before calling
+   `channel.close(checkpoint, { force: false, review }, monitor)`. Keep the device
+   online. RC2 can publish a commitment after 30 seconds without a signature.
+   The signer checks the live funding cell, both commitments, the current request
+   and the entire approved transaction before answering. If interrupted, reconcile
+   and use `channel.continueClose(checkpoint, monitor)` for the original approval.
+   An RPC acknowledgement or Fiber's waiting flag cannot establish payout.
+   Keep monitoring the original
    funding outpoint and any residual commitment until settlements are confirmed.
    A cooperative close needs both agreed payouts. A force close needs the matching
    commitment and net wallet payout after deducting any CKB supplied for settlement.
    Missing source transactions keep the close pending. If reconciliation changes the
    checkpoint, review it again before approving a close.
+
+## Private RUSD payments
+
+Use a private, approved test setup with an independent protection service and a
+working RUSD route. Keep the public endpoints read-only. To enable the payment
+controls, add a top-level `mintNode` alongside `profile` and `preview`. Use the
+RUSD mint's independently confirmed Fiber payee key, a compressed public key in
+lowercase hex without `0x`. Put the same public key in `PROVIDER_DIR/mint-node`
+and run `node deploy/lsp/tenant-gateway.mjs serve-payments` with the existing
+enrollment, ledger and channel credentials. The signer pins that key on first
+use. The independent chain RPC must also support `get_block_median_time` and
+pool-aware live-cell checks.
+
+- **Add cash from channel** verifies the signed mint invoice and routes
+  through the approved public LSP node as the single trampoline. RC2 includes
+  the full trampoline fee budget in the first hop. Review the exact channel
+  debit, including the routing fee of up to 0.5% of the invoice. A changed
+  first-hop debit cannot be signed.
+  The wallet waits for a verified payment preimage, both signed balances and
+  the original paid mint quote before requesting ecash.
+- **Cash out to channel** creates a hash-only invoice. The mint can charge
+  the input fee and up to the routing reserve. The signer checks live funding,
+  both commitment histories and the recovery window before releasing the
+  preimage. Channel credit and spendable browser change are separate results.
+- **Check transfer** resumes the original operation after an interruption.
+  Keep the tab open while signing. Preserve this browser's data and the
+  provider ledger if any service is unavailable. A missing payment or melt
+  reply never triggers another payment. The channel client disables automatic
+  NUT-19 retries. It checks CDK's paid and issued totals and uses NUT-09
+  with the original blinded outputs for lost issuance or missing change. Cancel
+  review is available only before the dispatch record.
+
+The separate private gateway retains request digests and fee bounds. The
+encrypted device store holds signing material and the hold preimage. The
+existing wallet snapshot stores Cashu proofs, reservations and prepared
+outputs. All three records are needed for recovery. The two browser stores
+commit separately, so an interrupted handoff may need an explicit review or
+status check. A pending or conflicting result blocks another channel payment.
 
 ## Private JoyID integration
 
@@ -255,9 +305,9 @@ Subkeys need additional transaction data and are rejected.
    A fresh approval retires the old continuation. Once recorded, reconcile the
    same outpoint without asking JoyID to sign again.
 
-Public hosted onboarding remains disabled. An independent protection service,
-cooperative close approval, funded watchtower spending and funded testnet validation
-are still required before public payments.
+Public hosted onboarding remains disabled. The supervised test path still needs
+long-lived independent protection, recovery coverage and funded JoyID verification
+before public use.
 
 ## Dependency review
 

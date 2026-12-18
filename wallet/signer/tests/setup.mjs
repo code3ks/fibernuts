@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { deriveKeysetId, getPubKeyFromPrivKey } from "@cashu/cashu-ts";
 import { expect } from "@playwright/test";
+import { simulatedPayments } from "./payments.mjs";
 
 // Public mint identities only. No Cashu operation should be attempted during setup.
 async function mint(page, host, unit) {
@@ -14,7 +15,9 @@ async function mint(page, host, unit) {
   await page.route("https://" + host + "/**", route => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/v1/info") return route.fulfill({ json: { name: "Synthetic " + unit, version: "test/1",
-      pubkey: keys["1"], nuts: { 4: { methods }, 5: { methods }, 7: { supported: true }, 9: { supported: true } } } });
+      pubkey: keys["1"], nuts: { 4: { methods }, 5: { methods }, 7: { supported: true }, 9: { supported: true },
+        19: { ttl: 60, cached_endpoints: ["/v1/mint/fiber", "/v1/melt/fiber"].map(path => ({ method: "POST", path })) },
+      } } });
     if (path === "/v1/keysets") return route.fulfill({ json: { keysets: [{ id, unit, active: true, input_fee_ppk: 0 }] } });
     if (path.startsWith("/v1/keys")) return route.fulfill({ json: { keysets: [{ id, unit, keys }] } });
     return route.abort();
@@ -54,6 +57,7 @@ async function layouts(page, stage) {
 }
 
 export async function exerciseSetup(baseURL, provider, withChannel, method) {
+  const payments = method === "popup" ? simulatedPayments(provider.wallet) : undefined;
   let covered = false, changedMonitor = false, invalidProfile = "asset";
   const enroll = async (page, settings, install) => {
     await mint(page, "mint.fibernuts.xyz", "rusd");
@@ -70,7 +74,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
       if (invalidProfile === "funding") selected.funding = null;
       if (invalidProfile === "monitor") selected.funding.monitor = selected.origin;
       if (changedMonitor) selected.funding.monitor = "https://wrong.invalid";
-      return route.fulfill({ json: { profile: selected, preview: true } });
+      return route.fulfill({ json: { profile: selected, preview: true, mintNode: payments?.mintNode } });
     });
     await page.route(profile.funding.monitor + "/v1/protection", route => covered
       ? route.fulfill({ json: { ...route.request().postDataJSON(), protected_until: Date.now() + 60_000 } })
@@ -206,6 +210,8 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
     await press(page, "Check status");
     await title(page, "Channel ready");
     await layouts(page, "ready");
+    if (payments) await payments.run({ page, press, layouts, install, submitted, restart,
+      coverage: value => { covered = value; } });
     await page.context().setOffline(true);
     await expect(page.getByText("You’re offline")).toBeVisible();
     await title(page, "Check channel readiness");
@@ -222,5 +228,5 @@ export async function exerciseSetup(baseURL, provider, withChannel, method) {
     await expect(btn(page, "Create device signer")).toHaveCount(0);
     expect(counts()).toEqual({ opens: 1, signatures: 2, submissions: 1, closes: 0 });
     expect(provider.prompts).toBe(2);
-  }, provider.wallet, enroll);
+  }, provider.wallet, enroll, payments);
 }

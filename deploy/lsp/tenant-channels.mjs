@@ -54,7 +54,7 @@ function checkOpen({ intent, request: req, supersedes }, approval) {
   return keys;
 }
 
-function checkSignature(req) {
+export function checkSignature(req) {
   fields(req, "channel_id request_id partial_signature next_material");
   requireThat(channel(req.request_id) && channel(req.partial_signature));
   const m = req.next_material;
@@ -93,9 +93,15 @@ function checkInventory(all, pending, prior, known, node) {
     const saved = known.get(id);
     requireThat(saved?.proposal, 409);
     const ctx = JSON.parse(saved.proposal).opening_context;
-    requireThat(row.local_balance === ctx.local_amount, 409);
+    if (saved.local || saved.remote) {
+      const closing = fingerprint([row.local_balance, row.remote_balance]);
+      requireThat(rows.has(id) && row.state.state_flags !== "FUNDING_ABORTED" &&
+        saved.local === closing && saved.remote === closing, 409);
+    } else {
+      requireThat(row.local_balance === ctx.local_amount && (!rows.has(id) || row.remote_balance === ctx.remote_amount), 409);
+    }
     if (rows.has(id)) {
-      requireThat(row.remote_balance === ctx.remote_amount && equal(row.funding_udt_type_script, rusd) &&
+      requireThat(equal(row.funding_udt_type_script, rusd) &&
         typeof row.channel_outpoint === "string" && /^0x[a-f0-9]{64}00000000$/.test(row.channel_outpoint) &&
         (!saved.funding_hash || row.channel_outpoint === saved.funding_hash + "00000000"), 409);
     }
@@ -123,9 +129,14 @@ export function channelLedger(db, approval) {
     operation TEXT NOT NULL, kind TEXT NOT NULL, funding_hash TEXT, PRIMARY KEY (operation,kind)
   ) STRICT;`);
   const latest = db.prepare("SELECT * FROM openings ORDER BY rowid DESC LIMIT 1");
-  const known = db.prepare(`SELECT o.proposal, r.funding_hash FROM openings o LEFT JOIN receipts r
-    ON o.operation=r.operation AND r.kind='submit_signed_funding_tx' WHERE o.channel=?`);
+  const known = db.prepare(`SELECT o.proposal, r.funding_hash, l.fingerprint AS local, p.fingerprint AS remote
+    FROM openings o LEFT JOIN receipts r ON o.operation=r.operation AND r.kind='submit_signed_funding_tx'
+    LEFT JOIN actions l ON l.operation=o.operation AND l.kind='local_balance'
+    LEFT JOIN actions p ON p.operation=o.operation AND p.kind='remote_balance' WHERE o.channel=?`);
   const receipt = db.prepare("SELECT funding_hash FROM receipts WHERE operation=? AND kind=?");
+  const shutdown = db.prepare(`SELECT c.fingerprint=s.fingerprint AS cooperative FROM actions s
+    LEFT JOIN actions c ON c.operation=s.operation AND c.kind='cooperative_close'
+    WHERE s.operation=? AND s.kind='shutdown_channel'`);
   const acknowledge = db.prepare("INSERT INTO receipts VALUES(?,?,?)");
   const insert = db.prepare(`INSERT OR IGNORE INTO openings(operation,signer,request,expires,keys,shutdown)
     VALUES(?,?,?,?,?,?)`);
@@ -227,6 +238,7 @@ export function channelLedger(db, approval) {
     const proposal = JSON.parse(saved.proposal);
     const ctx = proposal.opening_context;
     let kind = method;
+    let closing = false;
     if (method === "create_watch_channel") {
       const keys = JSON.parse(saved.keys);
       requireThat(equal(req, {
@@ -240,10 +252,16 @@ export function channelLedger(db, approval) {
       const current = await rpc("get_channel_signing_status", { channel_id: saved.channel });
       const pending = current?.status;
       requireThat(current?.channel_id === saved.channel && pending?.type === "SignatureRequired" &&
-        pending.request_id === req.request_id && pending.content?.v2?.channel_id === saved.channel &&
-        ["CompleteReceivedCommitment", "SendCommitmentSigned"].includes(pending.transition) &&
-        pending.settlement?.local_amount === ctx.local_amount && pending.settlement.remote_amount === ctx.remote_amount &&
-        equal(pending.settlement.tlcs, []), 409);
+        pending.request_id === req.request_id && pending.content?.v2?.channel_id === saved.channel, 409);
+      closing = pending.transition === "SendClosingSigned";
+      if (closing) {
+        requireThat(shutdown.get(operation)?.cooperative && pending.settlement === null &&
+          pending.content.content?.type === "CooperativeCloseTransaction", 409);
+      } else {
+        requireThat(["CompleteReceivedCommitment", "SendCommitmentSigned"].includes(pending.transition) &&
+          pending.settlement?.local_amount === ctx.local_amount && pending.settlement.remote_amount === ctx.remote_amount &&
+          equal(pending.settlement.tlcs, []), 409);
+      }
       kind += pending.transition;
     } else if (funding) {
       requireThat(channel(params.funding_tx_hash));
@@ -254,9 +272,12 @@ export function channelLedger(db, approval) {
       requireThat(req.force || (rate(req.fee_rate) && equal(req.close_script, JSON.parse(saved.shutdown))));
     }
     guard();
-    requireThat(method === "shutdown_channel" || Date.now() < saved.expires, 409);
+    requireThat(method === "shutdown_channel" || closing || (!shutdown.get(operation) && Date.now() < saved.expires), 409);
     // Record digests before dispatch, never signed transactions or credentials.
     requireThat(lock.run(operation, kind, fingerprint(req)).changes === 1, 409);
+    if (method === "shutdown_channel" && !req.force) {
+      requireThat(lock.run(operation, "cooperative_close", fingerprint(req)).changes === 1, 409);
+    }
     if (!funding && method !== "shutdown_channel") return rpc(method, req);
     const expected = funding ? params.funding_tx_hash : null;
     const prior = receipt.get(operation, kind);

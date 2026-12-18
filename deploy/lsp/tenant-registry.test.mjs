@@ -20,7 +20,7 @@ const asset = {
   args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
 };
 
-function fixture(t, onRead, channels = false) {
+function fixture(t, onRead, channels = false, mintNode) {
   const dir = mkdtempSync(join(tmpdir(), "fibernuts-device-"));
   const path = join(dir, "test.sqlite");
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -31,7 +31,7 @@ function fixture(t, onRead, channels = false) {
   const { node, root, profile, tenant, context, origin } = approval;
   const calls = [];
   const token = hash();
-  const rpc = async (method, params, credential) => {
+  const rpc = async (method, params, credential, guard) => {
     calls.push(method);
     if (method === "lsp_register_tenant") {
       assert.equal(credential, null);
@@ -40,11 +40,11 @@ function fixture(t, onRead, channels = false) {
         expires_at_ms: "0x" + (Date.now() + 3_600_000).toString(16) };
     }
     assert.ok(credential === (method === "lsp_list_tenants" ? null : token));
-    const result = await onRead?.(method, params);
+    const result = await onRead?.(method, params, guard);
     return result === undefined ? { channels: [] } : result;
   };
   enroll(path, approval);
-  let db = registry(path, approval, rpc, channels);
+  let db = registry(path, approval, rpc, channels, mintNode);
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   const signBody = p => {
     const input = header + "." + encode(p);
@@ -75,7 +75,7 @@ function fixture(t, onRead, channels = false) {
           old.close();
         }
       }
-      db = registry(path, approval, rpc, channels);
+      db = registry(path, approval, rpc, channels, mintNode);
     },
   };
 }
@@ -485,4 +485,196 @@ test("only reviewed unit-returning RPCs accept null success", async t => {
   }
   await assert.rejects(fiberRpc("submit_signed_funding_tx", {}, "synthetic", null), denied(403));
   await assert.rejects(fiberRpc("lsp_list_tenants", null, "synthetic", null), denied(403));
+});
+
+async function paymentFixture(t, read) {
+  const channel_id = "0x" + hash();
+  const closed = [];
+  const funding_tx_hash = "0x" + hash();
+  const mintNode = "03" + hash();
+  const script = { code_hash: asset.codeHash, hash_type: "type", args: asset.args };
+  const lock = { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" };
+  const { message, reserve, token, approval, send, ...rest } = fixture(t, async (method, request, guard) => {
+    if (method === "open_channel_with_external_funding") return {
+      channel_id: closed.length ? "0x" + hash() : channel_id, opening_context: { local_amount: request.funding_amount, remote_amount: "0x0" },
+      unsigned_funding_tx: { witnesses: ["0x"] },
+    };
+    if (method === "submit_signed_funding_tx") return { channel_id, funding_tx_hash };
+    if (method === "list_channels") return { channels: request.only_pending ? [] : closed };
+    return read(method, request, guard);
+  }, true, mintNode);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params, overrides = {}) => {
+    const p = message(head, { method, params, bearer: digest(token), ...overrides });
+    if (!overrides.expires && !method.includes("funding")) p.expires = p.issued + 5000;
+    if (!Object.keys(overrides).length) head = p.id;
+    return send(p, token);
+  };
+  const { intent } = reserve(head).params;
+  const { operation } = intent;
+  await dispatch("open_channel_with_external_funding", { intent: { ...intent, amount: "2000000" }, supersedes: null,
+    request: { ...syntheticRequest(approval.node, lock, script), funding_amount: "0x1e8480" } });
+  const fund = () => dispatch("submit_signed_funding_tx", {
+    operation, funding_tx_hash, request: { channel_id, signed_funding_tx: { witnesses: ["0x" + hash()] } },
+  });
+  const replace = (local_balance, remote_balance) => {
+    closed[0] = { channel_id, local_balance, remote_balance, pubkey: approval.node, is_public: false, is_one_way: false,
+      is_acceptor: false, channel_features: "0x1", channel_outpoint: funding_tx_hash + "00000000", pending_tlcs: [],
+      offered_tlc_balance: "0x0", received_tlc_balance: "0x0", funding_udt_type_script: script,
+      shutdown_transaction_hash: "0x" + hash(), state: { state_name: "Closed", state_flags: "COOPERATIVE" } };
+    return dispatch("open_channel_with_external_funding", { supersedes: channel_id,
+      intent: reserve(head).params.intent, request: syntheticRequest(approval.node, lock, script) });
+  };
+  return { ...rest, mintNode, provider: approval.node, script, lock, dispatch, fund, replace,
+    scope: { channel_id, operation, payment: hash().slice(0, 32), payment_hash: "0x" + hash() } };
+}
+
+test("only a recorded cooperative shutdown permits the matching closing signature after restart", async t => {
+  for (const force of [false, true]) {
+    const { scope, lock, dispatch, fund, restart, calls } = await paymentFixture(t, method => {
+      if (method === "shutdown_channel") return null;
+      if (method === "get_channel_signing_status") return { channel_id, status: pending };
+      if (method === "submit_channel_signature") return { type: "Applied" };
+      throw new Error("Unexpected method");
+    });
+    const { operation, channel_id } = scope;
+    const request_id = "0x" + hash();
+    const pending = { type: "SignatureRequired", transition: "SendClosingSigned", settlement: null, request_id,
+      content: { v2: { channel_id }, content: { type: "CooperativeCloseTransaction" } } };
+    const request = { channel_id, request_id, partial_signature: "0x" + hash(), next_material: null };
+    const submit = () => dispatch("submit_channel_signature", { operation, request });
+    await fund();
+    await assert.rejects(submit(), denied(409));
+    await dispatch("shutdown_channel", { operation, request: force ? { channel_id, force } :
+      { channel_id, force, close_script: lock, fee_rate: "0x3e8" } });
+    restart();
+    await assert.rejects(fund(), denied(409));
+    pending.content.content.type = "CommitmentTransaction";
+    await assert.rejects(submit(), denied(409));
+    pending.content.content.type = "CooperativeCloseTransaction";
+    if (force) await assert.rejects(submit(), denied(409));
+    else {
+      await submit();
+      request.partial_signature = "0x" + hash();
+      await assert.rejects(submit(), denied(409));
+    }
+    assert.equal(calls.filter(m => m === "submit_channel_signature").length, force ? 0 : 1);
+  }
+});
+
+test("a lost RUSD payment cannot be dispatched again, repriced or moved to a different channel", async t => {
+  let pending;
+  const { dispatch, scope, fund, mintNode, provider, script, restart, calls, replace } = await paymentFixture(t, (method, args) => {
+    if (method === "get_channel_signing_status") return { channel_id: scope.channel_id, status: pending };
+    if (method === "submit_channel_signature") return { type: "Applied" };
+    if (method === "get_payment") return { status: "Inflight" };
+    if (method !== "send_payment") throw new Error("Unexpected method");
+    if (!args.dry_run) throw new Denied(503);
+    return { payment_hash: scope.payment_hash, status: "Created", fee: "0x7" };
+  });
+  const { payment_hash, channel_id } = scope;
+  const probe = { invoice: "fibt10000001" + "a".repeat(150), payment_hash, amount: "0xf4240",
+    trampoline_hops: [provider],
+    target_pubkey: mintNode, udt_type_script: script, max_parts: "0x1", keysend: false, allow_self_payment: false,
+    dry_run: true, max_fee_amount: "0x1388", max_fee_rate: "0x5", tlc_expiry_limit: "0x48190800" };
+  const send = (request, change = {}, overrides) => dispatch("send_payment", { ...scope, request, ...change }, overrides);
+  await assert.rejects(send(probe), denied(409));
+  await fund();
+  for (const bad of [{ mint: "https://susd.fibernuts.xyz" }, { unit: "susd" }, { tenant: hash() },
+    { expires: Date.now() - 1 }, { expires: Date.now() + 45_000 }]) {
+    await assert.rejects(send(probe, {}, bad), denied(403));
+  }
+  for (const bad of [{ max_parts: "0x2" }, { keysend: true }, { allow_self_payment: true }, { max_fee_amount: "0x1389" },
+    { trampoline_hops: undefined }, { trampoline_hops: [mintNode] }, { trampoline_hops: [provider, "02" + hash()] },
+    { payment_hash: "0x" + hash() }, { target_pubkey: "02" + hash() }, { udt_type_script: { ...script, args: "0x01" } }]) {
+    await assert.rejects(send({ ...probe, ...bad }), denied(403));
+  }
+  await assert.rejects(send(probe, { channel_id: "0x" + hash() }), denied(409));
+  await send(probe);
+  const pay = { ...probe, dry_run: false, max_fee_amount: "0x7", max_fee_rate: "0x1" };
+  await assert.rejects(send({ ...pay, invoice: pay.invoice + "a" }), denied(409));
+  await assert.rejects(send({ ...pay, max_fee_amount: "0x6" }), denied(409));
+  await assert.rejects(send(pay), denied(503));
+  restart();
+  await assert.rejects(send(pay), denied(409));
+  await assert.rejects(send(probe, { payment: hash().slice(0, 32) }), denied(409));
+  await dispatch("get_payment", { ...scope, request: { payment_hash } });
+  await assert.rejects(dispatch("get_invoice", { ...scope, request: { payment_hash } }), denied(403));
+  const request = { channel_id, request_id: "0x" + hash(), partial_signature: "0x" + hash(), next_material: null };
+  const tlc = { payment_hash, inbound: false, payment_amount: "0xf4240" };
+  pending = { type: "SignatureRequired", request_id: request.request_id, content: { v2: { channel_id } },
+    transition: "SendCommitmentSigned", settlement: { tlcs: [tlc] } };
+  const submit = (edits = {}) => dispatch("submit_payment_signature", { ...scope, request: { ...request, ...edits } });
+  await assert.rejects(submit(), denied(409));
+  tlc.payment_amount = "0xf4247";
+  await submit();
+  restart();
+  await assert.rejects(submit({ partial_signature: "0x" + hash() }), denied(409));
+  assert.equal(calls.filter(m => m === "send_payment").length, 2);
+  assert.equal(calls.filter(m => m === "submit_channel_signature").length, 1);
+  for (const remote of [false, true]) {
+    pending = { ...pending, request_id: "0x" + hash(),
+      transition: remote ? "SendCommitmentSigned" : "CompleteReceivedCommitment",
+      settlement: { for_remote: remote, local_amount: "0xf4239", remote_amount: "0xf4247", tlcs: [] } };
+    await submit({ request_id: pending.request_id });
+    if (!remote) await assert.rejects(replace("0xf4239", "0xf4247"), denied(409));
+  }
+  restart();
+  await assert.rejects(replace("0x1e8480", "0x0"), denied(409));
+  await assert.rejects(replace("0xf4240", "0xf4240"), denied(409));
+  await replace("0xf4239", "0xf4247");
+});
+
+test("an expired authorization cannot release a preimage after a slow provider check", async t => {
+  let released = false;
+  const { dispatch, scope, fund, script } = await paymentFixture(t, (method, _, guard) => {
+    if (method === "settle_invoice") {
+      const later = Date.now() + 5001;
+      t.mock.method(Date, "now", () => later);
+      guard();
+      released = true;
+    }
+    return {};
+  });
+  await fund();
+  const { payment_hash } = scope;
+  await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+    hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  await assert.rejects(dispatch("settle_invoice", { ...scope,
+    request: { payment_hash, payment_preimage: "0x" + hash() } }), denied(409));
+  assert.equal(released, false);
+});
+
+test("only the same held invoice can be looked up and settled after restart, without storing secrets", async t => {
+  const { dispatch, scope, fund, script, restart, calls, path } = await paymentFixture(t, () => ({}));
+  await fund();
+  const { payment_hash } = scope;
+  const payment_preimage = "0x" + hash();
+  const request = { payment_hash, amount: "0xf4240", udt_type_script: script, hash_algorithm: "ckb_hash",
+    currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false };
+  const invoice = edits => dispatch("new_invoice", { ...scope, request: { ...request, ...edits } });
+  for (const bad of [{ payment_preimage }, { allow_mpp: true }, { currency: "Fibb" }, { expiry: "0x1" },
+    { final_expiry_delta: "0x1" }, { hash_algorithm: "sha256" }, { amount: "0x1" }]) {
+    await assert.rejects(invoice(bad), denied(403));
+  }
+  await invoice();
+  restart();
+  await assert.rejects(invoice(), denied(409));
+  await dispatch("get_invoice", { ...scope, request: { payment_hash } });
+  const settle = (secret, changes) => dispatch("settle_invoice", {
+    ...scope, ...changes, request: { payment_hash, payment_preimage: secret },
+  });
+  await assert.rejects(settle(payment_preimage, { operation: hash().slice(0, 32) }), denied(409));
+  await settle(payment_preimage);
+  restart();
+  await assert.rejects(settle("0x" + hash()), denied(409));
+  await settle(payment_preimage);
+  assert.equal(calls.filter(m => m === "new_invoice").length, 1);
+  const db = new DatabaseSync(path);
+  try {
+    const saved = JSON.stringify([db.prepare("SELECT * FROM actions").all(), db.prepare("SELECT * FROM transfers").all()]);
+    assert.ok(!saved.includes(payment_preimage) && !saved.includes(payment_hash));
+  } finally { db.close(); }
 });

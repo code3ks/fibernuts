@@ -3,6 +3,10 @@ import { describe, expect, it } from "vitest";
 import { safeErrorMessage } from "./errors";
 
 describe("safe wallet error messages", () => {
+  it("hides the amount prefix as well as the payload of a hosted invoice", () => {
+    expect(safeErrorMessage("failure fibt20000001" + "q".repeat(120))).toBe("failure [redacted Fiber invoice]");
+  });
+
   it("redacts bearer data and user-linked payment payloads", () => {
     const token = `cashuB${"a".repeat(80)}`;
     const request = `creqA${"b".repeat(80)}`;
