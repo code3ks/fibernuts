@@ -16,7 +16,8 @@ const invoice = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709
 function disposableRpc(node, method, params, token) {
   if (!/^signer-fibernuts-signer[a-z0-9]{8}$/.test(process.env.COMPOSE_PROJECT_NAME ?? "")) throw new Error("Expected isolated project");
   return new Promise((resolve, reject) => {
-    const files = ["tenant-gateway.mjs", "tenant-registry.mjs", "tenant-scope.mjs", "tenant-channels.mjs", "signer-drill.mjs"];
+    const files = ["tenant-gateway.mjs", "tenant-registry.mjs", "tenant-scope.mjs", "tenant-channels.mjs",
+      "tenant-payments.mjs", "signer-drill.mjs"];
     const child = execFile("docker", [
       "compose", "-f", "compose.yaml", "-f", "compose.drill.yaml", "run", "--rm", "--no-deps", "-T",
       ...files.flatMap(name => ["-v", path + "/" + name + ":/operator/" + name + ":ro"]),
@@ -82,7 +83,10 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
     async function rpc(method, params, token) {
       if (realNode) {
         const result = await disposableRpc(node, method, params, token);
-        if (method === "lsp_register_tenant") control.registered++;
+        if (method === "lsp_register_tenant") {
+          control.registered++;
+          control.checkHold = () => disposableRpc(node, "check_hold", { payee: result.tenant.invoice_pubkey }, result.access_token);
+        }
         return result;
       }
       if (method === "lsp_register_tenant") {
@@ -104,7 +108,7 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
     }
     enroll(ledger, approval);
     const start = async () => {
-      server = gateway({ tls, ledger, approval, wallet: baseURL, rpc, channels: !!fixture.policy });
+      server = gateway({ tls, ledger, approval, wallet: baseURL, rpc, channels: !!fixture.policy, mintNode: fixture.mintNode });
       server.listen(port, "127.0.0.1");
       await once(server, "listening");
     };

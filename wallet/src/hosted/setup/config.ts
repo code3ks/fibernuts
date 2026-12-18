@@ -45,6 +45,7 @@ export interface SetupConfig {
   address: string;
   monitor: ProtectionMonitor;
   preview: boolean;
+  mintNode?: string;
 }
 
 export async function loadSetup(): Promise<SetupConfig> {
@@ -53,10 +54,12 @@ export async function loadSetup(): Promise<SetupConfig> {
   try {
     const response = await fetch("./channel-profile.json", { ...options, signal: AbortSignal.timeout(10_000) });
     check(response.status === 200, "Unavailable");
-    data = await readJson(response) as { profile: HostedProfile; preview: boolean };
+    data = await readJson(response) as { profile: HostedProfile; preview: boolean; mintNode?: string };
   } catch (error) { throw error instanceof SignerError ? error : new SignerError("Unavailable"); }
-  check(data && Object.keys(data).length === 2 && typeof data.preview === "boolean");
+  check(data && Object.keys(data).length === (data.mintNode === undefined ? 2 : 3) && typeof data.preview === "boolean");
   const profile = bindProfile(data.profile);
+  const { mintNode } = data;
+  check(mintNode === undefined || (typeof mintNode === "string" && /^0[23][0-9a-f]{64}$/.test(mintNode) && mintNode !== profile.node));
   const funding = profile.funding;
   const known = await testnet.getKnownScript(ccc.KnownScript.JoyId);
   check(funding && profile.wallet.codeHash === known.codeHash && profile.wallet.hashType === known.hashType &&
@@ -67,5 +70,5 @@ export async function loadSetup(): Promise<SetupConfig> {
   check(monitor && monitor !== location.origin);
   if (data.preview) check(new URL(funding.rpc).hostname.endsWith(".invalid"));
   const address = ccc.Address.fromScript(profile.wallet, testnet).toString();
-  return { profile, address, preview: data.preview, monitor: protectionMonitor(monitor) };
+  return { profile, address, preview: data.preview, monitor: protectionMonitor(monitor), mintNode };
 }

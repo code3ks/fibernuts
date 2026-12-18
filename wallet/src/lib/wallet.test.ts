@@ -77,7 +77,8 @@ describe("cash-out change recovery", () => {
     const method = { methods: [{ unit: "susd", method: "fiber", min_amount: 1, max_amount: 500 }], disabled: false };
     cashu.loadMintFromCache({
       name: "Synthetic", pubkey: serializeMintKeys(pair.pubKeys)["1"], version: "mock/1.0", contact: [],
-      nuts: { "4": method, "5": method, "9": { supported: true } },
+      nuts: { "4": method, "5": method, "9": { supported: true },
+        "19": { ttl: 60, cached_endpoints: [{ method: "POST", path: "/v1/mint/fiber" }, { method: "POST", path: "/v1/swap" }] } },
     }, {
       mintUrl, savedAt: Date.now(),
       keysets: [{ id, unit: "susd", active: true, input_fee_ppk: 1, keys: serializeMintKeys(pair.pubKeys) }],
@@ -100,6 +101,14 @@ describe("cash-out change recovery", () => {
     const restore = vi.spyOn(cashu.mint, "restore").mockResolvedValue(response);
     return { wallet, reservation, blanks, sign, response, restore };
   }
+
+  it("isolates single-attempt requests without changing the main wallet's NUT-19 behavior", () => {
+    const { wallet, reservation } = fixture();
+    const isolated = wallet.withoutAutomaticRetries();
+    expect(isolated.profile.supportsReplaySafeMint).toBe(false);
+    expect(isolated.recognizesProofKeysets(reservation.reservedProofs)).toBe(true);
+    expect(wallet.profile).toMatchObject({ supportsReplaySafeMint: true, supportsReplaySafeSwap: true });
+  });
 
   it("unblinds sparse and reordered NUT-09 pairs against the exact stored blanks", async () => {
     const { wallet, reservation, blanks, restore } = fixture();

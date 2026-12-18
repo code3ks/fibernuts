@@ -38,6 +38,72 @@ function reader(reply: (method: string, param: unknown) => unknown) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe("payment protection", () => {
+  it.each(["live", "spent", "reorg", "no median", "unconfirmed"])("checks the funding cell at a consistent tip (%s)", async state => {
+    let tips = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+      if (method === "get_transaction" && state !== "unconfirmed") return mined(binding.funding_tx_hash, coin.out_point);
+      if (method === "get_live_cell") return state === "spent" ? { status: "dead", cell: null }
+        : { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
+      if (method === "get_block_median_time") {
+        expect(param).toBe(id("5"));
+        return state === "no median" ? "0x0" : "0x123";
+      }
+    });
+    if (state !== "live") {
+      await expect(chain.payment(binding)).rejects.toMatchObject({ reason: "ChainConflict" });
+      return;
+    }
+    const result = await chain.payment(binding);
+    expect(result.median).toBe(0x123);
+    expect(result.chain.observation.funding.confirmations).toBe(4);
+    const queries = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(queries.find(q => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+  });
+});
+
+describe("commitment withdrawal", () => {
+  it.each(["live", "peer first", "pool spend", "reorg", "wrong header", "unmined"])(
+    "checks the actual commitment lineage and epoch anchors (%s)", async state => {
+      const funding = binding.funding_tx_hash, origin = id("b"), child = id("d");
+      const commitment = { ...coin.output, type: script(RUSD), lock: config.policy.commitment_lock };
+      const spend = mined(origin, point(funding));
+      spend.transaction.outputs = [commitment];
+      const parent = mined(child, point(origin));
+      parent.transaction.outputs = [commitment];
+      let tips = 0, searches = 0;
+      const chain = reader((method, param) => {
+        if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+        if (method === "get_transaction") {
+          if (param === funding) return mined(funding, coin.out_point);
+          if (state === "unmined") return { ...spend, tx_status: { status: "pending" } };
+          return param === origin ? spend : parent;
+        }
+        if (method === "get_transactions") {
+          const tx_hash = [origin, ...(state === "peer first" ? [child] : [])][searches++];
+          return { objects: tx_hash ? [{ io_type: "input", tx_hash }] : [] };
+        }
+        if (method === "get_live_cell") return (param as OutPoint).tx_hash === funding || state === "pool spend"
+          ? { status: "dead", cell: null } : { status: "live", cell: { output: commitment, data: { content: coin.data } } };
+        if (method === "get_header") return { hash: state === "wrong header" ? id("7") : param,
+          number: param === id("4") ? "0x10" : "0x13", epoch: param === id("4") ? "0x10000000001" : "0x10000000002" };
+        if (method === "get_block_median_time") return "0x123";
+      });
+      if (!["live", "peer first"].includes(state)) {
+        await expect(chain.payout(binding)).rejects.toMatchObject({ reason: "ChainConflict" });
+        return;
+      }
+      const expected = state === "peer first" ? child : origin;
+      const result = await chain.payout(binding);
+      expect(result).toMatchObject({ genesis: PUDGE, median: 0x123, mined_epoch: 0x10000000001,
+        tip_epoch: 0x10000000002, spend: { hash: origin }, live: { out_point: point(expected) } });
+      expect(result.child?.hash ?? null).toBe(state === "peer first" ? child : null);
+      const requests = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+      expect(requests.filter(q => q.method === "get_live_cell").at(-1).params).toEqual([point(expected), true, true]);
+    });
+});
+
 describe("wallet cell discovery", () => {
   const indexed = { out_point: coin.out_point, output: { lock, type: script(RUSD), capacity: "0x43aeb1900" },
     output_data: "0x40420f" + "00".repeat(13), tx_index: "0x2", block_number: "0x12" };

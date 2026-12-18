@@ -92,6 +92,10 @@ impl Drop for State {
 enum Command {
     Create,
     Inspect,
+    RecordRequest {
+        payment: String,
+        envelope: String,
+    },
     Checked,
     Channel {
         expected: Option<channel::Checkpoint>,
@@ -227,6 +231,8 @@ fn info(state: &State, session: &HostedSession<Transaction>) -> Value {
         "openingAttempted": state.channel.as_ref().is_some_and(channel::Journal::recovering_proposal),
         "renewalPending": state.channel.as_ref().is_some_and(|record|record.renewal_pending),
         "checkpoint": state.channel.as_ref().map(|record| &record.point),
+        "payment": state.channel.as_ref().and_then(channel::Journal::payment_view),
+        "balances": state.channel.as_ref().and_then(channel::Journal::balance_view),
         "channels": inventory::active(state).map(|id| format!("0x{id}")).collect::<Vec<_>>(),
         "unresolved": session.state().bindings.keys().any(|id| {
             state.bound.get(&hex::encode(id.as_ref())).is_some_and(signing::BoundOpening::unresolved)
@@ -243,6 +249,14 @@ async fn execute(
 ) -> Result<Value> {
     let reply = match command {
         Command::Create | Command::Inspect => info(state, &session),
+        Command::RecordRequest { payment, envelope } => {
+            state
+                .channel
+                .as_mut()
+                .ok_or(CONFLICT)?
+                .record_request(&payment, envelope)?;
+            Value::Null
+        }
         Command::Channel { expected, action } => {
             let mut reply =
                 Box::pin(channel::apply(state, &mut session, expected, *action, now)).await?;

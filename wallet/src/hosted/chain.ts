@@ -99,8 +99,11 @@ export class ChainReader {
   }
 
   private async verifyAnchors() {
-    for (const [height, block] of this.anchors) {
-      check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
+    const anchors = [...this.anchors];
+    for (let i = 0; i < anchors.length; i += 2) {
+      await Promise.all(anchors.slice(i, i + 2).map(async ([height, block]) => {
+        check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
+      }));
     }
     check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
   }
@@ -297,5 +300,48 @@ export class ChainReader {
     const observation = await this.observe(binding, inputs);
     await this.verifyAnchors();
     return { genesis, observation };
+  }
+
+  // Locate the commitment from the enrolled funding outpoint. An LSP
+  // template alone cannot select an input or establish its relative age.
+  async payout(binding: Binding) {
+    const genesis = await this.anchorTip();
+    const tip = this.anchors.values().next().value;
+    hash(tip);
+    const view = await this.observe(binding, []);
+    check(view.type === "confirmed" && view.spend && !view.live && view.settlements.length <= 1, "ChainConflict");
+    const parent = view.settlements[0] ?? view.spend;
+    const epoch = async (block: string, number: number) => {
+      const header = await this.rpc<{ hash: string; number: string; epoch: string }>("get_header", block);
+      check(header?.hash === block && quantity(header.number) === number, "ChainConflict");
+      return quantity(header.epoch);
+    };
+    const [live, mined_epoch, tip_epoch, time] = await Promise.all([
+      this.live({ tx_hash: parent.hash, index: "0x0" }, true),
+      epoch(parent.block_hash, this.tip - parent.confirmations + 1),
+      epoch(tip, this.tip), this.rpc("get_block_median_time", tip),
+    ]);
+    check(live && quantity(time) > 0, "ChainConflict");
+    await this.verifyAnchors();
+    return { genesis, spend: view.spend, child: view.settlements[0] ?? null, live, mined_epoch, tip_epoch, median: quantity(time) };
+  }
+
+  async payment(binding: Binding) {
+    const genesis = await this.anchorTip();
+    const block = this.anchors.values().next().value;
+    hash(block);
+    // Read these at the same anchored tip on every signing turn. Include
+    // pool spends so a funding cell being closed cannot protect a release.
+    const [funding, live, time] = await Promise.all([
+      this.locate(binding.funding_tx_hash),
+      this.live({ tx_hash: binding.funding_tx_hash, index: "0x0" }, true),
+      this.rpc("get_block_median_time", block),
+    ]);
+    check(funding?.hash && live, "ChainConflict");
+    const median = quantity(time);
+    check(median > 0, "ChainConflict");
+    await this.verifyAnchors();
+    const observation = { type: "confirmed", funding, live, spend: null, settlements: [] };
+    return { chain: { genesis, observation }, median };
   }
 }

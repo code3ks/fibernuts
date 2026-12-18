@@ -8,6 +8,7 @@ import { mountWallet } from "../../mount";
 import { supportsSetup } from "./config";
 import { ChannelSetup } from "./controller";
 import { FundingDetails } from "./FundingDetails";
+import { Payments } from "./Payments";
 import { guidance, labels, problems } from "./guidance";
 import { afterSigning, exact, nextAction, permitted, ready, type Action, type Progress } from "./progress";
 import "./setup.css";
@@ -48,7 +49,8 @@ function useAvailability(view: Progress) {
     window.addEventListener("offline", offline);
     document.addEventListener("visibilitychange", update);
     const now = Date.now();
-    const next = Math.min(...[view.readyUntil, view.expiry, view.intent?.expires].flatMap(t => t && t > now ? [t] : []));
+    const next = Math.min(...[view.readyUntil, view.expiry, view.intent?.expires, view.payment?.expires]
+      .flatMap(t => t && t > now ? [t] : []));
     const timer = Number.isFinite(next) ? window.setTimeout(update, Math.min(next - now + 1, 2_147_483_647)) : undefined;
     return () => {
       clearTimeout(timer);
@@ -56,7 +58,7 @@ function useAvailability(view: Progress) {
       window.removeEventListener("offline", offline);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [tick, view.expiry, view.intent?.expires, view.readyUntil]);
+  }, [tick, view.expiry, view.intent?.expires, view.payment?.expires, view.readyUntil]);
   return navigator.onLine;
 }
 
@@ -72,7 +74,7 @@ function Steps({ view, done }: { view: Progress; done: boolean }) {
   );
 }
 
-const Screen: HostedUI["Screen"] = ({ context, status, onDone }) => {
+const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const view = useProgress();
   const [amount, setAmount] = useState(() => view.estimate ? exact(view.estimate.amount) : "");
   const heading = useRef<HTMLHeadingElement>(null);
@@ -88,6 +90,13 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone }) => {
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
+  const keyChanged = view.payment && view.payment.mintKey !== view.config?.mintNode;
+  const activePayment = view.payment && !view.payment.finished;
+  const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
+  const payments = view.point?.stage === "ChannelReady" || (closing && !view.another &&
+    (activePayment || view.payment?.balanced));
+  const canObserve = action === "check" && (view.point?.stage === "Closing" ||
+    (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
 
   useEffect(() => {
     if (compatible && online && !view.config && !busy && !view.fault) void setup.run(view, "load");
@@ -123,9 +132,16 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone }) => {
         : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
           Return to the wallet and check the mint connection before starting a new channel.
         </Notice>}
-      {issue && <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
+      {issue && (!activePayment || view.fault || action === "register") &&
+        <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
         {issue === "Unavailable" && !view.config ? "Ask the operator to check the private setup profile, then retry." : problems[issue]}
       </Notice>}
+      {keyChanged && payments &&
+        <Notice tone="recoverable" title="Channel payments paused">
+          Ask the operator to restore the original RUSD mint node in the private profile. Keep your browser data.
+        </Notice>}
+      {payments && view.config?.mintNode && !keyChanged &&
+        <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
         value={amount} onChange={setAmount} disabled={!!busy} hint="Use up to eight decimal places." />}
       {pending ? <details className="channel-receipt">
@@ -144,8 +160,9 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone }) => {
       <div className="channel-actions">
         {action === "register" && view.enrollment &&
           <Button variant="secondary" icon={Download} onClick={downloadEnrollment} disabled={!!busy}>Download public enrollment</Button>}
-        {done && <Button onClick={onDone}>Return to wallet</Button>}
-        {button(action, !done)}
+        {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
+        {(!activePayment || action === "register" || action === "load" || canObserve) &&
+          button(action, !done && !activePayment)}
         {action === "propose" && button("edit")}
         {action === "wallet" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}
@@ -159,6 +176,6 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone }) => {
 mountWallet({
   Entry, Screen,
   get returning() { return setup.returning; },
-  get busy() { return !!setup.snapshot.busy; },
+  get busy() { return !!setup.snapshot.busy || !!setup.snapshot.paying; },
   leave: () => setup.leave(),
 });

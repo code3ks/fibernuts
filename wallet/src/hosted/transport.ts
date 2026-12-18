@@ -2,7 +2,8 @@ import { check, type Approval, type HostedProfile, randomId, sha256, SignerError
 import type { Vault } from "./vault";
 
 type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
-  | "get_watchtower_signing_status" | "reserve_opening"
+  | "send_payment" | "get_payment" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
+  | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
 const MAX_RESPONSE = 256 * 1024;
@@ -61,20 +62,27 @@ export class Transport {
       ? null : await vault.step<string>({ type: "access" });
     const now = Date.now();
     const id = randomId();
+    const signedPayment = ["send_payment", "new_invoice", "settle_invoice", "submit_payment_signature"].includes(method);
+    // Enforce the lease on the gateway too, including after a delayed delivery.
+    const expires = Math.min(now + 30_000, protectedUntil ?? (signedPayment ? 0 : now + 30_000));
+    check(Number.isSafeInteger(expires) && expires > now, "ProtectionUnavailable");
     const scope = {
       profile: approval.profile, context: approval.context, tenant: approval.tenant,
       aud: profile.origin, node: profile.node, chain: profile.chain,
       asset: profile.asset, mint: profile.mint, unit: profile.unit,
     };
     const payload = {
-      ...scope, id, previous: head, issued: now, expires: now + 30_000,
+      ...scope, id, previous: head, issued: now, expires,
       method, params, bearer: token ? await sha256(token) : null,
     };
     const signingInput = header + "." + base64url(utf8.encode(JSON.stringify(payload)));
     const signature = await crypto.subtle.sign(
       { name: "ECDSA", hash: "SHA-256" }, vault.device.signer, utf8.encode(signingInput),
     );
-    if (method !== "head") await vault.step({ type: "inspect" }, { pending: id, checkedAt: null });
+    const envelope = signingInput + "." + base64url(new Uint8Array(signature));
+    if (method !== "head") await vault.step(signedPayment
+      ? { type: "record_request", payment: (params as { payment: string }).payment, envelope }
+      : { type: "inspect" }, { pending: id, checkedAt: null });
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
     try {
@@ -83,16 +91,16 @@ export class Transport {
       // Enforce the signed wall-clock window at both ends of the durable write.
       const fresh = () => {
         const time = Date.now();
+        if (protectedUntil !== undefined) check(time < protectedUntil, "ProtectionUnavailable");
         check(!request.aborted && time >= payload.issued && time < payload.expires, "Unavailable");
       };
       fresh();
       // The signer and pending cursor writes may outlive a protection lease.
-      if (method === "submit_signed_funding_tx" || protectedUntil !== undefined) {
-        check(protectedUntil && Number.isSafeInteger(protectedUntil) &&
-          Date.now() < protectedUntil, "ProtectionUnavailable");
+      if (signedPayment || method === "submit_signed_funding_tx" || method === "submit_watchtower_signature") {
+        check(Number.isSafeInteger(protectedUntil), "ProtectionUnavailable");
       }
       const response = await fetch(profile.origin + "/v1/tenant", {
-        method: "POST", headers, body: signingInput + "." + base64url(new Uint8Array(signature)),
+        method: "POST", headers, body: envelope,
         cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
         signal: request,
       });

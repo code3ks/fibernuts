@@ -10,6 +10,43 @@ type Reason = "AuthExpired" | "ScopeMismatch" | "UnknownData" | "SignerUnavailab
   | "StorageFailure" | "UnknownOutcome" | "ChainConflict" | "ProtectionUnavailable";
 
 export interface Binding { channel_id: string; funding_tx_hash: string }
+export interface PaymentView {
+  id: string;
+  mintKey: string;
+  amount: number;
+  inbound: boolean;
+  hash: string;
+  expires: number;
+  fee: string;
+  prepared: string | null;
+  status: "Preparing" | "Review" | "Dispatched" | "Created" | "Inflight" | "Success" |
+    "Open" | "Received" | "Paid" | "Failed";
+  released: boolean;
+  balanced: boolean;
+  finished: boolean;
+}
+
+export interface CloseReview {
+  fee_rate: number;
+  local_fee: number;
+  remote_fee: number;
+  transaction: FundingTransaction;
+}
+
+export interface PayoutReview {
+  request_id: string;
+  expires_at_ms: number;
+  fee_rate: number;
+  fee: number;
+  transaction: FundingTransaction;
+}
+
+export interface PaymentQuote {
+  mint: string; unit: string; id: string; invoice: string; amount: number; expires: number;
+}
+
+interface Offer { invoice: string | null; quote: PaymentQuote | null }
+interface Instruction { signature?: unknown; settle?: unknown; until?: number }
 export interface Checkpoint {
   version: 1;
   profile: string;
@@ -114,6 +151,8 @@ export class HostedChannel {
 
   get openingAttempted() { return this.#owner.identity().openingAttempted === true; }
   get renewalPending() { return this.#owner.identity().renewalPending === true; }
+  get payment() { return structuredClone(this.#owner.identity().payment ?? null); }
+  get balances() { return structuredClone(this.#owner.identity().balances ?? null); }
 
   /** Explicit approval after expiry. Never changes an opening or dispatches funding. */
   renewOpening(expected: Checkpoint, expires: number) {
@@ -234,6 +273,112 @@ export class HostedChannel {
     return { all, pending, signing, tower, online, protection };
   }
 
+  async #evidence(signal: AbortSignal, monitor: ProtectionMonitor) {
+    const binding = this.checkpoint?.binding;
+    check(binding && this.checkpoint?.stage === "ChannelReady", "SignerConflict");
+    const node = await this.#node(signal, monitor);
+    check(node.protection && node.signing && node.online, "ProtectionUnavailable");
+    const funding = await new ChainReader(this.#config, signal).payment(binding);
+    signal.throwIfAborted();
+    check(node.protection.protected_until > Date.now(), "ProtectionUnavailable");
+    return { node, ...funding };
+  }
+
+  #transfer<T>(command: object) {
+    return this.#step<T>({ kind: "payment", command });
+  }
+
+  #params(payment: PaymentView, request: unknown = { payment_hash: payment.hash }) {
+    const point = this.checkpoint;
+    check(point?.binding && this.payment?.id === payment.id && !this.payment?.finished, "SignerConflict");
+    return { operation: point.operation, channel_id: point.binding.channel_id,
+      payment: payment.id, payment_hash: payment.hash, request };
+  }
+
+  preparePayment(expected: Checkpoint, mintKey: string, amount: number, monitor: ProtectionMonitor, quote?: PaymentQuote) {
+    return this.#run(expected, async signal => {
+      const evidence = await this.#evidence(signal, monitor);
+      const request = await this.#transfer({ kind: "start", amount, mint_key: mintKey, quote, evidence });
+      const payment = this.payment!;
+      const result = await this.#owner.rpc.send(payment.inbound ? "new_invoice" : "send_payment",
+        this.#params(payment, request), signal, Math.min(evidence.node.protection!.protected_until, payment.expires));
+      return this.#transfer<Offer>({ kind: "prepared", id: payment.id, lookup: false, result });
+    });
+  }
+
+  resumeOffer(expected: Checkpoint, payment: PaymentView) {
+    return this.#run(expected, async signal => {
+      const { id } = payment;
+      if (payment.status === "Preparing" && payment.inbound) {
+        const result = await this.#owner.rpc.send("get_invoice", this.#params(payment), signal);
+        return this.#transfer<Offer>({ kind: "prepared", id, lookup: true, result });
+      }
+      return this.#transfer<Offer>({ kind: "review", id });
+    });
+  }
+
+  discardOffer(expected: Checkpoint, id: string, release: () => void) {
+    return this.#run(expected, async signal => {
+      // Fence a rolled-back vault before releasing an interrupted reservation.
+      await this.#owner.rpc.send("list_channels", { include_closed: true }, signal);
+      const current = this.payment;
+      check(current?.id === id && !current.prepared && !current.finished &&
+        (current.status === "Preparing" || current.status === "Review"), "SignerConflict");
+      release();
+      return this.#transfer<null>({ kind: "discard", id });
+    });
+  }
+
+  dispatchPayment(expected: Checkpoint, payment: PaymentView, quote: PaymentQuote, prepared: string, monitor: ProtectionMonitor) {
+    return this.#run(expected, async signal => {
+      const evidence = await this.#evidence(signal, monitor);
+      const until = Math.min(evidence.node.protection!.protected_until, payment.expires, quote.expires);
+      const request = await this.#transfer({ kind: "dispatch", id: payment.id, quote, fee: payment.fee, prepared, evidence });
+      if (payment.inbound) {
+        check(request === null && until > Date.now(), "RecoveryRequired");
+      } else {
+        check(request, "SignerConflict");
+        // Even a successful RPC response is only a hint. Reconcile the original hash.
+        await this.#owner.rpc.send("send_payment", this.#params(payment, request), signal, until);
+      }
+      return until;
+    });
+  }
+
+  advancePayment(expected: Checkpoint, payment: PaymentView, prepared: string, monitor: ProtectionMonitor) {
+    return this.#run(expected, async signal => {
+      const rpc = this.#owner.rpc;
+      const status = async () => ({ kind: "poll", id: payment.id, prepared,
+        result: await rpc.send(payment.inbound ? "get_invoice" : "get_payment", this.#params(payment), signal) });
+      const evidence = await this.#evidence(signal, monitor).catch(async error => {
+        if (!signal.aborted && error instanceof SignerError &&
+            ["ProtectionUnavailable", "ChainConflict", "Unavailable"].includes(error.reason) &&
+            !this.#owner.vault.cursor.pending) {
+          await this.#transfer<null>(await status());
+        }
+        throw error;
+      });
+      const action = await this.#transfer<Instruction | null>({ ...await status(), evidence });
+      const until = evidence.node.protection!.protected_until;
+      if (action?.signature) {
+        const { channel_id } = this.#params(payment);
+        check(await rpc.send("get_channel_signing_status", { channel_id }, signal) === evidence.node.signing, "SignerConflict");
+        const receipt = await rpc.send("submit_payment_signature", this.#params(payment, action.signature), signal, until);
+        check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
+      } else if (action?.settle) {
+        check(action.until && payment.inbound, "SignerConflict");
+        const receipt = await rpc.send("settle_invoice", this.#params(payment, action.settle), signal,
+          Math.min(until, action.until));
+        check(receipt === "{}", "UnknownData");
+      }
+      return !!action;
+    });
+  }
+
+  finishPayment(expected: Checkpoint, id: string, prepared: string) {
+    return this.#run(expected, () => this.#transfer<null>({ kind: "finish", id, prepared }));
+  }
+
   walletRequest(expected: Checkpoint, fresh = false) {
     return this.#run(expected, async signal => {
       const node = await this.#node(signal);
@@ -312,9 +457,52 @@ export class HostedChannel {
     });
   }
 
-  close(expected: Checkpoint, approval: { force: true } | { force: false; feeRate: number }, monitor?: ProtectionMonitor) {
+  reviewClose(expected: Checkpoint, feeRate: number, cellDeps: FundingTransaction["cell_deps"]) {
+    const cell_deps = structuredClone(cellDeps);
+    return this.#run(expected, () => this.#step<CloseReview>({ kind: "review_close", fee_rate: feeRate, cell_deps }), true);
+  }
+
+  reviewPayout(expected: Checkpoint, feeRate: number, cellDeps: FundingTransaction["cell_deps"]) {
+    const intent = { kind: "review", fee_rate: feeRate, cell_deps: structuredClone(cellDeps) };
+    return this.#run(expected, async signal => {
+      const evidence = await this.#payoutEvidence(signal);
+      return this.#step<PayoutReview>({ kind: "payout", ...evidence, intent });
+    });
+  }
+
+  submitPayout(expected: Checkpoint, approval: PayoutReview) {
+    const review = structuredClone(approval);
+    return this.#run(expected, async signal => {
+      const point = this.checkpoint;
+      check(point?.binding, "SignerConflict");
+      const { channel_id } = point.binding;
+      const evidence = await this.#payoutEvidence(signal);
+      const request = await this.#step({ kind: "payout", ...evidence, intent: { kind: "approve", review } });
+      const rpc = this.#owner.rpc;
+      check(await rpc.send("get_watchtower_signing_status", { channel_id }, signal) === evidence.tower, "SignerConflict");
+      const receipt = await rpc.send("submit_watchtower_signature", { operation: point.operation, request },
+        signal, review.expires_at_ms);
+      check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
+      return this.checkpoint!;
+    });
+  }
+
+  async #payoutEvidence(signal: AbortSignal) {
+    const point = this.checkpoint;
+    check(point?.stage === "Closing" && point.binding, "SignerConflict");
+    const { channel_id } = point.binding;
+    const tower = await this.#owner.rpc.send("get_watchtower_signing_status", { channel_id }, signal);
+    const status = JSON.parse(tower)?.status;
+    check(status?.type === "ExternalFundingRequired" && Number(status.expires_at_ms) > Date.now(), "RecoveryRequired");
+    const chain = await new ChainReader(this.#config, signal).payout(point.binding);
+    signal.throwIfAborted();
+    return { tower, chain };
+  }
+
+  close(expected: Checkpoint, approval: { force: true } | { force: false; review: CloseReview }, monitor?: ProtectionMonitor) {
     const { operation } = expected;
-    const intent = { kind: "close", force: approval.force, fee_rate: approval.force ? 0 : approval.feeRate };
+    const intent = { kind: "close", force: approval.force, fee_rate: approval.force ? 0 : approval.review.fee_rate,
+      approval: approval.force ? null : structuredClone(approval.review) };
     return this.#run(expected, async signal => {
       const { node, live } = await this.#observe(signal, false, monitor);
       check(node && live, "RecoveryRequired");
@@ -324,7 +512,49 @@ export class HostedChannel {
         intent.force ? undefined : node.protection?.protected_until);
       check(result === "null", "UnknownData");
       await this.#step({ kind: "close_accepted" });
+      if (!intent.force && monitor) await this.#signClose(signal, monitor);
       return this.checkpoint!;
     });
+  }
+
+  continueClose(expected: Checkpoint, monitor: ProtectionMonitor) {
+    return this.#run(expected, async signal => {
+      await this.#signClose(signal, monitor);
+      return this.checkpoint!;
+    });
+  }
+
+  async #signClose(signal: AbortSignal, monitor: ProtectionMonitor) {
+    // A shutdown acknowledgement can precede the peer's signing request.
+    // Retry observations only. Never dispatch another shutdown on this path.
+    const deadline = Date.now() + 6_000;
+    for (const pause of [0, 250, 500, 1000]) {
+      if (pause) await new Promise(resolve => setTimeout(resolve, pause));
+      signal.throwIfAborted();
+      if (Date.now() >= deadline || await this.#closingTurn(signal, monitor)) return;
+    }
+  }
+
+  async #closingTurn(signal: AbortSignal, monitor: ProtectionMonitor) {
+    const point = this.checkpoint;
+    check(point?.stage === "Closing" && point.binding, "SignerConflict");
+    const { channel_id } = point.binding;
+    // RC2 starts a short peer deadline at shutdown. Read the independent
+    // chain concurrently, but always finish the device cursor write.
+    const [status, funding] = await Promise.allSettled([
+      this.#node(signal, monitor), new ChainReader(this.#config, signal).payment(point.binding),
+    ]);
+    if (status.status === "rejected") throw status.reason;
+    const node = status.value;
+    if (!node.signing) return true;
+    if (JSON.parse(node.signing)?.status?.type === "NoSignatureRequired") return false;
+    if (funding.status === "rejected") throw funding.reason;
+    check(node.protection && node.protection.protected_until > Date.now(), "ProtectionUnavailable");
+    const request = await this.#step({ kind: "sign_close", node, chain: funding.value.chain });
+    check(await this.#owner.rpc.send("get_channel_signing_status", { channel_id }, signal) === node.signing, "SignerConflict");
+    const receipt = await this.#owner.rpc.send("submit_channel_signature", { operation: point.operation, request },
+      signal, node.protection.protected_until);
+    check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
+    return true;
   }
 }

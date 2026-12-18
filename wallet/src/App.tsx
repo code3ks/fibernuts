@@ -127,7 +127,8 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
 
 export interface HostedUI {
   Entry: ComponentType<{ onOpen: () => void }>;
-  Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void }>;
+  Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void;
+    account: import("./hosted/settlement").Account }>;
   returning: boolean;
   busy: boolean;
   leave(): void;
@@ -180,7 +181,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
 
   const commitSnapshot = useCallback(
     (next: WalletSnapshot) => {
-      saveWalletSnapshot(mintUrl, next);
+      saveWalletSnapshot(mintUrl, next, localStorage, snapshotRef.current);
       snapshotRef.current = next;
       setSnapshot(next);
     },
@@ -239,7 +240,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
             operations: current.operations.filter((operation) => operation.unit.toLowerCase() === nextWallet.unit),
             openRequest: current.openRequest?.unit.toLowerCase() === nextWallet.unit ? current.openRequest : undefined,
           };
-          saveWalletSnapshot(mintUrl, bound);
+          saveWalletSnapshot(mintUrl, bound, localStorage, current);
           snapshotRef.current = bound;
           setSnapshot(bound);
         }
@@ -912,6 +913,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
 
   const refreshOperation = useCallback(
     async (operation: WalletOperation): Promise<void> => {
+      if ("hosted" in operation) return;
       if (operation.kind === "add") return refreshAdd(operation);
       if (operation.kind === "send") return refreshSend(operation);
       if (operation.kind === "receive") {
@@ -973,6 +975,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   }, [refreshOperation, status, wallet]);
 
   const navigate = (next: AppScreen) => {
+    if (screen === "setup" && next !== screen && hosted?.busy) return;
     if (screen === "setup" && next !== screen) hosted?.leave();
     if (next !== "operation") setSelectedOperationId(null);
     setScreen(next);
@@ -980,6 +983,10 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   };
 
   const openOperation = (operation: WalletOperation) => {
+    if (hosted && "hosted" in operation && operationNeedsAttention(operation)) {
+      navigate("setup");
+      return;
+    }
     setSelectedOperationId(operation.id);
     setScreen("operation");
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -1037,7 +1044,8 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
       channelSetup={hosted && <hosted.Entry onOpen={() => navigate("setup")} />}
     />;
   } else if (screen === "setup" && hosted) {
-    content = <hosted.Screen context={settlementContext} status={status} onDone={() => navigate("home")} />;
+    content = <hosted.Screen context={settlementContext} status={status} onDone={() => navigate("home")}
+      account={{ wallet, context: settlementContext, snapshot: () => snapshotRef.current, save: persistOperation }} />;
   } else if (screen === "pay") {
     content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
   } else if (screen === "request") {

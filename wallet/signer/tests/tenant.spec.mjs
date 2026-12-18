@@ -7,6 +7,7 @@ test("private tenant lifecycle, revocation and exact V2 opening recovery", async
     await page.evaluate(() => window.client.register());
     const before = await page.evaluate(() => window.client.status);
     expect(before.phase).toBe("SignerReady");
+    if (process.env.FIBERNUTS_DRILL_NODE) expect(await control.checkHold()).toBe(true);
     expect(before.invoice).toMatch(/^0[23][0-9a-f]{64}$/);
     const prepare = () => page.evaluate(async () => {
       const m = await window.client.prepareOpening(window.client.pendingOpening ?? window.intent);

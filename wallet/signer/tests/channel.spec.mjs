@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { JsonRpcTransformers } from "@ckb-ccc/ccc/advanced";
 import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
@@ -43,24 +44,25 @@ test("checkpoint starts before registration and an unpublished signer can be ret
   }, null, { policy: config(policy) });
 });
 
-async function withChannel(baseURL, run, wallet, enrollDevice) {
+async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
   test.setTimeout(120_000);
   let { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel(wallet);
   const node = complete.pubkey;
   let channel_id = complete.channel_id;
   pending.opening.expires = pending.channel.terms.expires = Date.now() + 100_000;
-  const setup = { invoice: pending.invoice, node, policy: config(policy),
+  const setup = { invoice: pending.invoice, node, policy: config(policy), mintNode: payments?.mintNode,
     lock: { codeHash: policy.wallet.code_hash, hashType: policy.wallet.hash_type, args: policy.wallet.args },
     seed: (page, origin) => enrollDevice
       ? enrollDevice(page, { origin, node, policy: setup.policy, lock: setup.lock }, installChain)
       : seed(page, pending, node, config(policy), origin) };
   await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
-    let opens = 0, signatures = 0, submissions = 0, closes = 0;
+    let opens = 0, signatures = 0, submissions = 0, closes = 0, closingPolls = 0;
     let row, online = false, submitted, opening;
     const idle = { channel_id, status: { type: "NoSignatureRequired" } };
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
     control.rpc = async (method, args) => {
+      if (payments?.started && payments.handles(method)) return payments.rpc(method, args, row, idle);
       switch (method) {
         case "list_channels":
           return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
@@ -68,6 +70,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
           opens++;
           if (enrollDevice) {
             opening = args.external_channel_signer;
+            if (payments) payments.opening = opening;
             ({ vectors, complete, proposal, inputs } = await syntheticChannel(wallet, opening));
             idle.channel_id = channel_id = complete.channel_id;
           }
@@ -76,7 +79,9 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
         case "create_watch_channel":
           if ("local_settlement_key" in args) throw new Error("Unexpected secret");
           return null;
-        case "get_channel_signing_status": return vectors[signatures]?.status ?? idle;
+        case "get_channel_signing_status":
+          if (closes) closingPolls++;
+          return vectors[signatures]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
           if (enrollDevice) {
@@ -98,8 +103,20 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
         default: throw new Error("Unexpected RPC");
       }
     };
-    await run({ page, approval, install: lose => installChain(page, lose), restore, restart,
-      counts: () => ({ opens, signatures, submissions, closes }), goOnline: () => { online = true; },
+    const observeClose = async () => {
+      const payout = (lock, fee) => ({ capacity: "0x" + (18_100_000_000 - fee).toString(16), lock,
+        type: submitted.outputs[0].type });
+      const tx = { version: "0x0", header_deps: [], cell_deps: policy.funding_deps, witnesses: [],
+        inputs: [{ previous_output: { tx_hash: row.channel_outpoint.slice(0, -8), index: "0x0" }, since: "0x0" }],
+        outputs: [payout(policy.shutdown, 1000), payout(policy.peer, 0)],
+        outputs_data: [submitted.outputs_data[0], "0x" + "00".repeat(16)] };
+      const hash = JsonRpcTransformers.transactionTo(tx).hash();
+      row.state = { state_name: "Closed", state_flags: "COOPERATIVE" };
+      row.shutdown_transaction_hash = hash;
+      await page.evaluate(tx => { window.spent = true; window.payout = tx; }, { ...tx, hash });
+    };
+    await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
+      counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
 
@@ -137,10 +154,15 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
+          else if (method === "get_block_median_time") result = "0x" + (Date.now() - 5000).toString(16);
+          else if (method === "get_transaction" && params[0] === window.payout?.hash) result = {
+            transaction: window.payout, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
+          };
           else if (method === "get_transaction") result = window.mined ? {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
           } : window.inPool ? { transaction: { ...signed, hash }, tx_status: { status: "pending" } } : null;
-          else if (method === "get_transactions") result = { objects: [] };
+          else if (method === "get_transactions") result = { objects: window.payout
+            ? [{ io_type: "input", tx_hash: window.payout.hash }] : [] };
           else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
@@ -154,7 +176,11 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
         const response = await send(url, init);
-        const { method } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        const { method, params } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === window.losePayment && !params.request?.dry_run && response.ok) {
+          window.losePayment = null;
+          throw new Error("Synthetic response loss");
+        }
         if (method === lose && response.ok) {
           lose = null;
           throw new Error("Synthetic response loss");
@@ -166,10 +192,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice) {
 }
 
 for (const method of ["popup", "redirect"]) {
-  test("hosted setup with JoyID " + method + " reaches readiness after a lost submission", async ({ baseURL }) => {
+  const outcome = method === "popup" ? "recovers RUSD payments after lost replies" : "reaches readiness after a lost submission";
+  test("hosted setup with JoyID " + method + " " + outcome, async ({ baseURL }) => {
+    test.setTimeout(90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
   });
 }
+
+test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
+});
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {
   await withChannel(baseURL, async ({ page, approval, install, restore, restart, counts, goOnline }) => {
@@ -324,15 +356,16 @@ test("one opening and one funding survive lost replies, provider restart and bro
       const c = client.channel;
       const ready = await c.reconcile(point(), monitor);
       const repeat = await c.reconcile(point(), monitor);
+      const review = await c.reviewClose(point(), 1000, c.profile.funding.policy.funding_deps);
       window.unreachable = true;
       const stopped = await c.reconcile(point(), monitor);
       window.unreachable = false;
       // Resolving the outage invalidates the review. Keep the newly verified
       // checkpoint so the next explicit approval can act on it.
-      const stale = await fault(() => c.close(point(), { force: false, feeRate: 1000 }, monitor));
+      const stale = await fault(() => c.close(point(), { force: false, review }, monitor));
       if (stale !== "SignerConflict") throw new Error("Stale close approval was accepted");
       return [ready, repeat, stopped, point(),
-        await c.close(point(), { force: false, feeRate: 1000 }, monitor)];
+        await c.close(point(), { force: false, review }, monitor)];
     });
     expect(repeat).toEqual(ready);
     expect(ready.stage).toBe("ChannelReady");
@@ -340,6 +373,7 @@ test("one opening and one funding survive lost replies, provider restart and bro
       problem: { status: "Recoverable", reason: "UnknownOutcome" } });
     expect(recovered).toEqual({ ...ready, revision: ready.revision + 2 });
     expect(closing.stage).toBe("Closing");
+    expect(counts().closingPolls).toBeGreaterThan(1);
     expect(counts()).toMatchObject({ opens: 1, submissions: 1, closes: 1 });
     const states = [lost.point, ...verified, submitted.recorded, submitted.point, offline, ready, closing];
     expect(states.every(p => validate(p) && p.operation === lost.point.operation && p.tenant === approval.tenant &&

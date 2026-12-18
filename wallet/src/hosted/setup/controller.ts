@@ -2,6 +2,7 @@ import type { Checkpoint, ProtectionMonitor } from "../channel";
 import { HostedSigner } from "../client";
 import { JoyIdWallet, JoyIdError, takeJoyIdReturn } from "../joyid";
 import { check, SignerError } from "../profile";
+import { Settlement } from "../settlement";
 import { loadSetup, type SetupConfig } from "./config";
 import { parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
 
@@ -43,6 +44,7 @@ export class ChannelSetup {
       ...this.#state, ...change, connected: !!this.#wallet, phase: client?.status.phase,
       expiry: client?.status.expires, point: client?.channel.checkpoint, intent: client?.channel.intent,
       attempted: client?.channel.openingAttempted,
+      payment: client?.channel.payment, balances: client?.channel.balances,
       renewalPending: client?.channel.renewalPending, enrollment: !!client && !client.status.invoice,
     };
     this.#listeners.forEach(listener => listener());
@@ -52,6 +54,18 @@ export class ChannelSetup {
     this.#generation++;
     this.#ticket = undefined;
     this.#publish({ approval: undefined, checked: false, readyUntil: undefined });
+  }
+
+  async payment<T>(view: Progress, run: (service: Settlement) => Promise<T>) {
+    const config = this.#config;
+    const channel = this.#client?.channel;
+    check(view === this.#state && channel && config?.mintNode && !view.busy && !view.paying, "Busy");
+    this.#publish({ paying: true, fault: undefined });
+    try {
+      return await run(new Settlement(channel, config.mintNode, config.monitor, () => this.#publish({})));
+    } finally {
+      this.#publish({ paying: false });
+    }
   }
 
   // This file is public enrollment material only. Never export the vault or a credential.
@@ -89,7 +103,7 @@ export class ChannelSetup {
     this.#config = config;
     const { profile, address, preview } = config;
     this.#client = await HostedSigner.existing(profile) ?? undefined;
-    this.#publish({ config: { profile, address, preview } });
+    this.#publish({ config: { profile, address, preview, mintNode: config.mintNode } });
     if (this.#returnError) {
       this.#publish({ fault: this.#returnError });
       this.#returnError = undefined;

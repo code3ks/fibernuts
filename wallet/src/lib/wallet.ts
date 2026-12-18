@@ -252,6 +252,17 @@ export class FibernutsWallet {
     return this.unit.toUpperCase();
   }
 
+  /** Hosted settlement owns recovery. A cached POST must not retry underneath its dispatch record. */
+  withoutAutomaticRetries(): FibernutsWallet {
+    const info = this.wallet.getMintInfo().cache;
+    if (!info.nuts["19"]) return this;
+    // Both SDK cache getters return snapshots. Keep the ordinary wallet's NUT-19 policy intact.
+    delete info.nuts["19"];
+    const isolated = new FibernutsWallet(this.mintUrl, this.unit);
+    isolated.wallet.loadMintFromCache(info, this.wallet.keyChain.cache);
+    return isolated;
+  }
+
   get profile(): MintProfile {
     const info = this.wallet.getMintInfo();
     const fiberMethod = (entry: GetInfoResponse["nuts"]["4"] | GetInfoResponse["nuts"]["5"] | undefined) =>
@@ -399,6 +410,12 @@ export class FibernutsWallet {
 
   /** Complete a mint, restoring the exact prepared outputs if the response was lost. */
   async completeMint(quote: MintQuote, prepared: PreparedMint): Promise<Proof[]> {
+    // CDK's custom payment method reports accounting totals without a state string.
+    if (quote.state === "ISSUED" || (quote.amount_issued !== undefined && units(quote.amount_issued) > 0)) {
+      const restored = await this.tryRestoreOutputs(prepared.outputData);
+      if (restored) return restored;
+      throw new Error("The mint already issued this quote. Keep the saved outputs and retry recovery.");
+    }
     const outputData = prepared.outputData.map(OutputData.deserialize);
     const preview: MintPreview<MintQuote> = {
       method: METHOD,

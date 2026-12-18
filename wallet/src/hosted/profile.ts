@@ -1,7 +1,7 @@
 import type { FiberAssetIdentity } from "../domain/settlement-context";
 import { parseFiberAssetIdentity } from "../domain/settlement-context";
 import { PUBLIC_RUSD_MINT } from "../lib/mint-profiles";
-import type { ChannelConfig, Checkpoint } from "./channel";
+import type { ChannelConfig, Checkpoint, PaymentView } from "./channel";
 
 export const PUDGE = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
 export const RUSD = Object.freeze({
@@ -35,6 +35,8 @@ export interface PublicIdentity {
   channelIntent?: OpeningIntent | null;
   openingAttempted?: boolean;
   renewalPending?: boolean;
+  payment?: PaymentView | null;
+  balances?: { local: string; remote: string } | null;
 }
 
 export interface Approval {

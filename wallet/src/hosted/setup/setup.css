@@ -68,3 +68,8 @@
   }
   .channel-terms .detail-list dd { text-align: right; }
 }
+
+.channel-payment { display: grid; gap: 14px; }
+.channel-payment h3 { scroll-margin: 110px 0 88px; font-size: 20px; }
+.channel-payment .review-receipt__amount { flex-wrap: wrap; }
+.channel-payment .detail-list dd { overflow-wrap: anywhere; }

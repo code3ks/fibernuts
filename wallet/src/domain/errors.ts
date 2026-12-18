@@ -1,7 +1,7 @@
 const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
   [/cashu[AB][A-Za-z0-9_-]+/gi, "[redacted Cashu token]"],
   [/creq[ab][A-Za-z0-9_-]+/gi, "[redacted payment request]"],
-  [/fib(?:t|d|b)1[0-9a-z]+/gi, "[redacted Fiber invoice]"],
+  [/fib(?:t|d|b)[0-9]*1[0-9a-z]+/gi, "[redacted Fiber invoice]"],
   [/(Bearer\s+)[A-Za-z0-9_-]{20,}/gi, "$1[redacted]"],
   [/(\/v1\/deliver\/)[A-Za-z0-9_-]{20,}/gi, "$1[redacted]"],
   [/("?(?:secret|proofSecret|token|privateKey|publicKey|quotePrivateKey|quotePubkey|refundPrivateKey|refundPublicKey|readCapability|writeCapability|authorization|credential|mnemonic|seed|preimage|paymentHash|payment_hash|quoteId|quote_id|requestId|request_id|orderId|order_id|clientId|client_id|operationId|operation_id)"?\s*[:=]\s*"?)[^"\s,}]+/gi, "$1[redacted]"],

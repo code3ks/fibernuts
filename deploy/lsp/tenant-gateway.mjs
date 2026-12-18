@@ -29,12 +29,12 @@ export async function fiberRpc(method, params, token, operator) {
   return data.result;
 }
 
-export function gateway({ tls, wallet, ledger, approval, rpc, channels = false }) {
+export function gateway({ tls, wallet, ledger, approval, rpc, channels = false, mintNode }) {
   const url = new URL(wallet);
   if (url.origin !== wallet || (url.protocol !== "https:" && !/^http:\/\/127\.0\.0\.1:\d+$/.test(wallet))) {
     throw new Error("Invalid wallet origin");
   }
-  const device = registry(ledger, approval, rpc, channels);
+  const device = registry(ledger, approval, rpc, channels, mintNode);
   let active = false;
   const server = createServer({
     ...tls, maxHeaderSize: 24_576, requestTimeout: 10_000, headersTimeout: 5000, keepAliveTimeout: 2000,
@@ -87,23 +87,26 @@ if (import.meta.main) {
     enroll(ledger, approval);
   } else if (action === "suspend" || action === "reapprove") {
     setSuspended(ledger, approval, action === "suspend");
-  } else if (action === "serve" || action === "serve-channels") {
+  } else if (["serve", "serve-channels", "serve-payments"].includes(action)) {
     const port = Number(new URL(approval.origin).port || 443);
     const server = gateway({
-      ledger, approval, channels: action === "serve-channels",
+      ledger, approval, channels: action !== "serve",
+      mintNode: action === "serve-payments" ? file("mint-node") : undefined,
       wallet: file("wallet-origin"), tls: { key: file("tls.key"), cert: file("tls.crt") },
-      rpc: async (method, params, token) => {
+      rpc: async (method, params, token, guard) => {
         const status = await fetch("http://127.0.0.1:8093/v1/info", {
           redirect: "error", signal: AbortSignal.timeout(3000),
         });
         if (!status.ok) throw new Denied(503);
         checkProvider(await status.json(), approval.node);
+        // A short payment authorization can expire during the provider check.
+        guard?.();
         return fiberRpc(method, params, token, token ? null :
           file(method === "lsp_list_tenants" ? "status.token" : "registration.token"));
       },
     });
     server.listen(port, "127.0.0.1");
   } else {
-    throw new Error("Expected enroll, serve, serve-channels, suspend or reapprove");
+    throw new Error("Expected enroll, serve, serve-channels, serve-payments, suspend or reapprove");
   }
 }
