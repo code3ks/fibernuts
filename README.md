@@ -50,11 +50,17 @@ The adapter now targets Fiber `v0.11.0-rc2` with stock CDK `v0.18.3` for devnet 
 Separate devnet runs each minted 200 synthetic ecash units and cashed out 100. The ordinary
 external invoice left 99 units after fees, and the hosted invoice paid through an LSP left 98.
 A supervised browser on Pudge also added and cashed out RUSD through a private RC2 setup.
-The [verification notes](deploy/lsp/verification.md) cover payment recovery and the remaining limits.
+That run used a test signer. Live JoyID funding still needs verification.
+See the [hosted RUSD review guide](deploy/lsp/review.md) for the clean-browser procedure,
+fee accounting, security limits and [recovery results](deploy/lsp/verification.md).
 
 The separate [testnet LSP](deploy/lsp/README.md) publishes its [health](https://lsp.fibernuts.xyz/healthz)
 and [node and asset identity](https://lsp.fibernuts.xyz/v1/info). It is unfunded. Public
 registration and hosted payments are disabled. The RUSD and SUSD mints remain separate.
+Run `node deploy/lsp/verify-public.mjs` with Node 24 to compare the public status and
+issuer metadata with this revision. The check makes four read-only requests.
+Run `node deploy/lsp/verify-payout.mjs` to verify the [historical Pudge payouts](deploy/lsp/verification.md#check-the-historical-payouts)
+against two CKB endpoints without a wallet.
 The [private browser signer](wallet/signer/README.md) includes an opt-in, unfunded RC2
 test for tenant registration, credential recovery and V2 nonce persistence.
 

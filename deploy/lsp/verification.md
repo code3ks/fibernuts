@@ -7,12 +7,24 @@ issuers. A healthy endpoint says nothing about available routes or mint reserves
 
 ## Reproduce the checks
 
-Use the [operator prerequisites](README.md) and [browser build](../../wallet/signer/README.md).
-Run these commands from the repository root. Ordinary CI uses local fixtures only.
+Use the [operator prerequisites](README.md) and [clean checkout instructions](review.md#revisions).
+Run these checks from the repository root. Ordinary CI uses local fixtures only.
 
 ```sh
 make evidence-ci lsp-ci wallet-ci signer-ci
 ```
+
+On December 19, 2026, the full `make ci` run passed 466 tests. Three live adapter
+tests stayed excluded. The opt-in checks below ran separately. For the JoyID lock
+check, install `ckb-debugger` 1.1.1 and run the following from the repository root.
+
+```sh
+(cd wallet && FIBERNUTS_JOYID_VM=1 npx vitest run signer/joyid-lock.test.mjs)
+```
+
+Two Pudge endpoints agreed on the five contract cells. CKB-VM accepted the synthetic
+input group's signature and rejected an altered one. The check never submitted a
+transaction or requested a live passkey.
 
 | Interruption or invalid input | Expected result and recovery | Coverage |
 | --- | --- | --- |
@@ -47,7 +59,8 @@ invoice and reuse of the original opening material. No channel opened or payment
 
 Use the [Fiber source](https://github.com/nervosnetwork/fiber/tree/b6f722f5a5459f56bc253547a713de69e4443b02)
 at `b6f722f5a5459f56bc253547a713de69e4443b02` and the
-[companion Fiber Forge checkout](../devnet.md) at `2b05165fe32e5e0d8791419e749e813b8f9ad392`.
+[companion Fiber Forge checkout](../devnet.md) at
+[`2b05165fe32e5e0d8791419e749e813b8f9ad392`](https://api.github.com/repositories/1293459215/commits/2b05165fe32e5e0d8791419e749e813b8f9ad392).
 Build Forge with `npm ci && npm run build` in its checkout. Install the wallet dependencies
 and the Rust build prerequisites for Fiber. Use a local Docker engine on a private test host.
 The SDK test agent exposes a temporary loopback control port.
@@ -71,15 +84,61 @@ This tests a quiescent channel. Never restore a stale snapshot over newer signin
 
 ### Supervised Pudge payment result
 
-A [separate browser run](https://github.com/code3ks/fibernuts/pull/51) used an isolated
-test signer, independent monitoring, Fiber `0.11.0-rc2` and stock CDK `0.18.3` with
-the RUSD mint. With no local Fiber node, the browser added 0.10 RUSD and cashed out
-0.05 RUSD. Lost replies and reloads left 0.03 RUSD in ecash after fees without a
-duplicate payment. The peer closed after a timeout. The final on-chain recovery was
-0.9495 RUSD. The revised cooperative close passed separately on devnet. Live JoyID
-funding, a repeat cooperative close on Pudge and unattended protection remain unverified.
+On December 18, 2026, a [supervised browser run](https://github.com/code3ks/fibernuts/pull/51)
+used a test-only CCC funding account, isolated browser signer, independent monitor,
+Fiber `0.11.0-rc2` and the RUSD mint running stock CDK `0.18.3`. The client ran no FNN.
+The [private wallet procedure](review.md#clean-browser-procedure) describes the separate
+JoyID path. All amounts below are testnet RUSD.
 
-## External compatibility as of 2026-12-18
+| Confirmed step | Client channel balance | Spendable ecash | Reconciliation |
+| --- | ---: | ---: | --- |
+| Opening | 1.0000 | 0.00 | Funding alone issued no ecash. |
+| Add cash | 0.8995 | 0.10 | The channel paid 0.10 plus a 0.0005 routing fee. The mint issued 10 cents. |
+| Cash out | 0.9495 | 0.03 | The channel received 0.05. The mint charged 0.05 plus the full 0.02 routing reserve. Mint input and LSP service fees were zero. |
+
+After lost responses and reloads, reconciliation recovered the original outputs.
+Two spendable proofs totaled 0.03. The 0.02 is the fee charged in whole ecash cents.
+Do not infer a raw node fee from it or add the reserve twice.
+
+**Close incident.** The peer published a commitment after the closing handshake timed
+out. Monitoring continued through the settlement delay. The residual commitment
+still needed a separate spend. The client recovered 0.9495 RUSD and the provider
+received 0.0505 RUSD. Together they account for the original 1.0000 RUSD.
+
+The [revised close procedure](../../wallet/signer/README.md#private-channel-recovery)
+reviews both outputs and fee allocation before shutdown to avoid a second interactive
+approval inside RC2's 30-second window. It passed on a disposable devnet. A cooperative
+close on Pudge, live JoyID funding and unattended protection remain unverified.
+
+### Check the historical payouts
+
+Run `node deploy/lsp/verify-payout.mjs` from the repository root with Node 24.
+The [reader](verify-payout.mjs) checks Pudge genesis and the same four blocks
+through `testnet.ckb.dev` and `testnet.ckbapp.dev`. It follows the spent outpoints,
+checks the RUSD script and amounts and reconciles the original funding inputs.
+It requires no account or local FNN and cannot submit a transaction. A failed read
+leaves the evidence unconfirmed. Chain data alone cannot verify Cashu issuance,
+off-chain routing or the wallet approval experience.
+
+| Pudge block | Transaction index (zero-based) | Result in test CKB |
+| ---: | ---: | --- |
+| 23428727 | 7 | Funding locked 362. The client supplied 181 plus 0.00001962 of the total 0.00002856 opening fee. |
+| 23428828 | 3 | The unilateral close spent the funding output and left 361.99999405 in the commitment. |
+| 23430636 | 11 | The provider received 181.99998272 net after deducting the extra CKB it supplied. The residual held 180. |
+| 23430663 | 2 | The client withdrew 179.99998796 from that residual. Total closing and settlement fees were 0.00002932. |
+
+The client received less CKB than its opening reserve because the first withdrawal
+left only the residual cell's occupied capacity. The provider received more than its
+initial reserve. Closing costs reconcile as `362 − 179.99998796 − 181.99998272 = 0.00002932` CKB.
+
+### Issuer isolation
+
+**Separate SUSD result.** On December 19 the [public metadata check](verify-public.mjs)
+found the independent CDK `0.18.3` issuer advertising `fiber` for `susd` in both directions.
+The [browser fixture](../../wallet/signer/tests/payments.mjs) switched issuers during
+RUSD change recovery, then resumed the original transfer. No hosted SUSD payment was tested.
+
+## External compatibility as of 2026-12-19
 
 - **Fiber team service.** The [wallet](https://www.fiber.world/docs/build/sdk/hosted-lsp)
   and [operator](https://www.fiber.world/docs/operate/hosted-lsp) examples use

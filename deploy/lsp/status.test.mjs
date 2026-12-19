@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { probe, publicIdentity, statusServer } from "./status.mjs";
+import { referenceNode, verifyPublic } from "./verify-public.mjs";
 
 // Synthetic RPC fixture with deliberately private fields.
 const key = "02" + "11".repeat(32);
@@ -39,6 +40,42 @@ test("public identity includes only the approved testnet fields", () => {
     registration_enabled: false, automatic_channel_acceptance: false,
     funding_enabled: false, hosted_payments_enabled: false,
   });
+});
+
+test("release checks use only public GETs and distinguish both issuers from LSP policy", async () => {
+  const info = publicIdentity({ ...node, pubkey: referenceNode }, { ...service, public_node_id: referenceNode }, referenceNode);
+  const method = unit => ({ disabled: false, methods: [{ method: "fiber", unit }] });
+  const mint = unit => ({
+    version: "cdk-mintd/0.18.3", nuts: { 4: method(unit), 5: method(unit), 9: { supported: true } },
+  });
+  const replies = {
+    "https://lsp.fibernuts.xyz/healthz": { status: "ok" },
+    "https://lsp.fibernuts.xyz/v1/info": info,
+    "https://mint.fibernuts.xyz/v1/info": mint("rusd"),
+    "https://susd.fibernuts.xyz/v1/info": mint("susd"),
+  };
+  const seen = [];
+  const request = async (url, options) => {
+    seen.push([url, options]);
+    return Response.json(replies[url]);
+  };
+  const ok = { health: "match", readOnlyLsp: "match", rusdMint: "match", susdMint: "match" };
+  assert.deepEqual(await verifyPublic(request), ok);
+  assert.deepEqual(seen.map(([url]) => url), Object.keys(replies));
+  for (const [, { signal, ...options }] of seen) {
+    assert.ok(signal instanceof AbortSignal);
+    assert.deepEqual(options, { method: "GET", redirect: "error", credentials: "omit" });
+  }
+  for (const field of ["registration_enabled", "automatic_channel_acceptance", "funding_enabled", "hosted_payments_enabled"]) {
+    info[field] = true;
+    assert.deepEqual(await verifyPublic(request), { ...ok, readOnlyLsp: "mismatch" });
+    info[field] = false;
+  }
+  replies["https://mint.fibernuts.xyz/v1/info"].nuts[5] = method("susd");
+  replies["https://susd.fibernuts.xyz/v1/info"].nuts[4].disabled = true;
+  assert.deepEqual(await verifyPublic(request), { ...ok, rusdMint: "mismatch", susdMint: "mismatch" });
+  assert.deepEqual(await verifyPublic(async () => { throw new Error("synthetic private response"); }),
+    { health: "unavailable", readOnlyLsp: "unavailable", rusdMint: "unavailable", susdMint: "unavailable" });
 });
 
 test("fail closed on a different node, build, chain, contract, asset or funding policy", () => {

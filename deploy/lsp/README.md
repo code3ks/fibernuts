@@ -37,8 +37,9 @@ tenant, restarts the node, then restores an encrypted snapshot to fresh volumes.
 the public, tenant and invoice identities across each restart. Only the disposable projects
 are removed on exit. No mint, funded wallet, channel or invoice payment is involved.
 
-See [Hosted recovery and interoperability](verification.md) for the separate funded devnet
-drill, the browser checks, the Pudge payment result and the limits of external support.
+See the [review guide](review.md) for the private wallet procedure, funding requirements
+and security limits. [Verification results](verification.md) separate the funded devnet
+drill, browser checks and supervised Pudge payments.
 
 ## Start a new installation
 
@@ -131,6 +132,12 @@ identity and state volumes in one encrypted stream with the services stopped. Re
 configuration and TLS recovery material separately. Monitor and rotate local RC2 backups only
 after validating independent copies.
 
+The snapshot covers the read-only installation. A separate private gateway also needs
+its original operator directory, device approval and current SQLite ledger, including
+any journal files. Stop that writer before copying its state. Protect and retain it
+separately alongside the corresponding node backup. Never recreate enrollment after
+restore. Preserve the browser and independent monitor throughout any active obligation.
+
 Fence the old writer. On a clean recovery host use the same pinned files, an empty Compose
 project and the trusted digest. Use a controlled keyring with access to the decryption key.
 Skip provisioning. Run the restore before bringing up any service.
@@ -179,3 +186,39 @@ witnesses and Fiber handles broadcast. This installation exposes no funding API.
    reissue the read credential through a reviewed recovery procedure. On identity mismatch,
    storage loss or unexplained signing activity, suspend mutations and retain protected
    evidence. Resume only after verifying current state independently.
+
+### Checking a replacement build
+
+For this unfunded stack, use the same project name, volume names and Compose files on
+both revisions. With ingress withdrawn and a verified cold backup, run the following
+from the candidate's `deploy/lsp` directory. Set `EXPECTED_PUBLIC_T` from the original
+installation record. Leave the optional HTTPS edge stopped until the comparison passes.
+
+```sh
+(
+  set -eu
+  : "${EXPECTED_PUBLIC_T:?Set the original node public key}"
+  docker compose config -q
+  docker compose pull lsp-node status
+  docker compose build provision
+  docker compose up -d --wait --wait-timeout 120 lsp-node status
+  test "$(docker compose exec -T lsp-node cat /state/identity)" = "$EXPECTED_PUBLIC_T"
+  docker compose ps
+)
+```
+
+Stop on any error. After success, resume the selected [HTTPS setup](#start-a-new-installation)
+without provisioning. Check both public paths again from outside the host. Compare
+the reported release, network, asset, node and disabled features to the operator record.
+
+### Troubleshooting
+
+| Observation | Next step |
+| --- | --- |
+| Compose cannot find the project, or provisioning refuses a volume | Check the working directory, project name, Compose files and volume inventory. For an existing installation skip provisioning. Never delete volumes to get past startup. |
+| Node restarts or status returns 503 | Check disk and memory, outbound Pudge access and the authenticated container health checks. Confirm the template matches the image. A missing store, incomplete restore or identity mismatch requires the matching backup set. |
+| HTTPS fails but both containers are healthy | Check DNS, certificate renewal and the selected proxy network. Only the edge should publish ports. Check the exact GET path without query parameters. |
+| Status returns 429 | Respect `Retry-After`. Reduce probe frequency and reuse status results. |
+| Backup or restore refuses to continue | Confirm all containers for that project are down, the destination is fresh and the digest comes from the trusted inventory. Quarantine partial restores. Never remove the pending marker by hand. |
+| Health is green but setup is absent | The reference service exposes status only. Check the [private deployment prerequisites](review.md#before-you-start) before testing a channel. |
+| Channel or payment is pending | Preserve the original device and ledger. Follow the [recovery table](verification.md#reproduce-the-checks) and monitor deadlines. A fresh quote or second opening cannot resolve an unknown result. |
