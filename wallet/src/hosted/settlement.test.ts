@@ -1,8 +1,8 @@
 import { Amount, type Proof } from "@cashu/cashu-ts";
 import { describe, expect, it, vi } from "vitest";
-import { presentOperation } from "../domain/operations";
-import { createSettlementContext } from "../domain/settlement-context";
-import { PUBLIC_RUSD_MINT } from "../lib/mint-profiles";
+import { presentOperation, type CashOutOperation } from "../domain/operations";
+import { createSettlementContext, type FiberAssetIdentity } from "../domain/settlement-context";
+import { PUBLIC_RUSD_MINT, SUSD_TESTNET_SCRIPT } from "../lib/mint-profiles";
 import { emptyWalletSnapshot } from "../lib/storage";
 import { sumProofs, type FibernutsWallet } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView } from "./channel";
@@ -81,6 +81,62 @@ function fixture(inbound = true) {
 }
 
 describe("hosted settlement", () => {
+  it.each([true, false])("checks readiness and directional capacity before any new quote (inbound=%s)", async inbound => {
+    const { review, channel, account, wallet } = fixture(inbound);
+    const before = account.snapshot();
+    channel.checkpoint.stage = "ChannelPending";
+    await expect(review()).rejects.toThrow("SignerConflict");
+    channel.checkpoint.stage = "ChannelReady";
+    channel.balances[inbound ? "remote" : "local"] = "1999999";
+    await expect(review()).rejects.toThrow("InsufficientRUSD");
+    expect(channel.preparePayment).not.toHaveBeenCalled();
+    expect(wallet.requestMint).not.toHaveBeenCalled();
+    expect(wallet.requestMelt).not.toHaveBeenCalled();
+    expect(account.snapshot()).toBe(before);
+  });
+
+  it("keeps a pending RUSD cash-out bound to its issuer, channel, quote and reserved proofs", async () => {
+    const { account, interrupt, channel, wallet, service, melt } = fixture();
+    await interrupt();
+    const operation = account.snapshot().operations[0];
+    if (operation.kind !== "cashout" || !operation.hosted) throw new Error("Unexpected fixture");
+    const check = () => service().reconcile(account);
+    const other = "https://susd.fibernuts.xyz";
+    const context = (network: string, assetTypeScript: FiberAssetIdentity = RUSD) => createSettlementContext({
+      mintUrl: mint, unit: "rusd", operatorDeclaration: { mintUrl: mint, network, assetTypeScript },
+    });
+    const cases: [Partial<CashOutOperation>, string][] = [
+      [{ mintUrl: other }, "ScopeMismatch"],
+      [{ unit: "susd" }, "ScopeMismatch"],
+      [{ context: context("CKB Mainnet / Fiber") }, "ScopeMismatch"],
+      [{ context: context("CKB Testnet / Fiber", SUSD_TESTNET_SCRIPT) }, "ScopeMismatch"],
+      [{ hosted: { ...operation.hosted, channel: "other-channel" } }, "ScopeMismatch"],
+      [{ quote: { ...operation.quote, unit: "susd" } }, "ScopeMismatch"],
+      [{ quote: { ...operation.quote, quote: "other-quote" } }, "SignerConflict"],
+      [{ id: "other-operation" }, "SignerConflict"],
+      [{ reservedProofs: [proof(4, "other-proof")] }, "SignerConflict"],
+    ];
+    for (const [replacement, reason] of cases) {
+      const changed = { ...operation, ...replacement };
+      account.snapshot().operations[0] = changed;
+      await expect(check()).rejects.toThrow(reason);
+      expect(account.snapshot().operations[0]).toBe(changed);
+      expect(account.snapshot().proofs).toHaveLength(0);
+    }
+    account.snapshot().operations[0] = operation;
+    wallet.mintUrl = other;
+    await expect(check()).rejects.toThrow("ScopeMismatch");
+    expect(wallet.checkMeltQuote).toHaveBeenCalledOnce();
+    expect(channel.advancePayment).toHaveBeenCalledOnce();
+    wallet.mintUrl = mint;
+    Object.assign(channel.payment!, { status: "Paid", released: true, balanced: true });
+    wallet.checkMeltQuote.mockResolvedValue({ ...melt, state: "PAID" });
+    await check();
+    expect(wallet.executeMelt).toHaveBeenCalledOnce();
+    expect(wallet.recoverMeltChange).toHaveBeenCalledOnce();
+    expect(sumProofs(account.snapshot().proofs)).toBe(1);
+  });
+
   it("rejects the SUSD wallet and a changed operator script before requesting a quote", async () => {
     const { account, wallet, review, channel } = fixture(false);
     wallet.mintUrl = "https://susd.fibernuts.xyz";

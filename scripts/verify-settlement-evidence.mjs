@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { containsPrivatePayload } from "../wallet/src/domain/errors.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const MANIFEST_PATH = resolve(ROOT, "docs/evidence/settlement-reliability.json");
@@ -17,7 +18,8 @@ const ALLOWED_COMMAND_PREFIXES = [
 const SENSITIVE_PATTERNS = [
   ["Cashu token", /cashu[AB][A-Za-z0-9_-]{20,}/i],
   ["payment request", /creq[ab][A-Za-z0-9_-]{20,}/i],
-  ["Fiber invoice", /fib(?:t|d|b)1[0-9a-z]{30,}/i],
+  ["Fiber invoice", /fib(?:t|d|b)[0-9]*1[0-9a-z]{30,}/i],
+  ["bearer credential", /\bBearer\s+[A-Za-z0-9_-]{20,}/i],
   ["CKB address", /\b(?:ckb|ckt)1[0-9a-z]{40,}\b/i],
   ["email", /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i],
   ["compressed public key", /\b(?:0x)?(?:02|03)[a-f0-9]{64}\b/i],
@@ -90,8 +92,9 @@ function requireCoverage(required, actual, label) {
 }
 
 export function assertNoSensitiveData(value, label = "public evidence") {
+  if (containsPrivatePayload(value)) throw new Error(`${label} contains a private wallet or signer payload`);
   for (const [kind, pattern] of SENSITIVE_PATTERNS) {
-    if (pattern.test(value)) throw new Error(`${label} contains a synthetic ${kind}`);
+    if (pattern.test(value)) throw new Error(`${label} contains a possible ${kind}`);
   }
 }
 
@@ -100,6 +103,8 @@ export function loadManifest(path = MANIFEST_PATH) {
 }
 
 export function validateManifest(manifest) {
+  // Validate before reporting a malformed selector, path or evidence ID.
+  assertNoSensitiveData(JSON.stringify(manifest), "settlement evidence manifest");
   if (manifest?.schema_version !== 1 || manifest.scope !== "settlement-reliability-and-redaction") fail("unsupported manifest identity");
   if (
     manifest.ordinary_ci?.command !== "make ci" ||
@@ -125,8 +130,6 @@ export function validateManifest(manifest) {
   requireCoverage(requiredSecrets, covered(redaction, "secret_classes"), "secret class");
   requireCoverage(requiredSinks, covered(redaction, "sinks"), "redaction sink");
 
-  const serialized = JSON.stringify(manifest);
-  assertNoSensitiveData(serialized, "settlement evidence manifest");
   return {
     schema_version: manifest.schema_version,
     scope: manifest.scope,

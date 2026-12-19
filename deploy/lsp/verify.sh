@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
 for tool in docker bash curl cmp shasum gpg gpgconf; do command -v "$tool" >/dev/null; done
-unset COMPOSE_FILE COMPOSE_PROFILES
+unset COMPOSE_PROFILES COMPOSE_ENV_FILES
+export COMPOSE_FILE=compose.yaml COMPOSE_DISABLE_ENV_FILE=1
 tmp=$(mktemp -d /tmp/fibernuts-lsp.XXXXXXXX)
 export GNUPGHOME="$tmp/keys"
 mkdir -m 700 "$GNUPGHOME"
@@ -15,14 +16,16 @@ export COMPOSE_PROJECT_NAME="$name-source"
 
 cleanup() {
   for project in "$name-source" "$name-restore"; do
-    docker compose -p "$project" --profile https down --volumes || echo "Check $project" >&2
+    docker compose -p "$project" --profile https --profile drill --profile operator \
+      -f compose.yaml -f compose.drill.yaml down --volumes --rmi local || echo "Check $project" >&2
   done
   gpgconf --kill gpg-agent || true
   rm -rf "$tmp"
 }
 for project in "$name-source" "$name-restore"; do
   existing=$(docker volume ls -q --filter "label=com.docker.compose.project=$project")
-  [[ -z "$existing" ]] || exit 1
+  containers=$(docker ps -aq --filter "label=com.docker.compose.project=$project")
+  [[ -z "$existing" && -z "$containers" ]] || exit 1
 done
 trap cleanup EXIT
 
@@ -34,11 +37,20 @@ start() {
   docker compose --profile https up -d --wait --wait-timeout 120
   local addr
   addr=$(docker compose port edge 443)
+  # Compose waits for the process, but Caddy still needs to issue the localhost certificate.
+  docker compose exec -T edge sh -ec '
+    for i in $(seq 1 30); do
+      if test -s /data/caddy/certificates/local/localhost/localhost.crt; then exit 0; fi
+      sleep 1
+    done
+    echo "Timed out waiting for the localhost certificate." >&2
+    exit 1
+  '
   docker compose cp edge:/data/caddy/pki/authorities/local/root.crt "$tmp/root.crt"
   url="https://localhost:${addr##*:}"
   client=(curl --noproxy '*' --resolve "localhost:${addr##*:}:127.0.0.1"
     --max-time 10 --cacert "$tmp/root.crt" --silent --show-error)
-  "${client[@]}" --retry 4 --retry-connrefused --fail "$url/healthz" >/dev/null
+  "${client[@]}" --retry 4 --retry-all-errors --fail "$url/healthz" >/dev/null
   "${client[@]}" --fail "$url/v1/info" > "$tmp/current"
   [[ $("${client[@]}" -o /dev/null -w '%{http_code}' -X POST "$url/rpc") == 404 ]]
 }

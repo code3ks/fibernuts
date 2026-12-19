@@ -1,0 +1,27 @@
+# Overlay for the disposable channel drill only. Keep the deployment's volume layout.
+services:
+  lsp-node:
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test "$$(cat /issuer/disposable)" = test
+        test ! -f /state/restore-pending
+        export FIBER_SECRET_KEY_PASSWORD="$$(cat /issuer/password)"
+        export RPC_BISCUIT_PUBLIC_KEY="$$(cat /issuer/public)"
+        sed 's|\.\./\.\./deploy/contracts|/assets/contracts|g' /assets/dev.toml > /state/dev.toml
+        exec fnn --dir /state --config /fixture/config.yml
+    environment:
+      RPC_ENABLED_MODULES: info,lsp,channel,invoice,payment,watchtower,pubsub
+    volumes:
+      - ${DRILL_FORGE:?}/assets:/assets:ro
+      - ${DRILL_DIR:?}/config:/fixture:ro
+    ports:
+      - "127.0.0.1::8227"
+      - "127.0.0.1::8229"
+
+networks:
+  default:
+    external: true
+    name: ${DRILL_NETWORK:?}
