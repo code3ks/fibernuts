@@ -168,15 +168,25 @@ pub(super) async fn roundtrip(
                     assert_eq!(output(&held)["identity"]["payment"]["status"], "Received");
                     assert_eq!(output(&held)["identity"]["payment"]["released"], false);
                     snapshot = held.private.to_vec();
-                    let mut invalid = release.clone();
-                    invalid["evidence"]["median"] = json!(TIME + 90_000_000);
-                    assert!(step(&snapshot, invalid).await.is_err());
+                    // Reserve 30s for transport and ceil(2/3 of the 2s fixture
+                    // epoch) for on-chain recovery, even while the TLC is live.
+                    let expiry = TIME + 90_000_000;
+                    let cutoff = expiry - 30_000 - 1_334;
+                    let at = |median: u64| {
+                        let mut request = release.clone();
+                        request["evidence"]["median"] = json!(median);
+                        request
+                    };
+                    for median in [cutoff, cutoff + 1, expiry] {
+                        assert!(step(&snapshot, at(median)).await.is_err());
+                    }
                     let mut invalid = release.clone();
                     invalid["evidence"]["chain"]["observation"]["live"] = Value::Null;
                     assert!(step(&snapshot, invalid).await.is_err());
-                    let released = step(&snapshot, release.clone()).await.unwrap();
-                    let repeat = step(&released.private, release).await.unwrap();
+                    let released = step(&snapshot, at(cutoff - 1)).await.unwrap();
+                    let repeat = step(&released.private, at(cutoff - 1)).await.unwrap();
                     assert!(output(&released)["value"] == output(&repeat)["value"]);
+                    assert!(step(&repeat.private, at(cutoff)).await.is_err());
                     let secret: Hash256 = serde_json::from_value(
                         output(&released)["value"]["settle"]["payment_preimage"].clone(),
                     )

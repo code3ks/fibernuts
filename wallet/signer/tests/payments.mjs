@@ -69,6 +69,12 @@ export function simulatedPayments(wallet) {
       protect = coverage;
       await vectors();
       peer.started = true;
+      let wrongIssuer = 0;
+      page.on("request", req => {
+        const url = new URL(req.url());
+        if (url.hostname === "susd.fibernuts.xyz" &&
+          (req.method() !== "GET" || url.search || !/^\/v1\/(info|keys|keysets)(\/|$)/.test(url.pathname))) wrongIssuer++;
+      });
       const expiry = Math.floor(Date.now() / 1000) + 900;
       const sign = outputs => outputs.map(o => {
         const key = new Uint8Array(32);
@@ -191,6 +197,22 @@ export function simulatedPayments(wallet) {
       await expect.poll(() => counts.restored, { timeout: 20_000 }).toBe(1);
       await check("Paid · checking change");
       await layouts(page, "hosted missing change");
+      if (!close) {
+        // Switching issuers must not send the original blinded outputs to SUSD.
+        const pending = await read();
+        await press(page, "Home");
+        await press(page, /^SUSD/);
+        await check("SUSD ecash - stored in this browser");
+        await page.reload();
+        await check("SUSD ecash - stored in this browser");
+        await expect(page.getByRole("button", { name: /Fiber channel|Check transfer/ })).toHaveCount(0);
+        await press(page, "Activity");
+        await expect(page.getByText(/Cash out to channel|Change pending/)).toHaveCount(0);
+        await press(page, "Home");
+        await press(page, /^RUSD/);
+        await check("RUSD ecash - stored in this browser");
+        expect(await read()).toEqual(pending);
+      }
       if (close) {
         await close();
         await press(page, "Check status");
@@ -214,6 +236,7 @@ export function simulatedPayments(wallet) {
       expect(await read()).toMatchObject({ states: ["paid", "settled"], balance: 1, reserved: 0 });
       expect(counts).toEqual({ probes: 1, sent: 1, issued: 1, issueLookups: 2,
         invoices: 1, melts: 1, released: 1, restored: 2, signed: 16 });
+      expect(wrongIssuer).toBe(0);
       await layouts(page, "hosted cash out confirmed");
     },
   };
