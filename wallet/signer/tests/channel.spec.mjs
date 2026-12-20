@@ -90,7 +90,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           opens++;
           lane = 0;
           if (enrollDevice) {
-            opening = args.external_channel_signer;
+            opening = { material: args.external_channel_signer, total: Number(BigInt(args.funding_amount)) };
             if (payments) payments.opening = opening;
             ({ vectors, complete, proposal, inputs } = await syntheticChannel(wallet, opening));
             idle.channel_id = channel_id = complete.channel_id;
@@ -210,6 +210,10 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
         const { method, params } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === "send_payment" && params.request?.dry_run && window.stopBeforeProbe) {
+          window.stopBeforeProbe = false;
+          throw new Error("Synthetic fee check interruption");
+        }
         if (method === "submit_channel_signature" && window.stopBeforeSignature) {
           window.stopBeforeSignature = false;
           throw new Error("Synthetic disconnect before dispatch");

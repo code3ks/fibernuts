@@ -47,8 +47,9 @@ pub(in crate::tests) fn vectors(
     material: ChannelOpenSignerMaterial,
     incoming: Option<Hash256>,
     now: u64,
+    total: u128,
 ) -> Value {
-    let opening = peer_opening(material.clone());
+    let opening = peer_opening(material.clone(), total);
     let inbound = incoming.is_some();
     let hash = incoming.unwrap_or_else(|| HashAlgorithm::CkbHash.hash([41; 32]).into());
     let expiry = now + 90_000_000;
@@ -65,7 +66,11 @@ pub(in crate::tests) fn vectors(
     let mut latest = Value::Null;
     for resolving in [false, true] {
         let version = 2 + u64::from(inbound) * 2 + u64::from(resolving);
-        let local_amount = if resolving && inbound { CENT } else { 0 };
+        let local_amount = if resolving && inbound {
+            total
+        } else {
+            total - CENT
+        };
         let remote_amount = if resolving && !inbound { CENT } else { 0 };
         for (remote, revoke) in [(false, false), (false, true), (true, false), (true, true)] {
             let index = 2 + usize::from(inbound) * 8 + vectors.len();
@@ -236,5 +241,6 @@ pub(in crate::tests) fn vectors(
     let tlc = json!({"id":"0x0","amount":"0xf4240","payment_hash":hash,"expiry":format!("0x{expiry:x}"),
         "forwarding_channel_id":null,"forwarding_tlc_id":null,"status":status});
     json!({"hash":hash,"vectors":vectors,"tlc":tlc,"invoice":invoice(hash,inbound,now,false),
+        "cancelled":invoice(HashAlgorithm::CkbHash.hash([42; 32]).into(),false,now,false)["invoice_address"],
         "mpp":invoice(hash,inbound,now,true)["invoice_address"],"mintKey":Privkey::from(&[11;32]).pubkey()})
 }
