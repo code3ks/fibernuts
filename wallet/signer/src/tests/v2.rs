@@ -27,14 +27,14 @@ fn lock_prefix(keys: [Pubkey; 2]) -> Vec<u8> {
     blake2b_hash_with_salt(&point.serialize_xonly(), &[])[..20].to_vec()
 }
 
-fn channel_row(outpoint: String, channel: [u8; 32]) -> Value {
+fn channel_row(outpoint: String, channel: [u8; 32], total: u128) -> Value {
     let id = hex::encode(channel);
     json!({
         "channel_id":format!("0x{id}"),"pubkey":node(),"is_public":false,
         "is_acceptor":false,"is_one_way":false,"channel_outpoint":outpoint,
         "funding_udt_type_script":asset_script(),"channel_features":"0x1",
         "state": ChannelState::NegotiatingFunding(NegotiatingFundingFlags(NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING)),
-        "local_balance":"0xf4240","remote_balance":"0x0","received_tlc_balance":"0x0","offered_tlc_balance":"0x0",
+        "local_balance":format!("0x{total:x}"),"remote_balance":"0x0","received_tlc_balance":"0x0","offered_tlc_balance":"0x0",
         "pending_tlcs":[],"latest_commitment_transaction_hash":null,"created_at":"0x1","enabled":true,
         "tlc_expiry_delta":"0x0","tlc_fee_proportional_millionths":"0x0","shutdown_transaction_hash":null,
         "failure_detail":null
@@ -128,7 +128,7 @@ async fn check_inventory(private: &[u8], row: &Value) {
 
 // Simulate the other side from public opening material alone. An empty
 // browser can now drive the complete flow without importing a test signer.
-fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial) -> Value {
+fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial, total: u128) -> Value {
     let funding_pubkey: Pubkey = material.base_public_keys.funding_pubkey.try_into().unwrap();
     let tlc_base_key: Pubkey = material.base_public_keys.tlc_base_key.try_into().unwrap();
     let peer = InMemorySigner::generate_from_seed(b"synthetic test peer");
@@ -149,7 +149,6 @@ fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial) -> Value 
         .hash_type(1u8)
         .args(hex::decode(&RUSD_ARGS[2..]).unwrap().pack())
         .build();
-    let total = 1_000_000u128;
     let capacity = 36_200_000_000u64;
     // RC2 can emit its exact set in either order.
     let deps: Vec<ckb_jsonrpc_types::CellDep> =
@@ -187,7 +186,7 @@ fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial) -> Value 
                 .type_(Some(asset.clone()).pack())
                 .build(),
         )
-        .output_data(500_000u128.to_le_bytes().to_vec().pack())
+        .output_data((1_500_000u128 - total).to_le_bytes().to_vec().pack())
         .output(
             CellOutput::new_builder()
                 .capacity(6_899_996_000u64)
@@ -226,7 +225,7 @@ fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial) -> Value 
         "opening_context":{
             "remote_funding_key":remote_key, "remote_settlement_key":peer.tlc_base_key.pubkey(),
             "remote_shutdown_script":recovery::policy()["peer"], "commitment_delay_epoch":"0x10000000001",
-            "commitment_fee_rate":"0x3e8","local_amount":"0xf4240","remote_amount":"0x0",
+            "commitment_fee_rate":"0x3e8","local_amount":format!("0x{total:x}"),"remote_amount":"0x0",
             "local_reserved_ckb_amount":format!("0x{:x}",capacity/2),
             "remote_reserved_ckb_amount":format!("0x{:x}",capacity/2),
         }
@@ -235,7 +234,7 @@ fn peer_opening(material: fiber_json_types::ChannelOpenSignerMaterial) -> Value 
         "0x{}00000000",
         hex::encode(funding.calc_tx_hash().as_slice())
     );
-    let mut row = channel_row(outpoint, channel);
+    let mut row = channel_row(outpoint, channel, total);
     let mut vectors = Vec::new();
     let aggregate = KeyAggContext::new(participants).unwrap();
     for (index, remote) in [false, true].into_iter().enumerate() {
@@ -381,12 +380,13 @@ async fn peer_uses_only_the_requested_public_nonces() {
         let socket = std::os::unix::net::UnixStream::connect(path).unwrap();
         let input: Value = serde_json::from_reader(&socket).unwrap();
         let material: fiber_json_types::ChannelOpenSignerMaterial =
-            serde_json::from_value(input["opening"].clone()).unwrap();
+            serde_json::from_value(input["opening"]["material"].clone()).unwrap();
+        let total = u128::from(input["opening"]["total"].as_u64().unwrap());
         if let Some(params) = input.pointer("/check/payment") {
             let hash = serde_json::from_value(params["hash"].clone()).unwrap();
             serde_json::to_writer(
                 socket,
-                &payment::vectors(material, hash, params["now"].as_u64().unwrap()),
+                &payment::vectors(material, hash, params["now"].as_u64().unwrap(), total),
             )
             .unwrap();
         } else if let Some(check) = input.get("check") {
@@ -399,13 +399,13 @@ async fn peer_uses_only_the_requested_public_nonces() {
             );
             serde_json::to_writer(socket, &true).unwrap();
         } else {
-            serde_json::to_writer(socket, &peer_opening(material)).unwrap();
+            serde_json::to_writer(socket, &peer_opening(material, total)).unwrap();
         }
         return;
     }
     let (_, pending) = recovery::prepare().await;
     let public = output(&pending)["value"]["request"]["external_channel_signer"].clone();
-    let peer = peer_opening(serde_json::from_value(public.clone()).unwrap());
+    let peer = peer_opening(serde_json::from_value(public.clone()).unwrap(), 1_000_000);
     for i in 0..2 {
         let source = &public["v2_nonces"][i];
         assert!(source.is_string());
@@ -427,7 +427,7 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
     let key_id = state.session.pending.take().unwrap();
     let signer = root.open_channel(key_id).await.unwrap();
     let material = signer.channel_open_material(false).await.unwrap();
-    let mut peer = peer_opening(open_material_to_rpc(&material));
+    let mut peer = peer_opening(open_material_to_rpc(&material), 1_000_000);
     let proposal = peer["proposal"].clone();
     let bound = recovery::bind(&pending.private, &proposal).await;
     let state: State = serde_json::from_slice(&bound.private).unwrap();

@@ -231,7 +231,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await page.evaluate(() => { window.stale = false; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient on-chain RUSD/)).toBeVisible();
-    await input.fill("0.01");
+    await input.fill(payments ? "0.014" : "0.01");
     await page.evaluate(() => { window.lowCapacity = true; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient CKB/)).toBeVisible();

@@ -28,8 +28,11 @@ export function simulatedPayments(wallet) {
     async rpc(method, args, row, idle) {
       switch (method) {
         case "send_payment":
-          if (args.dry_run) counts.probes++;
-          else {
+          if (args.dry_run) {
+            expect(BigInt(args.amount)).toBe(1_000_000n);
+            expect(BigInt(args.max_fee_amount)).toBe(5_000n);
+            counts.probes++;
+          } else {
             counts.sent++;
             row.pending_tlcs = [data.tlc];
           }
@@ -58,7 +61,7 @@ export function simulatedPayments(wallet) {
           if (++step === 4 && receiving) protect(false);
           if (step === 8) {
             row.pending_tlcs = [];
-            row.local_balance = receiving ? "0xf4240" : "0x0";
+            row.local_balance = "0x" + (peer.opening.total - (receiving ? 0 : 1_000_000)).toString(16);
             row.remote_balance = receiving ? "0x0" : "0xf4240";
           }
           return { type: "Applied" };
@@ -76,6 +79,7 @@ export function simulatedPayments(wallet) {
           (req.method() !== "GET" || url.search || !/^\/v1\/(info|keys|keysets)(\/|$)/.test(url.pathname))) wrongIssuer++;
       });
       const expiry = Math.floor(Date.now() / 1000) + 900;
+      let interruptProbe = !close;
       const sign = outputs => outputs.map(o => {
         const key = new Uint8Array(32);
         key[31] = 1;
@@ -85,9 +89,14 @@ export function simulatedPayments(wallet) {
         const req = route.request();
         const path = new URL(req.url()).pathname;
         const quote = { amount: 1, unit: "rusd", request: data.invoice.invoice_address, expiry };
-        if (path.startsWith("/v1/mint/quote/")) return route.fulfill({ json: {
-          ...quote, amount_paid: step < 8 ? 0 : 1, amount_issued: counts.issued, quote: "synthetic-add",
-        } });
+        if (path.startsWith("/v1/mint/quote/")) {
+          if (interruptProbe) return route.fulfill({ json: {
+            ...quote, request: data.cancelled, amount_paid: 0, amount_issued: 0, quote: "synthetic-cancel",
+          } });
+          return route.fulfill({ json: {
+            ...quote, amount_paid: step < 8 ? 0 : 1, amount_issued: counts.issued, quote: "synthetic-add",
+          } });
+        }
         if (path === "/v1/mint/fiber") {
           counts.issued++;
           issuance = req.postDataJSON().outputs;
@@ -137,9 +146,45 @@ export function simulatedPayments(wallet) {
           reserved: state.operations[0]?.reservedProofs?.length ?? 0, outputs: state.operations[0]?.outputData?.length ?? 0 };
       });
       await press(page, "Add cash from channel");
-      await page.getByLabel("Transfer amount").fill("0.01");
+      const budget = page.getByLabel("Amount to spend");
+      const review = page.getByRole("button", { name: "Review transfer" });
+      await budget.fill("0.01004999");
+      await expect(review).toBeDisabled();
+      await expect(page.getByText(/needs at least 0.01005 RUSD/)).toBeVisible();
+      await budget.fill("0.01005");
+      await expect(review).toBeEnabled();
+      await budget.fill("0.01400001");
+      await expect(review).toBeDisabled();
+      await press(page, "Use full balance");
+      await expect(budget).toHaveValue("0.014");
+      const row = label => page.getByRole("region", { name: "Channel payments" })
+        .locator("dt").filter({ hasText: label }).locator("..").locator("dd");
+      await expect(row("Routing fee")).toHaveText("0.00005 RUSD");
+      await expect(row("Maximum debit")).toHaveText("0.01005 RUSD");
+      await expect(row("You receive")).toHaveText("0.01 RUSD");
+      await expect(row("Left in channel")).toHaveText("At least 0.00395 RUSD");
+      expect(counts.probes).toBe(0);
+      await layouts(page, "hosted add budget");
+      if (interruptProbe) {
+        await page.evaluate(() => { window.stopBeforeProbe = true; });
+        await press(page, "Review transfer");
+        await check("No payment was sent");
+        await reload();
+        await check("No payment was sent");
+        await expect(page.getByRole("button", { name: /Resume review|Confirm add cash/ })).toHaveCount(0);
+        await press(page, "Cancel review");
+        interruptProbe = false;
+        expect(counts.sent).toBe(0);
+        await press(page, "Add cash from channel");
+        await press(page, "Use full balance");
+      }
       await press(page, "Review transfer");
       await check("Confirm add cash");
+      // This synthetic route returns a lower fee than its probe allowance.
+      await expect(row("Fiber routing fee")).toHaveText("0.00 RUSD");
+      await expect(row("Channel debit")).toHaveText("0.01 RUSD");
+      await expect(row("Left in channel")).toHaveText("0.004 RUSD");
+      expect(counts.sent).toBe(0);
       for (const label of ["Mint input fee", "LSP service fee", "Fiber routing fee", "Opening fee paid", "Channel debit"]) {
         await check(label);
       }
@@ -166,6 +211,11 @@ export function simulatedPayments(wallet) {
       await check("Cash added");
       expect(await read()).toMatchObject({ balance: 1, states: ["settled"] });
       await layouts(page, "hosted add confirmed");
+      await press(page, "Add cash from channel");
+      await expect(budget).toBeDisabled();
+      await expect(review).toBeDisabled();
+      await expect(page.getByText(/needs at least 0.01005 RUSD/)).toBeVisible();
+      await press(page, "Cancel");
       // One extra synthetic cent covers a one-cent route reserve. The mint
       // withholds its change in both the lost response and the status reply.
       await page.evaluate(() => {

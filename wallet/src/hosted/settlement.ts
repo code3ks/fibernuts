@@ -10,6 +10,18 @@ import type { HostedChannel, PaymentQuote, PaymentView, ProtectionMonitor } from
 import { check, sha256 } from "./profile";
 import { supportsSetup } from "./setup/config";
 
+// The RC2 trampoline probe needs the full fee cap on the first hop.
+// Match channel/payment/invoice.rs and round down only in whole mint units.
+const CENT = 1_000_000n;
+const FEE_PER_CENT = CENT * 5n / 1000n;
+export const MIN_ADD_BUDGET = CENT + FEE_PER_CENT;
+
+export function addCashPlan(budget: bigint) {
+  const cents = budget / MIN_ADD_BUDGET;
+  if (cents < 1n || cents > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return { amount: Number(cents), maxFee: cents * FEE_PER_CENT, maxDebit: cents * MIN_ADD_BUDGET };
+}
+
 export interface Account {
   wallet: FibernutsWallet | null;
   context: SettlementContext;
@@ -55,6 +67,10 @@ function mintState(quote: MintQuote) {
 function receipt(channel: HostedChannel, payment: PaymentView): Receipt {
   const point = channel.checkpoint;
   const { origin, node, chain } = channel.profile;
+  if (!payment.inbound) {
+    check(/^(0|[1-9]\d*)$/.test(payment.fee) && BigInt(payment.fee) <= BigInt(payment.amount) * FEE_PER_CENT,
+      "SignerConflict");
+  }
   const closing = point?.stage === "Closing" || point?.stage === "Closed";
   check(point?.binding && (point.stage === "ChannelReady" || (closing && (!payment.prepared || payment.balanced))),
     "SignerConflict");
@@ -154,10 +170,11 @@ function checkSelection(proofs: Proof[], reserved: Proof[], keep: Proof[]) {
   check(available.size === 0, "SignerConflict");
 }
 
+type Start = { inbound: true; amount: number } | { inbound: false; budget: bigint };
+
 // Signer calls serialize individually. Keep the same channel exclusive across
 // mint requests and the wallet commit, including calls from another view.
 const inFlight = new WeakSet<HostedChannel>();
-type Start = { amount: number; inbound: boolean };
 
 export class Settlement {
   constructor(readonly channel: HostedChannel, readonly mintKey: string, private readonly monitor: ProtectionMonitor,
@@ -166,7 +183,7 @@ export class Settlement {
   async #checkRoute(inbound: boolean, amount: number) {
     if (!this.liquidity) return;
     const route = await this.liquidity();
-    check((inbound ? route.inbound : route.outbound) >= BigInt(amount) * 1_000_000n, "RouteCapacity");
+    check((inbound ? route.inbound : route.outbound) >= BigInt(amount) * CENT, "RouteCapacity");
   }
 
   #payment() {
@@ -213,21 +230,23 @@ export class Settlement {
     }
     let offer;
     if (start) {
-      const { amount, inbound } = start;
+      const { inbound } = start;
       check(!channel.payment || channel.payment.finished, "Busy");
-      check(Number.isSafeInteger(amount) && amount > 0);
       const available = channel.balances;
-      check(available && BigInt(inbound ? available.remote : available.local) >= BigInt(amount) * 1_000_000n,
-        "InsufficientRUSD");
-      if (inbound) check(sumProofs(snapshot.proofs) >= amount, "InsufficientRUSD");
+      const amount = inbound ? start.amount : addCashPlan(start.budget)?.amount;
+      check(available && amount && Number.isSafeInteger(amount) && amount > 0, "InsufficientRUSD");
+      check(inbound ? BigInt(available.remote) >= BigInt(amount) * CENT && sumProofs(snapshot.proofs) >= amount :
+        BigInt(available.local) >= start.budget, "InsufficientRUSD");
       await this.#checkRoute(inbound, amount);
       const quote = inbound ? undefined : await wallet.requestMint(amount);
-      check(!quote || mintState(quote) === "UNPAID" &&
+      check(inbound || quote && mintState(quote) === "UNPAID" &&
         !quote.pubkey && quote.unit === wallet.unit &&
         units(quote.amount) === amount && quote.expiry && quote.expiry * 1000 > Date.now());
       offer = await channel.preparePayment(point, this.mintKey, amount, this.monitor, quote && {
         id: quote.quote, invoice: quote.request, amount, mint: wallet.mintUrl, unit: quote.unit, expires: quote.expiry! * 1000,
       });
+      const prepared = this.#payment();
+      check(prepared.inbound === inbound && prepared.amount === amount, "SignerConflict");
     } else {
       const payment = this.#payment();
       const previous = stored(account, channel, payment);
