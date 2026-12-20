@@ -147,6 +147,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       signed.witnesses[0] = "0xaabb";
       window.fetch = async (url, init) => {
         if (url === "https://chain.invalid") {
+          if (window.chainUnavailable) throw new Error("Synthetic chain outage");
           const { id, method, params } = JSON.parse(init.body);
           if (method === "get_cells" && window.changeDuringEstimate) {
             window.changeDuringEstimate = false;
@@ -192,8 +193,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
         }
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
-        const response = await send(url, init);
         const { method, params } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === "submit_channel_signature" && window.stopBeforeSignature) {
+          window.stopBeforeSignature = false;
+          throw new Error("Synthetic disconnect before dispatch");
+        }
+        const response = await send(url, init);
+        if (method === "get_opening_status" && params.signing && window.loseStatusAfter > 0 &&
+            --window.loseStatusAfter === 0 && response.ok) {
+          throw new Error("Synthetic interruption after local signature");
+        }
         if (method === window.losePayment && !params.request?.dry_run && response.ok) {
           window.losePayment = null;
           throw new Error("Synthetic response loss");
@@ -229,6 +238,11 @@ test("a closed channel keeps its original cash-out change recoverable after relo
 
 test("Review recovers pending-only unsigned aborts on Continue and reload", async ({ baseURL }) => {
   await exerciseSetup(baseURL, await simulatedExtension("rei"), withChannel, "aborted");
+});
+
+test("JoyID Continue recovers an interrupted commitment and never resends an accepted signature", async ({ baseURL }) => {
+  test.setTimeout(90_000);
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "interrupted");
 });
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {

@@ -506,8 +506,8 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         .await
         .is_err());
         let signed = apply(&prepared.private, confirm.clone()).await.unwrap();
-        recovery::blocks_abort_after_review(&prepared.private, row, &proposal).await;
-        recovery::blocks_abort_after_review(&signed.private, row, &proposal).await;
+        recovery::interrupted_review(&prepared.private, row, &proposal, remote).await;
+        recovery::interrupted_review(&signed.private, row, &proposal, remote).await;
         let response: SubmitChannelSignatureParams = serde_json::from_str(&signed.reply).unwrap();
         verify_response(
             &status,

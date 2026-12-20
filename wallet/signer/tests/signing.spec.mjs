@@ -18,15 +18,14 @@ test("Chrome commits and recovers both V2 commitment signatures against native M
     window.fetch = async (url, init) => {
       if (url !== profile.origin + "/v1/tenant") throw new Error("Unexpected destination");
       const body = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
-      let result;
-      if (body.method === "list_channels") result = { channels: [row] };
-      else if (body.method === "get_channel_signing_status") {
-        result = hideAfter && --hideAfter === 0
-          ? { channel_id: channel, status: { type: "NoSignatureRequired" } } : status;
-      } else if (body.method === "get_watchtower_signing_status") {
-        watchHead = body.id;
-        result = { channel_id: channel, status: { type: "NoSignatureRequired" } };
-      } else throw new Error("Unexpected method");
+      if (body.method !== "get_opening_status" || body.params.channel_id !== channel ||
+          body.params.operation !== client.channel.checkpoint.operation || body.params.signing !== true) {
+        throw new Error("Unexpected opening request");
+      }
+      watchHead = body.id;
+      const idle = { channel_id: channel, status: { type: "NoSignatureRequired" } };
+      const result = { all: { channels: [row] }, pending: { channels: [row] },
+        signing: hideAfter && --hideAfter === 0 ? idle : status, tower: idle };
       return Response.json({ id: body.id, result: JSON.stringify(result) });
     };
     let client = window.client;

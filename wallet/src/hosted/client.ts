@@ -44,16 +44,22 @@ function decoded(raw: string) {
 
 async function reconcile(
   vault: Vault, channels: readonly string[], rpc: Transport, signal: AbortSignal, requested?: string,
+  checkpoint?: PublicIdentity["checkpoint"],
 ) {
   if (requested !== undefined) check(channels.includes(requested));
-  const all = await rpc.send("list_channels", { include_closed: true }, signal);
-  const openings = await rpc.send("list_channels", { only_pending: true }, signal);
+  const snapshot = requested && channels.length === 1 && checkpoint?.stage === "ProposalVerified" &&
+    checkpoint.binding?.channel_id === requested
+    ? await rpc.openingStatus(checkpoint.operation, requested, true, signal) : undefined;
+  const all = snapshot?.all ?? await rpc.send("list_channels", { include_closed: true }, signal);
+  const openings = snapshot?.pending ?? await rpc.send("list_channels", { only_pending: true }, signal);
   const { ready, opening } = await vault.step<Inventory>({ type: "channels", all, pending: openings, requested });
   let pending: string | undefined;
   let blocked = !ready;
   for (const channel_id of channels) {
     for (const method of ["get_channel_signing_status", "get_watchtower_signing_status"] as const) {
-      const raw = await rpc.send(method, { channel_id }, signal);
+      const queue = method === "get_channel_signing_status" ? "signing" : "tower";
+      const raw = snapshot ? snapshot[queue] : await rpc.send(method, { channel_id }, signal);
+      check(raw, "RecoveryRequired");
       const result = decoded(raw);
       check(result.channel_id === channel_id && Object.keys(result).length === 2);
       if (method === "get_channel_signing_status" && channel_id === requested &&
@@ -242,7 +248,7 @@ export class HostedSigner {
         { type: "channel", expected: identity.checkpoint, action: { kind: "reuse" } }, { checkedAt: null });
       this.#identity = reused.identity;
     }
-    const pending = await reconcile(this.#vault, identity.channels, this.#rpc, signal, requested);
+    const pending = await reconcile(this.#vault, identity.channels, this.#rpc, signal, requested, identity.checkpoint);
     signal.throwIfAborted();
     check(identity.expires > Date.now(), "AuthExpired");
     // A disappearing request is not an acknowledgement of the saved signature.

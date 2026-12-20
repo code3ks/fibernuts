@@ -8,6 +8,7 @@ import type { SetupConfig, WalletId } from "./config";
 export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" | "InvalidAmount";
 
 export interface Progress {
+  unavailableService?: "chain" | "lsp";
   config?: Omit<SetupConfig, "monitor">;
   selecting?: boolean;
   saved?: { profile: string; address: string }[];

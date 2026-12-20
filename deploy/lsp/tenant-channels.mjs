@@ -3,7 +3,7 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-scope.mjs";
 
 export const channelMethods = new Set([
-  "open_channel_with_external_funding", "renew_opening", "create_watch_channel", "submit_channel_signature",
+  "open_channel_with_external_funding", "get_opening_status", "renew_opening", "create_watch_channel", "submit_channel_signature",
   "submit_signed_funding_tx", "channel_online", "shutdown_channel", "submit_watchtower_signature",
 ]);
 
@@ -165,6 +165,9 @@ export function channelLedger(db, approval, profile) {
     LEFT JOIN actions l ON l.operation=o.operation AND l.kind='local_balance'
     LEFT JOIN actions p ON p.operation=o.operation AND p.kind='remote_balance' WHERE o.channel=?`);
   const receipt = db.prepare("SELECT funding_hash FROM receipts WHERE operation=? AND kind=?");
+  const watchOnly = db.prepare(`SELECT 1 FROM actions WHERE operation=$operation AND kind='create_watch_channel'
+    AND NOT EXISTS (SELECT 1 FROM actions WHERE operation=$operation AND kind<>'create_watch_channel')
+    AND NOT EXISTS (SELECT 1 FROM receipts WHERE operation=$operation AND kind<>'create_watch_channel')`);
   const shutdown = db.prepare(`SELECT c.fingerprint=s.fingerprint AS cooperative FROM actions s
     LEFT JOIN actions c ON c.operation=s.operation AND c.kind='cooperative_close'
     WHERE s.operation=? AND s.kind='shutdown_channel'`);
@@ -241,6 +244,32 @@ export function channelLedger(db, approval, profile) {
 
     const saved = latest.get();
     requireThat(saved?.channel, 409);
+    if (method === "get_opening_status") {
+      fields(params, "operation channel_id signing");
+      const { operation, channel_id, signing } = params;
+      requireThat(typeof signing === "boolean" && saved.proposal && operation === saved.operation &&
+        channel_id === saved.channel, 409);
+      // One cursor advance, separate RC2 observations. The signer still checks
+      // both inventories and both signing queues before releasing any bytes.
+      const all = await rpc("list_channels", { include_closed: true });
+      const pending = await rpc("list_channels", { only_pending: true });
+      requireThat(Array.isArray(all?.channels) && Array.isArray(pending?.channels), 502);
+      const row = all.channels.find(c => c.channel_id === channel_id);
+      if (row && (signing || row.state?.state_name === "Closed")) {
+        const request = await rpc("get_channel_signing_status", { channel_id });
+        const tower = await rpc("get_watchtower_signing_status", { channel_id });
+        return { all, pending, signing: request, tower };
+      }
+      // Every signature or funding dispatch is recorded before its RPC. A
+      // local review interrupted before that point can outlive a removed actor.
+      guard();
+      if (!row && pending.channels.some(c => c.channel_id === channel_id && c.state?.state_flags === "FUNDING_ABORTED") &&
+          watchOnly.get({ operation })) {
+        checkInventory(all.channels, pending.channels, saved, known, approval.node);
+        return { all, pending, unsubmitted: { operation, channel_id } };
+      }
+      return { all, pending };
+    }
     if (method === "renew_opening") {
       fields(params, "operation channel_id expires");
       requireThat(params.operation === saved.operation && params.channel_id === saved.channel, 409);
@@ -321,7 +350,7 @@ export function channelLedger(db, approval, profile) {
     if (method === "shutdown_channel" && !req.force) {
       requireThat(lock.run(operation, "cooperative_close", fingerprint(req)).changes === 1, 409);
     }
-    if (!funding && method !== "shutdown_channel") return rpc(method, req);
+    if (!funding && method !== "shutdown_channel" && method !== "create_watch_channel") return rpc(method, req);
     const expected = funding ? params.funding_tx_hash : null;
     const prior = receipt.get(operation, kind);
     if (prior) {

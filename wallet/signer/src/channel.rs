@@ -208,7 +208,8 @@ impl Journal {
     }
 
     pub(super) fn acknowledged(&self, channel: Hash256) -> bool {
-        self.point.stage >= AwaitingWalletSignature
+        (self.point.stage >= AwaitingWalletSignature
+            || self.point.problem == Some(Problem::Failed(Failure::OpeningRejected)))
             && self.point.binding.is_some_and(|b| b.channel_id == channel)
     }
 
@@ -280,13 +281,17 @@ impl Journal {
         match p.problem {
             Some(Problem::Failed(Failure::UserDeclined))
                 if p.stage == FundingReview && !self.attempted => {}
-            Some(Problem::Failed(Failure::OpeningRejected))
-                if p.stage == ProposalVerified
-                    && !self.bound(state)?.unresolved()
-                    && self
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|e| e["rejection"] == "FUNDING_ABORTED") => {}
+            Some(Problem::Failed(Failure::OpeningRejected)) if p.stage == ProposalVerified => {
+                let bound = self.bound(state)?;
+                let evidence = self.evidence.as_ref().ok_or(CONFLICT)?;
+                if bound.remote_started()
+                    || evidence["rejection"] != "FUNDING_ABORTED"
+                    || evidence["channel"] != json!(self.binding()?.channel_id)
+                    || (bound.unresolved() && evidence["watch_only"] != p.operation)
+                {
+                    return Err(CONFLICT);
+                }
+            }
             Some(Problem::Failed(Failure::FundingAborted))
                 if matches!(p.stage, FundingDispatchRecorded | FundingSubmitted)
                     && self.evidence.as_ref().is_some_and(|e| {

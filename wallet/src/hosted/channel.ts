@@ -1,6 +1,6 @@
 import { ChainReader, script, type Cell, type FundingTransaction, type Script } from "./chain";
 import { check, SignerError, type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity } from "./profile";
-import type { Transport } from "./transport";
+import type { OpeningStatus, Transport } from "./transport";
 import type { Vault } from "./vault";
 
 type Stage = "Unregistered" | "CredentialIssued" | "SignerRestored" | "FundingReview" | "ProposalVerified"
@@ -107,6 +107,11 @@ export interface WalletRequest {
 export type ProtectionMonitor = (point: Checkpoint, signal: AbortSignal) => Promise<{
   operation: string; binding: Binding; protected_until: number;
 } | null>;
+
+interface NodeStatus extends OpeningStatus {
+  online?: boolean;
+  protection?: Awaited<ReturnType<ProtectionMonitor>>;
+}
 
 interface Owner {
   profile: HostedProfile;
@@ -255,18 +260,18 @@ export class HostedChannel {
     });
   }
 
-  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, beforeWatch = false) {
+  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, beforeWatch = false): Promise<NodeStatus> {
     const { rpc } = this.#owner;
     const point = this.checkpoint!;
     check(point?.binding, "SignerConflict");
     const { channel_id } = point.binding;
+    if (point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature") {
+      return rpc.openingStatus(point.operation, channel_id, !beforeWatch, signal);
+    }
     const all = await rpc.send("list_channels", { include_closed: true }, signal);
     const pending = await rpc.send("list_channels", { only_pending: true }, signal);
     const row = JSON.parse(all)?.channels?.find((c: { channel_id: string }) => c.channel_id === channel_id);
-    if (!row || (row.state?.state_name === "Closed" && point.stage !== "ProposalVerified")) return { all, pending };
-    // An unsigned opening may have no watch yet. A retained closed actor
-    // still needs both signing statuses before we can accept a rejection.
-    if (beforeWatch && row.state?.state_name !== "Closed") return { all, pending };
+    if (!row || row.state?.state_name === "Closed") return { all, pending };
     const signing = await rpc.send("get_channel_signing_status", { channel_id }, signal);
     const tower = await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
     const online = row.state?.state_name === "ChannelReady" &&
@@ -431,16 +436,17 @@ export class HostedChannel {
     if (failure instanceof SignerError && ["ReapprovalRequired", "AuthExpired"].includes(failure.reason)) throw failure;
     const request = dispatch && node && result && "signed_funding_tx" in result ? result : null;
     const canSubmit = !dispatch && !!result && "can_submit" in result && result.can_submit === true;
-    return { request, canSubmit, node, live: chain.observation.type === "confirmed" && !!chain.observation.live };
+    const nodeError = failure instanceof SignerError ? failure : undefined;
+    return { request, canSubmit, node, nodeError, live: chain.observation.type === "confirmed" && !!chain.observation.live };
   }
 
   observe(expected: Checkpoint, monitor?: ProtectionMonitor) {
     return this.#run(expected, async signal => {
-      const { canSubmit, node, live } = await this.#observe(signal, false, monitor);
+      const { canSubmit, node, nodeError, live } = await this.#observe(signal, false, monitor);
       const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
         ? JSON.parse(node.signing)?.status : undefined;
       const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
-      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node };
+      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node, nodeError };
     }, true);
   }
 

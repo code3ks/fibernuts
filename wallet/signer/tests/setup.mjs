@@ -261,7 +261,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(page.getByText("RUSD code hash")).toBeVisible();
     await layouts(page, "terms");
     await page.locator("summary").first().click();
-    if (method === "aborted") {
+    if (method === "aborted" || method === "interrupted") {
       const retry = async () => {
         await title(page, "Funding stopped");
         await expect(btn(page, "Continue to wallet")).toHaveCount(0);
@@ -279,9 +279,37 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
         await press(page, "Request proposal");
         await title(page, "Review channel funding");
       };
+      if (method === "interrupted") {
+        await page.evaluate(() => { window.chainUnavailable = true; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/CKB testnet check was interrupted/)).toBeVisible();
+        expect(watchCount()).toBe(0);
+        await page.evaluate(() => { window.chainUnavailable = false; window.stopBeforeSignature = true; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        expect(watchCount()).toBe(1);
+        expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });
+        abortOpening();
+        await restart();
+        await page.reload();
+        await install();
+        await reopen();
+        await retry();
+        await page.evaluate(() => { window.loseStatusAfter = 3; window.losePayment = "submit_channel_signature"; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        expect(await page.evaluate(() => window.loseStatusAfter)).toBe(0);
+        expect(counts()).toMatchObject({ opens: 2, signatures: 1, submissions: 0 });
+        await press(page, "Continue to wallet");
+        await title(page, "Approve in " + name);
+        expect(counts()).toMatchObject({ opens: 2, signatures: 2, submissions: 0 });
+        expect(watchCount()).toBe(2);
+        expect(provider.prompts).toBe(0);
+        return;
+      }
       await page.evaluate(() => { window.losePayment = "create_watch_channel"; });
       await press(page, "Continue to wallet");
-      await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+      await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
       expect(watchCount()).toBe(1);
       abortOpening();
       await page.evaluate(() => { window.altered = true; });
