@@ -81,6 +81,28 @@ function fixture(inbound = true) {
 }
 
 describe("hosted settlement", () => {
+  it.each([true, false])("rechecks the mint route before quote and confirmation (inbound=%s)", async inbound => {
+    const { channel, wallet, payment, account } = fixture(inbound);
+    const route = { inbound: 10_000_000n, outbound: 10_000_000n };
+    const side = inbound ? "inbound" : "outbound";
+    const service = new Settlement(channel as unknown as HostedChannel, payment.mintKey, async () => null,
+      undefined, async () => route);
+    const review = () => service.review(account, { inbound, amount: 2 });
+    route[side] = 1_999_999n;
+    await expect(review()).rejects.toThrow("RouteCapacity");
+    expect(wallet.requestMint).not.toHaveBeenCalled();
+    expect(wallet.requestMelt).not.toHaveBeenCalled();
+    expect(channel.preparePayment).not.toHaveBeenCalled();
+    route[side] = 2_000_000n;
+    const terms = await review();
+    const before = account.snapshot();
+    route[side] = 0n;
+    await expect(service.confirm(account, terms)).rejects.toThrow("RouteCapacity");
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+    expect(wallet.executeMelt).not.toHaveBeenCalled();
+    expect(account.snapshot()).toBe(before);
+  });
+
   it.each([true, false])("checks readiness and directional capacity before any new quote (inbound=%s)", async inbound => {
     const { review, channel, account, wallet } = fixture(inbound);
     const before = account.snapshot();

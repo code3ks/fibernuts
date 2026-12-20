@@ -15,7 +15,7 @@ const fingerprint = value => digest(JSON.stringify(value));
 // Fiber's packed WitnessArgs has nonzero offsets even when the 65-byte lock is blank.
 const blankSignature = "0x5500000010000000550000005500000041000000" + "00".repeat(65);
 
-function checkOpen({ intent, request: req, supersedes }, approval) {
+function checkOpen({ intent, request: req, supersedes }, approval, profile) {
   fields(intent, "tenant operation chain asset counterparty amount expires");
   requireThat(intent.tenant === approval.tenant && intent.chain === genesis && equal(intent.asset, asset) &&
     intent.counterparty === approval.node && typeof intent.operation === "string" && /^[a-f0-9]{32}$/.test(intent.operation) &&
@@ -36,6 +36,14 @@ function checkOpen({ intent, request: req, supersedes }, approval) {
       typeof lock.args === "string" && /^0x([a-f0-9]{2}){1,512}$/.test(lock.args));
   }
   requireThat(Array.isArray(req.funding_lock_script_cell_deps) && req.funding_lock_script_cell_deps.length <= 64);
+  if (profile) {
+    const { wallet, funding: { policy } } = profile;
+    const lock = { code_hash: wallet.codeHash, hash_type: wallet.hashType, args: wallet.args };
+    requireThat(equal(req.shutdown_script, lock) && equal(req.funding_lock_script, lock) &&
+      equal(req.funding_lock_script_cell_deps, policy.wallet_deps) &&
+      ["commitment_delay_epoch", "commitment_fee_rate", "funding_fee_rate"].every(
+        name => req[name] === "0x" + policy[name].toString(16)));
+  }
   for (const dep of req.funding_lock_script_cell_deps) {
     fields(dep, "out_point dep_type");
     fields(dep.out_point, "tx_hash index");
@@ -139,7 +147,7 @@ function checkInventory(all, pending, prior, known, node) {
   }
 }
 
-export function channelLedger(db, approval) {
+export function channelLedger(db, approval, profile) {
   db.exec(`CREATE TABLE IF NOT EXISTS openings (
     operation TEXT PRIMARY KEY, signer TEXT UNIQUE NOT NULL, request TEXT NOT NULL,
     expires INTEGER NOT NULL, keys TEXT NOT NULL, shutdown TEXT NOT NULL,
@@ -193,7 +201,7 @@ export function channelLedger(db, approval) {
     if (method === "open_channel_with_external_funding") {
       const { recover_only, renewed_until, ...opening } = params;
       fields(opening, "intent request supersedes");
-      const keys = checkOpen(opening, approval);
+      const keys = checkOpen(opening, approval, profile);
       const { intent, request, supersedes } = opening;
       requireThat(recover_only === undefined || (recover_only === true && renewed_until === undefined));
       // Validate the current Biscuit even for a cached response. Never infer
@@ -304,6 +312,7 @@ export function channelLedger(db, approval) {
       requireThat(method === "shutdown_channel" && typeof req.force === "boolean");
       fields(req, req.force ? "channel_id force" : "channel_id force close_script fee_rate");
       requireThat(req.force || (rate(req.fee_rate) && equal(req.close_script, JSON.parse(saved.shutdown))));
+      if (profile && !req.force) requireThat(BigInt(req.fee_rate) <= BigInt(profile.funding.policy.max_close_fee_rate));
     }
     guard();
     requireThat(method === "shutdown_channel" || closing || (!shutdown.get(operation) && Date.now() < saved.expires), 409);

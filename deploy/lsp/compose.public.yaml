@@ -1,0 +1,106 @@
+# Opt-in Pudge overlay for the existing routed provider. No host RPC bindings.
+x-runtime: &runtime
+  image: fibernuts-hosted:${PUBLIC_TAG:-local}
+  network_mode: service:lsp-node
+  depends_on:
+    status:
+      condition: service_healthy
+      restart: true
+  user: "10001:10001"
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 0.35
+  mem_limit: 112m
+  pids_limit: 32
+  logging:
+    driver: local
+    options: { max-size: "2m", max-file: "3" }
+
+services:
+  provision:
+    volumes:
+      - accounts:/hosted/accounts
+      - history:/hosted/history
+      - service:/hosted/service
+      - observer:/hosted/observer
+      - acceptor:/hosted/acceptor
+
+  public-init:
+    profiles: [operator]
+    image: fibernuts-hosted:${PUBLIC_TAG:-local}
+    user: "0:0"
+    command: ["public-init.mjs"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - issuer:/issuer:ro
+      - accounts:/accounts
+      - history:/history
+      - service:/service
+      - observer:/observer
+      - acceptor:/acceptor
+
+  lsp-node:
+    networks:
+      default:
+      ingress:
+        aliases: [pudge-gateway]
+    environment:
+      LSP_MAX_ACTIVE_TENANTS: "20"
+      LSP_MAX_WATCH_CHANNELS: "48"
+
+  gateway:
+    <<: *runtime
+    build:
+      context: ${PUBLIC_CONTEXT:-../..}
+      dockerfile: deploy/lsp/public.Dockerfile
+    command: ["public-gateway.mjs"]
+    environment:
+      ACCOUNT_LIMIT: "128"
+    volumes:
+      - probe:/probe:ro
+      - accounts:/accounts
+      - service:/service:ro
+      - ${SIGNER_DIR:?Set SIGNER_DIR to the public signer artifacts}:/signer:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:http').get('http://127.0.0.1:8094/healthz',{headers:{Host:'lsp.fibernuts.xyz'}},r=>process.exit(r.statusCode===200?0:1))"]
+      interval: 30s
+      timeout: 7s
+      start_period: 15s
+      retries: 3
+
+  protection:
+    <<: *runtime
+    command: ["protection.mjs"]
+    volumes:
+      - observer:/observer:ro
+      - accounts:/accounts:ro
+      - history:/history
+
+  acceptance:
+    <<: *runtime
+    command: ["acceptor.mjs"]
+    environment:
+      CHANNEL_LIMIT: "15"
+    volumes:
+      - probe:/probe:ro
+      - acceptor:/acceptor:ro
+      - accounts:/accounts:ro
+
+volumes:
+  accounts:
+  history:
+  service:
+  observer:
+  acceptor:
+
+networks:
+  ingress:
+    external: true
+    name: fibernuts_lsp_ingress

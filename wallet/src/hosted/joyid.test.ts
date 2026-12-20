@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SUSD_TESTNET_SCRIPT } from "../lib/mint-profiles";
 import { script, type Cell } from "./chain";
-import { fundingPlan } from "./funding-wallet";
+import { checkRecoveryCapacity, fundingPlan } from "./funding-wallet";
 import { RUSD } from "./profile";
 
 const policy = { minimum_shutdown_fee: 100_000_000, max_reserve: 19_000_000_000, max_fee: 10_000 };
@@ -24,6 +24,16 @@ describe("JoyID RUSD preflight", () => {
     expect(plan).toEqual({ selected: [token, plain], amount: "999999", reserve: 181n * ckb,
       changeCapacity: 144n * ckb, plainChangeMinimum: 63n * ckb,
       changeRusd: 1n, capacity: 394n * ckb, feeBudget: 10_000n });
+  });
+
+  it("requires 200 plain CKB in change or a single untouched recovery cell", () => {
+    const cells = [token, plain, other];
+    const partial = fundingPlan(cells, "999999", policy);
+    expect(() => checkRecoveryCapacity(cells, partial)).toThrow("InsufficientRecovery");
+    expect(() => checkRecoveryCapacity([...cells, cell("4", 100n * ckb), cell("5", 100n * ckb)], partial))
+      .toThrow("InsufficientRecovery");
+    checkRecoveryCapacity([...cells, cell("4", 200n * ckb)], partial);
+    checkRecoveryCapacity(cells, fundingPlan(cells, "1000000", policy));
   });
 
   it("adds only chosen cells and keeps u128 amounts exact above the safe integer range", () => {

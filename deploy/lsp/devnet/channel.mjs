@@ -8,6 +8,7 @@ import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual as equal } from "node:util";
+import { acceptor } from "../acceptor.mjs";
 
 const { DRILL_DIR: dir, DRILL_FORGE: forge, DRILL_AGENT: agent } = process.env;
 const wallet = createRequire(new URL("../../../wallet/package.json", import.meta.url));
@@ -62,7 +63,7 @@ function operator() {
     if (read("disposable") !== "test") process.exit(1);
     const until = new Date(Date.now() + 180_000).toISOString().split(".")[0] + "Z";
     const b = new BiscuitBuilder();
-    b.addCode('read("lsp"); write("lsp"); read("node"); read("channels"); check if time($t), $t < ' + until + ';');
+    b.addCode('read("lsp"); write("lsp"); read("node"); read("channels"); write("channels"); check if time($t), $t < ' + until + ';');
     console.log(b.build(PrivateKey.fromString(read("private"))).toBase64());
   `).split("\n").at(-1);
 }
@@ -105,7 +106,7 @@ async function configure({ mine, asset, dep }) {
     fiber: { chain: "dev.toml", auto_announce_node: false, announce_listening_addr: false },
     rpc: { listening_addr: "0.0.0.0:8227", ws_listening_addr: "0.0.0.0:8229" },
     ckb: { rpc_url: "http://chain:8114", tx_tracing_polling_interval_ms: 300,
-      udt_whitelist: [{ name: "simple_udt", script: asset, auto_accept_amount: 1, cell_deps: [{ cell_dep: dep }] }] },
+      udt_whitelist: [{ name: "simple_udt", script: asset, auto_accept_amount: null, cell_deps: [{ cell_dep: dep }] }] },
     services: ["fiber", "rpc", "ckb", "lsp"],
   };
   const file = dir + "/config/config.yml";
@@ -175,10 +176,20 @@ async function open(chain, info, { endpoint, admin, args }) {
     const params = { pubkey: info.pubkey, public: false, funding_amount: principal, commitment_fee_rate: "0x3e8",
       commitment_delay_epoch: "0x10000000001", shutdown_script: owner.lock, funding_lock_script: owner.lock,
       external_channel_signer: status.channel_open_signer_material, funding_udt_type_script: chain.asset };
-    const reply = await fetch(local(control) + "/open-channel", {
+    const accept = acceptor({
+      limit: 1, script: chain.asset,
+      rpc: (method, data) => rpc(endpoint, method, [data], admin),
+      async registered(tenant) {
+        const { tenants } = await rpc(endpoint, "lsp_list_tenants", [], admin);
+        const row = tenants.find(t => t.tenant_id === tenant);
+        return { peer: row.invoice_pubkey, expires: Date.now() + 30_000 };
+      },
+    });
+    const [reply] = await Promise.all([fetch(local(control) + "/open-channel", {
       method: "POST", headers: { "Content-Type": "application/json" }, redirect: "error",
       body: JSON.stringify({ params }), signal: AbortSignal.timeout(45_000),
-    });
+    }), accept({ tenant: status.tenant_id, operation: randomBytes(16).toString("hex"),
+      key: params.external_channel_signer.base_public_keys.tlc_base_key, amount: principal }, AbortSignal.timeout(20_000))]);
     check(reply.ok);
     const { channel_id, unsigned_funding_tx } = (await reply.json()).result;
     stage = "funding confirmation";

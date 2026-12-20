@@ -1,10 +1,10 @@
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { deriveKeysetId, getPubKeyFromPrivKey } from "@cashu/cashu-ts";
 import { expect } from "@playwright/test";
 import { simulatedPayments } from "./payments.mjs";
 
 // Public mint identities only. No Cashu operation should be attempted during setup.
-async function mint(page, host, unit) {
+export async function mint(page, host, unit) {
   const keys = Object.fromEntries(Array.from({ length: 10 }, (_, i) => {
     const key = new Uint8Array(32);
     key[31] = i + 1;
@@ -33,7 +33,7 @@ const press = async (page, name) => {
 };
 const title = (page, name) => expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 15_000 });
 
-async function layouts(page, stage) {
+export async function layouts(page, stage) {
   for (const width of [375, 768, 1280]) {
     await page.setViewportSize({ width, height: 860 });
     await page.evaluate(() => document.fonts.ready);
@@ -69,16 +69,17 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(modal).toBeVisible();
     await expect(modal.getByText("JoyID Passkey", { exact: true })).toBeVisible();
     const absent = provider.id === "rei" ? "UTXO Global Wallet" : "Rei Wallet";
-    await expect(modal.getByText(absent, { exact: true })).toHaveCount(0);
-    await modal.getByText(choice, { exact: true }).click();
+    await expect(modal.getByRole("button", { name: new RegExp(absent) })).toHaveCount(0);
+    await expect(modal.getByRole("link", { name: "MetaMask" })).toBeVisible();
+    await modal.getByRole("button", { name: new RegExp(choice) }).click();
   };
   const closePicker = async page => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: connect })).toHaveCount(0);
   };
-  const sign = "Sign with " + name;
+  const sign = "Sign and fund with " + name;
   const payments = method === "popup" ? simulatedPayments(provider.wallet) : undefined;
-  let covered = false, changedMonitor = false, invalidProfile = "missing";
+  let covered = false, changedMonitor = false, invalidProfile = null;
   const enroll = async (page, settings, install) => {
     await mint(page, "mint.fibernuts.xyz", "rusd");
     await mint(page, "susd.fibernuts.xyz", "susd");
@@ -88,19 +89,35 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       return { chain: PUDGE, mint: "https://mint.fibernuts.xyz", unit: "rusd", node, origin,
         wallet: lock, shutdown: lock, asset: RUSD, funding: { rpc: "https://chain.invalid", policy, monitor: "https://protection.invalid" } };
     }, settings);
-    await page.context().route("**/channel-profile.json", route => {
-      if (invalidProfile === "missing") return route.fulfill({ status: 404 });
+    // Replace the deployment pins in this isolated browser only. The
+    // production bundle never fetches a per-user config or an approval file.
+    await page.context().route("**/src/hosted/provider.ts*", async route => {
+      const original = await route.fetch();
       const selected = structuredClone(profile);
-      const account = provider.profiles ? { wallets: provider.profiles(selected) } : { profile: selected };
       if (invalidProfile === "asset") selected.asset.args = "0x00";
       if (invalidProfile === "funding") selected.funding = null;
       if (invalidProfile === "monitor") selected.funding.monitor = selected.origin;
+      if (invalidProfile === "missing") selected.node = "02" + "ac".repeat(32);
       if (changedMonitor) selected.funding.monitor = "https://wrong.invalid";
-      if (changedMonitor && account.wallets) {
-        for (const option of Object.values(account.wallets)) option.funding.monitor = selected.funding.monitor;
-      }
-      return route.fulfill({ json: { ...account, preview: true, mintNode: payments?.mintNode } });
+      const pins = { origin: profile.origin, node: selected.node, mintNode: payments?.mintNode, rpc: profile.funding.rpc };
+      const mock = "Object.assign(provider," + JSON.stringify(pins) + ");" +
+        "publicProfile = lock => ({..." + JSON.stringify(selected) + ",wallet:lock,shutdown:lock});";
+      await route.fulfill({ response: original, body: await original.text() + "\n" + mock });
     });
+    let approval;
+    await page.route(profile.origin + "/v1/challenge", route => route.fulfill({
+      json: { ...route.request().postDataJSON(), expires: Date.now() + 180_000, nonce: randomBytes(32).toString("hex") },
+    }));
+    await page.route(profile.origin + "/v1/sign-in", async route => {
+      const body = route.request().postDataJSON();
+      approval = body.approval;
+      const { registrationBinding } = await import("../../src/hosted/provider.ts");
+      const { createHash } = await import("node:crypto");
+      const binding = createHash("sha256").update(registrationBinding(baseURL, approval)).digest("hex");
+      await route.fulfill({ json: { binding, registered: true } });
+    });
+    await page.route(profile.funding.monitor + "/v1/liquidity", route =>
+      route.fulfill({ json: { outbound: "2000000000", inbound: "300000000" } }));
     await page.route(profile.funding.monitor + "/v1/protection", route => covered
       ? route.fulfill({ json: { ...route.request().postDataJSON(), protected_until: Date.now() + 60_000 } })
       : route.fulfill({ status: 503 }));
@@ -114,18 +131,8 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await page.context().setOffline(false);
     await expect(btn(page, connect)).toBeEnabled();
     await press(page, /Fiber channel setup/);
-    await title(page, "Channel funding needs approval");
     await expect(btn(page, connect)).toBeEnabled();
-    await expect(btn(page, "Create device signer")).toHaveCount(0);
     expect(provider.requests).toBe(0);
-    invalidProfile = "asset";
-    await press(page, "Retry setup");
-    for (const next of ["funding", "monitor", null]) {
-      await expect(page.getByText(/Check the approved Pudge network/)).toBeVisible();
-      await expect(btn(page, connect)).toHaveCount(0);
-      invalidProfile = next;
-      await press(page, "Retry setup");
-    }
     await title(page, "Connect your wallet");
     await page.keyboard.press("Tab");
     await expect(btn(page, connect)).toBeFocused();
@@ -146,7 +153,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     if (provider.id) {
       provider.mode = "wrongAccount";
       await chooseWallet(page);
-      await expect(page.getByText(/does not match the funding address/)).toBeVisible();
+      await title(page, "Sign in to FiberNuts");
       await expect(btn(page, "Create device signer")).toHaveCount(0);
       await press(page, "Disconnect");
     } else {
@@ -171,24 +178,16 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     provider.mode = "approve";
     await press(page, "Home");
     await chooseWallet(page);
+    await title(page, "Sign in to FiberNuts");
     const address = page.getByRole("region", { name: "CKB testnet wallet" }).locator("code");
     await expect(address).toHaveText(provider.address);
     await layouts(page, "account");
-    const authorized = provider.requests;
-    await press(page, /Fiber channel setup/);
-    await title(page, "Keep this device");
-    expect(provider.requests).toBe(authorized);
     expect(provider.prompts).toBe(0);
-    await expect(page.getByText("Funding and return address", { exact: true }).locator("+ dd")).toHaveText(provider.address);
-    await page.evaluate(() => { window.stale = true; });
-    await press(page, "Create device signer");
-    await expect(page.getByText(/chain data has changed/)).toBeVisible();
     await expect(btn(page, "Download public enrollment")).toHaveCount(0);
-    await page.evaluate(() => { window.stale = false; });
-    await press(page, "Create device signer");
-    const file = page.waitForEvent("download");
-    await press(page, "Download public enrollment");
-    const approval = JSON.parse(readFileSync(await (await file).path(), "utf8"));
+    await page.evaluate(() => { window.unreachable = true; });
+    await press(page, "Sign in with " + name);
+    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+    expect(provider.signIns).toBe(1);
     expect(Object.keys(approval).sort()).toEqual(["context", "device", "node", "origin", "profile", "root", "tenant"]);
     const other = await page.context().newPage();
     await mint(other, "mint.fibernuts.xyz", "rusd");
@@ -200,22 +199,27 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
   };
 
   await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose }) => {
-    await page.evaluate(() => { window.unreachable = true; });
-    await press(page, "Register device");
-    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
     await layouts(page, "unavailable");
     await page.evaluate(() => { window.unreachable = false; });
-    await press(page, "Register device");
+    await press(page, "Reconnect channel");
     await title(page, "Choose channel funds");
     const input = page.getByLabel("Channel amount");
     await input.fill("1");
+    await page.evaluate(() => { window.stale = true; });
+    await press(page, "Check funds");
+    await expect(page.getByText(/chain data has changed/)).toBeVisible();
+    await page.evaluate(() => { window.stale = false; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient on-chain RUSD/)).toBeVisible();
     await input.fill("0.01");
     await page.evaluate(() => { window.lowCapacity = true; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient CKB/)).toBeVisible();
-    await page.evaluate(() => { window.lowCapacity = false; });
+    await page.evaluate(() => { window.lowCapacity = false; window.lowRecovery = true; });
+    await press(page, "Check funds");
+    await expect(page.getByText(/Keep at least 200 CKB/)).toBeVisible();
+    expect(counts().opens).toBe(0);
+    await page.evaluate(() => { window.lowRecovery = false; });
     if (provider.id) {
       await page.evaluate(() => { window.changeDuringEstimate = true; });
       await press(page, "Check funds");
@@ -227,24 +231,24 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     }
     await press(page, "Check funds");
     await title(page, "Review the estimate");
+    await page.evaluate(() => { window.losePayment = "open_channel_with_external_funding"; });
     await press(page, "Request proposal");
     await title(page, "Review channel funding");
+    expect(counts().opens).toBe(1);
     await expect(page.getByText("181.00004 CKB")).toBeVisible();
     await expect(page.getByText("0.00004 CKB")).toHaveCount(2);
     await page.locator("summary").first().click();
     await expect(page.getByText("RUSD code hash")).toBeVisible();
     await layouts(page, "terms");
     await page.locator("summary").first().click();
-    await press(page, "Check proposal");
-    await press(page, "Approve my commitment");
-    await press(page, "Approve peer commitment");
+    await press(page, "Continue to wallet");
     await title(page, "Approve in " + name);
     if (provider.id) {
       await expect(btn(page, "Sign in the same tab")).toHaveCount(0);
       await page.evaluate(() => window.replaceWallet("accountsChanged"));
       await expect(btn(page, sign)).toHaveCount(0);
       await chooseWallet(page);
-      await press(page, "Check proposal");
+      await press(page, "Continue to wallet");
     }
     expect(provider.prompts).toBe(0);
     provider.mode = "reject";
@@ -252,7 +256,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(page.getByText(new RegExp(name + " declined"))).toBeVisible();
     expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
     provider.mode = "approve";
-    await press(page, "Check proposal");
+    await press(page, "Continue to wallet");
     if (provider.id) {
       await page.evaluate(() => { window.changeDuringApproval = true; });
       await press(page, sign);
@@ -260,7 +264,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
       expect(counts().submissions).toBe(0);
       await chooseWallet(page);
-      await press(page, "Check proposal");
+      await press(page, "Continue to wallet");
     }
     if (method === "redirect") {
       await press(page, "Sign in the same tab");
@@ -268,11 +272,11 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       expect(page.url()).toBe(baseURL + "/hosted.html");
       await install("submit_signed_funding_tx");
       await press(page, "Check JoyID return again");
+      await title(page, "Funding signed");
+      await press(page, "Submit saved funding to Fiber");
     } else {
       await press(page, sign);
     }
-    await title(page, "Funding signed");
-    await press(page, "Submit saved funding to Fiber");
     await expect(page.getByText(/Independent protection is unavailable/)).toBeVisible();
     expect(counts().submissions).toBe(0);
     covered = true;

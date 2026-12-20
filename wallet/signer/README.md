@@ -1,9 +1,10 @@
-# Private hosted signer
+# Browser channel signer
 
-This is the device signer for a single, operator-approved browser profile on CKB testnet
-(Pudge), scoped to RUSD at `https://mint.fibernuts.xyz`. It follows the
-[hosted adapter contract](../../docs/hosted-lsp-contract.md). The public wallet bundle and
-the public LSP routes have no registration, signing or hosted payment controls.
+The [testnet wallet](https://fibernuts.xyz) pairs one device signer with a connected
+CKB account for RUSD at `https://mint.fibernuts.xyz`. The [provider](../../deploy/lsp/README.md)
+checks a fresh wallet signature and proofs from this browser before registering the
+device. There is no address submission, enrollment file or operator review for the
+hosted testnet wallet. The separate SUSD mint has no hosted channel flow.
 
 ## Build and test
 
@@ -12,6 +13,7 @@ On macOS install Homebrew LLVM or set `CC_wasm32_unknown_unknown` and
 `AR_wasm32_unknown_unknown`. From the repository root run
 
 ```sh
+npm --prefix deploy/lsp ci --ignore-scripts
 npm --prefix wallet ci
 (cd wallet && npx playwright install chrome)
 make lsp-ci
@@ -23,7 +25,7 @@ make signer-ci
 The Rust toolchain file selects Rust 1.95.0 and the wasm32 target. The lockfile pins
 [Fiber v0.11.0-rc2](https://github.com/nervosnetwork/fiber/tree/b6f722f5a5459f56bc253547a713de69e4443b02/crates/fiber-lsp-sdk)
 and the matching wasm-bindgen runtime and build library. `wallet/signer/build.sh` generates
-the private module under `target/browser`. The standard wallet build works without it.
+the browser module under `target/browser`. The standard wallet build works without it.
 
 The ordinary tests use local HTTPS, synthetic credentials and an unfunded synthetic channel.
 Rust verifies both opening MuSig2 partial signatures against a synthetic peer. A private
@@ -39,7 +41,7 @@ cash-out change after lost replies.
 The peer, mint, CKB responses, protection monitor and wallet accounts are synthetic.
 
 To check the wallet witnesses with `ckb-debugger` 1.1.1 installed, run
-`(cd wallet && FIBERNUTS_JOYID_VM=1 FIBERNUTS_NATIVE_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
+`(cd wallet && FIBERNUTS_JOYID_VM=1 FIBERNUTS_NATIVE_VM=1 FIBERNUTS_EVM_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
 Each flag enables one input lock. These opt-in tests fetch public contract cells
 from two Pudge nodes and run the locks locally on synthetic RUSD openings with
 valid and corrupted signatures. They never broadcast, contact the mint or validate
@@ -53,81 +55,60 @@ tenant and checks the open status, expiry bounds, payee and Public T hint.
 The test does not contact the RUSD mint, open a channel, use a funded key or move value.
 It checks for zero open and pending channels and removes the disposable installation.
 
-## Private wallet setup
+## Connect and fund
 
-The separate `hosted.html` entry adds **Connect wallet** and **Fiber channel setup**
-to the RUSD home screen. SUSD keeps its existing invoice path. Use the same device and browser
-profile to return to a saved opening or payment. Clearing site data can lose the
-channel signer and ecash even if the funding wallet still works. Funding a
-channel alone never credits a Cashu balance.
+1. Select RUSD, choose **Connect wallet** and select an installed CCC wallet or
+   JoyID Passkey. Installation links are separate. The supported funding locks
+   are JoyID testnet main keys, native secp256k1 through Rei Wallet or UTXO Global,
+   and EVM accounts with the CCC OmniLock address and personal signing support.
+   Some other CCC wallets can connect to show an address only.
+2. Sign the short-lived FiberNuts message. This binds the browser, testnet provider
+   and account. The device proof and message have no authority to transfer funds.
+   Reloading after a lost response checks that same registration.
+3. Enter testnet RUSD held at the displayed CKB address. Budget for the 181 CKB
+   reserve, network fee, any change cells and a plain 200 CKB recovery cell.
+   The monitor checks recovery capacity again on the actual proposal. Keep that
+   CKB available while the channel is open. Check route capacity in the direction
+   you need. A new channel starts with all the RUSD on your side.
+4. Check funds, request the proposal and review the address, inputs, amount, change
+   and fees. **Continue to wallet** signs the two commitments for this exact proposal
+   with the device key. **Sign and fund** requests your funding wallet signature.
+   The browser submits only the verified transaction to Fiber for broadcast.
+   The same-tab JoyID return requires an explicit submission.
+5. Wait for confirmation, peer connectivity and the protection check. Keep the tab
+   open while signing. **Add cash from channel** and **Cash out to channel** use
+   the custodial RUSD mint. Your RUSD ecash and on-chain wallet are separate.
+6. Choose **Close channel** to review the exact cooperative payout and fee before
+   confirming. Keep this browser available until the payout is confirmed. A peer
+   closure may instead require a delayed settlement and a separate payout signature.
 
-After building the signer, use the reviewed RUSD values in
-[`.env.example`](../.env.example) and set `VITE_SUSD_MINT_URL=https://susd.fibernuts.xyz`
-for the second issuer. Run `npm --prefix wallet run build:hosted`. Serve
-`wallet/signer/target/hosted/` on a dedicated private HTTPS origin. Disable request
-query logging for the JoyID return and use no third-party resources. Keep this
-origin stable and separate from the public wallet.
+**Keep your original browser data.** Disconnecting a wallet ends that connection.
+The channel signer and ecash live in this browser. Reconnecting the same wallet in
+a different browser does not restore them. After an interruption, open **Fiber
+channel setup** on the original device to check the saved operation. Never sign a
+replacement for an unknown result.
 
-Open **Connect wallet** in a regular browser to use the
-[CCC React connector](https://docs.ckbccc.com/en/docs/packages/core-packages/connector-react).
-Choose **JoyID Passkey** and approve the sign-in on `testnet.joyid.dev`, or
-select an installed Rei Wallet or UTXO Global CKB extension set to testnet.
-Check the displayed CKB address against the wallet. Connecting requires no
-channel profile, creates no device signer and requests no funding signature.
-The picker remembers the provider name. After reload, reconnect explicitly.
-**Disconnect** ends the app connection and discards pending approvals.
-It leaves saved channel and payment records intact.
+## Public build
 
-For channel funding, supply `/channel-profile.json` privately, outside the checkout and build output,
-as compact `application/json` with no trailing whitespace. Set `preview` to `false`
-and choose one of the following configuration formats.
+Run `npm --prefix wallet run build:public` with Node 24. The wallet bundles the
+browser entry into `dist/index.html`. The build checks both signer artifacts against
+[their SHA-256 pins](../scripts/prepare-signer.mjs), fetching missing files from the
+provider at build time. The browser loads the signer from its own origin. When the
+signer changes, rebuild it, verify and publish both artifacts, then update the pins.
+The separate `build:hosted` target produces `hosted.html` for integration tests.
+Only the configured wallet origin is allowed to use the deployed service.
 
-- `profile` contains one [HostedProfile](../src/hosted/profile.ts). A JoyID
-  main-key lock permits JoyID funding. A standard CKB secp256k1 lock permits
-  Rei Wallet and UTXO Global for the same address.
-- `wallets` maps one or more of `joyid`, `rei` and `utxoGlobal` to a complete
-  HostedProfile for each approved account.
+## Single-device operator drill
 
-Use the same LSP origin, node, Pudge RPC and independent HTTPS `funding.monitor`
-origin across profiles. Each profile must use the same lock for funding and
-shutdown and include its reviewed [funding policy](../src/hosted/channel.ts).
-Keep the enrolled profile available and unchanged. After enrollment, only
-wallets matching that exact profile can resume setup. Never include credentials
-or private keys in this file.
-
-**Fiber channel setup** reuses the connected CCC signer after checking the
-provider and address against the profile. With no profile (HTTP 404), a new
-device can still connect and copy its address for the operator. An enrolled
-device needs its original profile to resume.
-
-The tester connects the approved wallet, creates the device signer and shares
-the public enrollment file privately with the operator. Verify it before installing
-it as `approval.json` and enabling [channel access](#private-channel-recovery).
-The tester registers, checks funds, requests a proposal and approves each
-commitment separately. The wallet signs only. The separate submit action asks Fiber
-to broadcast. After an interruption, check the original transaction on this device.
-
-An independent monitor must accept a credentialless JSON POST to `/v1/protection`
-from the approved wallet origin. Only after establishing current coverage for
-the specified channel and funding hash may it return the same `operation`,
-`binding` and fresh `challenge`, plus `protected_until` in Unix milliseconds, as
-compact JSON. A challenge echo alone cannot establish coverage. This repository
-does not supply a live monitor. Missing or stale evidence blocks dispatch and
-readiness. The UI requires a new check after navigation, reload, disconnection,
-credential expiry or at most 30 seconds. Payments require a separate opt-in.
-
-The browser suite runs both JoyID paths and both extensions from an empty wallet
-with simulated funding and protection, including a lost reply and an issuer change. Run
-`make signer-ci` to reproduce it without an account, operator or funded node.
-
-## Enrollment and access
+The following low-level setup is for isolated deployments using the single-device
+gateway. The hosted wallet uses [self-service sign-in](../../deploy/lsp/self-service.mjs).
 
 1. Configure the approved HTTPS origin and Public T key independently. Bind the Pudge
    genesis, RUSD type script, issuer, unit, wallet lock and shutdown lock. Call
    `HostedSigner.create(profile)` once. Save the public profile ID for deliberate restore.
 2. Compare the client's public `approval` with the intended device and profile over an
    authenticated operator channel. It contains the profile ID and context digest, origin,
-   Public T, RootSigner public key, derived tenant and device public key. There is no
+   Public T, RootSigner public key, derived tenant and device public key. This private gateway has no
    self-enrollment endpoint.
 3. Call `register()` for a fresh RC2 proof. The provider attaches its registration
    credential only on loopback. The browser checks tenant, root, invoice key continuity
@@ -279,13 +260,10 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    observation. Keep the device and ledger until the confirmed withdrawal and
    the terminal channel state agree.
 
-## Private RUSD payments
+## RUSD payments
 
-Use a private, approved test setup with an independent protection service and a
-working RUSD route. Keep the public endpoints read-only. To enable the payment
-controls, add a top-level `mintNode` alongside `profile` and `preview`. Use the
-RUSD mint's independently confirmed Fiber payee key, a compressed public key in
-lowercase hex without `0x`. Put the same public key in `PROVIDER_DIR/mint-node`
+The website pins the RUSD mint node in the shared [provider policy](../src/hosted/provider.ts).
+For a standalone operator drill, put the mint node public key in `PROVIDER_DIR/mint-node`
 and run `node deploy/lsp/tenant-gateway.mjs serve-payments` with the existing
 enrollment, ledger and channel credentials. The signer pins that key on first
 use. The independent chain RPC must also support `get_block_median_time` and
@@ -366,16 +344,19 @@ An account or network change invalidates the current approval. Reconnect the
 original testnet account to review again. Once funding is saved, check the
 existing submission even if the extension is unavailable.
 
-Public hosted onboarding remains disabled. The supervised test path still needs
-long-lived independent protection, recovery coverage and funded verification
-with the actual wallets before public use.
+## EVM accounts
+
+A connected EVM account uses its testnet CKB OmniLock address. Send only testnet
+CKB and the pinned RUSD asset to that address. The adapter checks the recovered
+account on the login message and the exact CKB transaction digest before accepting
+the signature. The connector never requests an Ethereum transfer.
 
 ## Dependency review
 
-The private adapter uses the [pinned CCC release](../../docs/compatibility.md#browser-funding-target)
+The adapter uses the [pinned CCC release](../../docs/compatibility.md#browser-funding-target)
 and its matching JoyID redirect helpers. The MIT-licensed React connector provides
-discovery and the wallet picker in the private build. Its peer pairing option
-is disabled. The public wallet entry imports neither the picker nor the signer.
+discovery and the wallet picker. Its peer pairing option is disabled. The pinned
+ethers development dependency exercises EVM signatures in tests.
 The wallet lockfile overrides the nested
 `ethers` WebSocket dependency to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 The CKB utilities still pull in [elliptic](https://github.com/advisories/GHSA-848j-6mx2-7j84).

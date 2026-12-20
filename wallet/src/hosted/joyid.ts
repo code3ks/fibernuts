@@ -7,7 +7,7 @@ import { ChainReader } from "./chain";
 import type { Checkpoint, HostedChannel } from "./channel";
 import { testnet } from "./funding-transaction";
 import { FundingWallet, returnPage, WalletError } from "./funding-wallet";
-import { account, checkProfile, JOYID, joyIdDependencies, signedFunding, signingRequest, type Account } from "./joyid-transaction";
+import { account, checkProfile, JOYID, joyIdDependencies, signedFunding, signingRequest, verifyAssertion, type Account } from "./joyid-transaction";
 import { check, hex, sha256 } from "./profile";
 
 function redirectState(point: Checkpoint, continuation: string, address: string, challenge: string) {
@@ -28,6 +28,14 @@ export class JoyIdWallet extends FundingWallet {
   private constructor(signer: ccc.JoyId.CkbSigner, owner: Account) {
     super({
       signer, address: owner.address, wallet: owner.wallet, witnessSize: 129,
+      async accountProof(message, raw) {
+        const data = JSON.parse(raw);
+        check(data?.alg === -7);
+        const signature = compact(bytes(data.signature));
+        const assertion = bytes(data.message);
+        await verifyAssertion(owner, message, signature, assertion);
+        return { key: owner.publicKey.slice(2), assertion: hex(assertion), signature: hex(signature) };
+      },
       async connected() {
         if (!await signer.isConnected()) throw new WalletError("ProviderDisconnected");
         const address = await signer.getInternalAddress();

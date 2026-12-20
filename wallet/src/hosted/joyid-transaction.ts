@@ -44,19 +44,23 @@ export function signingRequest(owner: Account, binding: Binding, raw: FundingTra
 export async function signedFunding(owner: Account, request: SigningRequest, lock: string): Promise<FundingTransaction> {
   check(lock.startsWith("0x01" + owner.publicKey.slice(2)) && lock.length <= 8194);
   const assertion = ccc.bytesFrom(lock);
-  const signature = assertion.slice(65, 129);
-  const auth = assertion.slice(129, 166);
-  const client = assertion.slice(166);
+  await verifyAssertion(owner, request.challenge, assertion.slice(65, 129), assertion.slice(129));
+  return withWalletLock(request, lock);
+}
+
+export async function verifyAssertion(owner: Account, text: string, signature: Uint8Array, assertion: Uint8Array) {
+  const auth = assertion.slice(0, 37);
+  const client = assertion.slice(37);
   check(client.length > 0 && (auth[32] & 5) === 5, "UnknownData");
   const rp = hex(auth.slice(0, 32));
   check(rp === await sha256(new URL(JOYID).hostname) || rp === await sha256("joyid.dev"));
   let data;
   try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(client)); }
   catch { throw new SignerError("UnknownData"); }
-  const challenge = btoa(request.challenge).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-  check(data?.type === "webauthn.get" && data.origin === JOYID && !data.crossOrigin && data.challenge === challenge);
+  const challenge = btoa(text).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  check(data?.type === "webauthn.get" && data.origin === JOYID &&
+    (data.crossOrigin === false || data.crossOrigin === undefined) && data.challenge === challenge);
   const hash = await crypto.subtle.digest("SHA-256", client);
   const message = Uint8Array.from([...auth, ...new Uint8Array(hash)]);
-  check(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, owner.key, signature, message));
-  return withWalletLock(request, lock);
+  check(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, owner.key, Uint8Array.from(signature), message));
 }

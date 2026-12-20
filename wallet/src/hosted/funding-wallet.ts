@@ -3,6 +3,7 @@ import { ChainReader, matches, script, type Cell, type FundingTransaction } from
 import type { ChannelConfig, Checkpoint, HostedChannel } from "./channel";
 import { signingRequest, walletResult, type SigningRequest } from "./funding-transaction";
 import { check, randomId, RUSD, type HostedProfile } from "./profile";
+import { provider, recoveryCapacity } from "./provider";
 
 export class WalletError extends Error {
   constructor(readonly reason: "ProviderMissing" | "ProviderDisconnected" | "SignatureRejected" | "WalletTimeout" | "InvalidWalletResponse") {
@@ -58,6 +59,15 @@ export function fundingPlan(cells: Cell[], amount: string,
     capacity, feeBudget: available < cap ? available : cap };
 }
 
+// A delayed payout needs one plain live cell. Only plain change or an
+// untouched cell qualifies. The monitor checks Fiber's final selection.
+export function checkRecoveryCapacity(cells: Cell[], plan: ReturnType<typeof fundingPlan>) {
+  const change = plan.capacity - plan.reserve - plan.changeCapacity - plan.feeBudget;
+  check(change >= recoveryCapacity || cells.some(cell => !plan.selected.includes(cell) &&
+    cell.output.type === null && cell.data === "0x" && BigInt(cell.output.capacity) >= recoveryCapacity),
+  "InsufficientRecovery");
+}
+
 interface Review {
   channel: HostedChannel;
   session: symbol;
@@ -66,11 +76,14 @@ interface Review {
   ticket: string;
 }
 
+export interface AccountProof { signature: string; key?: string; assertion?: string }
+
 interface Connection {
   signer: ccc.Signer;
   address: string;
   wallet: HostedProfile["wallet"];
-  witnessSize: 65 | 129;
+  witnessSize: 65 | 85 | 129;
+  accountProof(message: string, signature: string): Promise<AccountProof>;
   connected(): Promise<void>;
   verifyProfile(profile: HostedProfile, signal?: AbortSignal): Promise<ChannelConfig>;
   signedFunding(request: SigningRequest, lock: string): Promise<FundingTransaction>;
@@ -128,13 +141,34 @@ export class FundingWallet {
     return config;
   }
 
+  async signIn(message: string) {
+    check(!this.#busy && !this.#closed && !this.#review, "Busy");
+    returnPage();
+    this.#busy = true;
+    try {
+      // Invoke the provider within the click that requested sign-in. Popup
+      // wallets lose user activation across a chain or gateway round trip.
+      let result: string;
+      try { result = await this.#connection.signer.signMessageRaw(message); }
+      catch (error) {
+        await this.checkConnection();
+        throw new WalletError(this.#connection.timeout?.(error) ? "WalletTimeout" : "SignatureRejected");
+      }
+      await this.checkConnection();
+      try { return await this.#connection.accountProof(message, result); }
+      catch { throw new WalletError("InvalidWalletResponse"); }
+    } finally { this.#busy = false; }
+  }
+
   async discover(channel: HostedChannel, amount: string, signal = new AbortController().signal) {
     const config = await this.verifyProfile(channel.profile, signal);
     const cells = await new ChainReader(config, signal).fundingCells(script(this.lock));
     await this.checkConnection();
     const args = ccc.bytesFrom(this.lock.args).length;
     check(args === 20 || args === 22);
-    return fundingPlan(cells, amount, config.policy, args);
+    const plan = fundingPlan(cells, amount, config.policy, args);
+    if (channel.profile.origin === provider.origin) checkRecoveryCapacity(cells, plan);
+    return plan;
   }
 
   // RC2 selects its own inputs. The estimate cannot authorize a proposal.

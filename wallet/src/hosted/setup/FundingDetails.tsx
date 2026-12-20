@@ -6,7 +6,7 @@ export function FundingDetails({ view }: { view: Progress }) {
   const { config, estimate, review } = view;
   if (!config) return null;
   const { profile, address } = config;
-  const wallet = view.connected ? walletNames[config.provider] : "Wallet";
+  const wallet = view.connected ? view.account?.name ?? walletNames[config.provider] : "Wallet";
   const { policy, rpc, monitor } = profile.funding!;
   const intent = view.another ? null : view.intent;
   const costs = review?.costs;

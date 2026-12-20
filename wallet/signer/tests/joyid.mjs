@@ -52,6 +52,14 @@ export async function simulatedJoyId() {
           const data = test.mode === "wrongNetwork" ? { ...identity, address: "ckb" + address.slice(3) } : identity;
           return send({ type: "Auth", data });
         }
+        if (url.pathname === "/sign-message" && payload.address === address && url.searchParams.get("type") === "popup") {
+          test.signIns = (test.signIns ?? 0) + 1;
+          const type = "SignMessage";
+          if (test.mode === "reject") return send({ type, error: "Declined" });
+          const { signature, message } = assertion(test.mode === "wrongChallenge" ? "other" : payload.challenge, "der");
+          return send({ type, data: { ...identity, challenge: payload.challenge,
+            signature: signature.toString("base64url"), message: message.toString("base64url") } });
+        }
         test.prompts++;
         if (url.pathname === "/sign-message" && payload.address === address && url.searchParams.get("type") === "redirect") {
           const { signature, message } = assertion(payload.challenge, "der");

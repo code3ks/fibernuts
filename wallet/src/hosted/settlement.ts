@@ -1,4 +1,5 @@
 import { Amount, type Proof } from "@cashu/cashu-ts";
+import type { Liquidity } from "./liquidity";
 import { isChangePending, operationNeedsAttention, recordPaidInvoice, type AddCashOperation, type CashOutOperation,
   type ChannelPayment, type WalletOperation } from "../domain/operations";
 import type { SettlementContext } from "../domain/settlement-context";
@@ -160,7 +161,13 @@ type Start = { amount: number; inbound: boolean };
 
 export class Settlement {
   constructor(readonly channel: HostedChannel, readonly mintKey: string, private readonly monitor: ProtectionMonitor,
-    private readonly progress?: () => void) {}
+    private readonly progress?: () => void, private readonly liquidity?: () => Promise<Liquidity>) {}
+
+  async #checkRoute(inbound: boolean, amount: number) {
+    if (!this.liquidity) return;
+    const route = await this.liquidity();
+    check((inbound ? route.inbound : route.outbound) >= BigInt(amount) * 1_000_000n, "RouteCapacity");
+  }
 
   #payment() {
     const payment = this.channel.payment;
@@ -213,6 +220,7 @@ export class Settlement {
       check(available && BigInt(inbound ? available.remote : available.local) >= BigInt(amount) * 1_000_000n,
         "InsufficientRUSD");
       if (inbound) check(sumProofs(snapshot.proofs) >= amount, "InsufficientRUSD");
+      await this.#checkRoute(inbound, amount);
       const quote = inbound ? undefined : await wallet.requestMint(amount);
       check(!quote || mintState(quote) === "UNPAID" &&
         !quote.pubkey && quote.unit === wallet.unit &&
@@ -297,6 +305,7 @@ export class Settlement {
     const scope = validate(op, channel, payment);
     const digest = await commitment(op, scope);
     const quote = quoteOf(op);
+    await this.#checkRoute(payment.inbound, payment.amount);
     check(channel.checkpoint?.stage === "ChannelReady" && channel.session === review.session &&
       !payment.prepared && !payment.finished && payment.status === "Review" &&
       digest === op.hosted.prepared && Math.min(payment.expires, quote.expires) > Date.now(), "SignerConflict");

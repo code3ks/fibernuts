@@ -52,11 +52,13 @@ external invoice left 99 units after fees, and the hosted invoice paid through a
 A supervised browser on Pudge also added and cashed out RUSD through a private RC2 setup.
 The [verification notes](deploy/lsp/verification.md) cover payment recovery and the remaining limits.
 
-The separate [testnet LSP](deploy/lsp/README.md) publishes its [health](https://lsp.fibernuts.xyz/healthz)
-and [node and asset identity](https://lsp.fibernuts.xyz/v1/info). It is unfunded. Public
-registration and hosted payments are disabled. The RUSD and SUSD mints remain separate.
-The [private browser signer](wallet/signer/README.md) includes an opt-in, unfunded RC2
-test for tenant registration, credential recovery and V2 nonce persistence.
+For a hosted RUSD channel, open the [testnet wallet](https://fibernuts.xyz), select RUSD
+and choose **Connect wallet**. Sign the message to register this browser. Review your
+RUSD amount, CKB reserve and fees before signing a separate funding transaction.
+Keep the original browser data and leave 200 CKB available in one plain cell for recovery.
+See the [wallet and signer guide](wallet/signer/README.md) for supported CCC accounts
+and [testnet LSP](deploy/lsp/README.md) for capacity limits, [health](https://lsp.fibernuts.xyz/healthz)
+and [node identity](https://lsp.fibernuts.xyz/v1/info). SUSD uses a separate mint and external Fiber invoices.
 
 The mint registers
 `PaymentProcessorKey { unit: Custom("rusd"), method: Custom("fiber") }` and advertises NUT-04/NUT-05

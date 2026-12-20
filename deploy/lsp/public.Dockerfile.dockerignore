@@ -1,0 +1,15 @@
+**
+!deploy/lsp/package.json
+!deploy/lsp/package-lock.json
+!deploy/lsp/tenant-scope.mjs
+!deploy/lsp/tenant-registry.mjs
+!deploy/lsp/tenant-channels.mjs
+!deploy/lsp/tenant-payments.mjs
+!deploy/lsp/tenant-gateway.mjs
+!deploy/lsp/wallet-signin.mjs
+!deploy/lsp/self-service.mjs
+!deploy/lsp/acceptor.mjs
+!deploy/lsp/protection.mjs
+!deploy/lsp/public-gateway.mjs
+!deploy/lsp/public-init.mjs
+!wallet/src/hosted/provider.ts

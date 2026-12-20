@@ -1,5 +1,5 @@
 import {
-  bindOpening, bindProfile, check, randomId, sha256, SignerError,
+  bindOpening, bindProfile, check, hex, randomId, sha256, SignerError, utf8,
   type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity,
 } from "./profile";
 import { Transport } from "./transport";
@@ -116,6 +116,28 @@ export class HostedSigner {
 
   static create(profile: HostedProfile) {
     return this.#open(bindProfile(profile));
+  }
+
+  static async prepare(profile: HostedProfile) {
+    const pinned = bindProfile(profile);
+    const { vault, identity } = await Vault.open(pinned, undefined, true);
+    return new HostedSigner(pinned, vault, identity);
+  }
+
+  get provisional() { return this.#vault.provisional; }
+
+  proveDevice(message: string) {
+    return this.#run(async () => {
+      check(!this.#identity.invoice && !this.#identity.registering, "SignerConflict");
+      const challenge = await crypto.subtle.digest("SHA-256", utf8.encode("FiberNuts root\n" + message));
+      const proof = await this.#vault.step<Proof>({ type: "prove_device", challenge: [...new Uint8Array(challenge)] });
+      const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" },
+        this.#vault.device.signer, utf8.encode("FiberNuts browser\n" + message));
+      // Persist before the first request that can establish a server-side
+      // identity. Cancellation at the wallet prompt leaves no account behind.
+      await this.#vault.persist();
+      return { proof, deviceSignature: hex(new Uint8Array(signature)) };
+    }, "local");
   }
 
   static restore(profile: HostedProfile, profileId: string) {

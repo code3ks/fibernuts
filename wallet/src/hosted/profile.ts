@@ -61,8 +61,9 @@ export interface OpeningIntent {
 }
 
 export type SignerFault = "Busy" | "StorageFailure" | "ScopeMismatch" | "SignerConflict"
+  | "ChallengeExpired" | "SlowDown"
   | "AuthExpired" | "ReapprovalRequired" | "SignedOut" | "Unavailable" | "UnknownData" | "RecoveryRequired"
-  | "InsufficientCapacity" | "InsufficientRUSD" | "ChainConflict" | "ProtectionUnavailable";
+  | "InsufficientCapacity" | "InsufficientRecovery" | "InsufficientRUSD" | "ChainConflict" | "ProtectionUnavailable" | "RouteCapacity";
 
 export class SignerError extends Error {
   constructor(readonly reason: SignerFault) {

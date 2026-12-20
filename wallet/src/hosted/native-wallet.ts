@@ -70,6 +70,13 @@ export class NativeWallet extends FundingWallet {
     const { address, wallet } = await readAccount(signer);
     return new NativeWallet({
       signer, address, wallet, witnessSize: 65,
+      async accountProof(message, result) {
+        const signature = ccc.hexFrom(result);
+        check(/^0x[0-9a-f]{130}$/.test(signature));
+        const key = ccc.recoverMessageSecp256k1(ccc.messageHashCkbSecp256k1(message), signature);
+        check(ccc.hashCkbShort(key) === wallet.args && ccc.verifyMessageCkbSecp256k1(message, signature, key));
+        return { signature: signature.slice(2) };
+      },
       async connected() {
         if ((await readAccount(signer)).address !== address) throw new WalletError("ProviderDisconnected");
       },

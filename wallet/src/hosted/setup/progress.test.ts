@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSettlementContext } from "../../domain/settlement-context";
 import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
+import { script } from "../chain";
 import type { Checkpoint, FundingReview } from "../channel";
 import { PUDGE, RUSD } from "../profile";
 import { protectionMonitor, supportsSetup } from "./config";
@@ -41,9 +42,9 @@ describe("hosted setup", () => {
   });
 
   it("fences approvals while busy, after a lost opening, or past either deadline", () => {
-    const approved = { ...view, approval: "exit" as const };
-    expect(permitted(approved, "exit", 199)).toBe(true);
-    expect(permitted({ ...approved, busy: "exit" }, "exit", 199)).toBe(false);
+    const approved = { ...view, approval: "wallet" as const };
+    expect(permitted(approved, "wallet", 199)).toBe(true);
+    expect(permitted({ ...approved, busy: "wallet" }, "wallet", 199)).toBe(false);
     expect(nextAction(approved, 200)).toBe("renew");
     expect(nextAction(approved, 300)).toBe("register");
     expect(nextAction({ ...approved, renewalPending: true }, 199)).toBe("sync");
@@ -96,6 +97,24 @@ describe("hosted setup", () => {
     expect(permitted(closed, "another", 250)).toBe(false);
     expect(permitted(closed, "register", 300)).toBe(true);
     expect(permitted({ ...closed, payment: { ...payment, finished: true } }, "another", 300)).toBe(true);
+  });
+
+  it("checks the unique wallet payout, pending payment and delayed exit expiry before approval", () => {
+    const observed: Progress = { ...view, point: { ...point, stage: "ChannelReady" }, readyUntil: 180 };
+    expect(permitted(observed, "reviewClose", 179)).toBe(true);
+    expect(permitted(observed, "reviewClose", 180)).toBe(false);
+    const output = { lock: script(profile.shutdown), type: script(RUSD), capacity: "0x435ddee00" };
+    const transaction = { inputs: [], outputs: [output], outputs_data: ["0x" + "00".repeat(16)],
+      version: "0x0", witnesses: [], header_deps: [], cell_deps: [] };
+    const exit = { transaction, local_fee: 1, remote_fee: 0, fee_rate: 2000 };
+    expect(permitted({ ...observed, exit }, "confirmClose", 100)).toBe(true);
+    const duplicate = { ...exit, transaction: { ...transaction, outputs: [output, output] } };
+    expect(permitted({ ...observed, exit: duplicate }, "confirmClose", 100)).toBe(false);
+    const closing: Progress = { ...view, point: { ...point, stage: "Closing" },
+      exit: { transaction, fee_rate: 2000, request_id: "payout", expires_at_ms: 130, fee: 200 } };
+    expect(permitted(closing, "confirmPayout", 129)).toBe(true);
+    expect(permitted(closing, "confirmPayout", 130)).toBe(false);
+    expect(permitted({ ...closing, exit: undefined }, "reviewClose", 100)).toBe(false);
   });
 });
 

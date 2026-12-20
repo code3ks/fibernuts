@@ -102,6 +102,9 @@ enum Command {
         action: Box<channel::Action>,
     },
     Begin,
+    ProveDevice {
+        challenge: [u8; 32],
+    },
     Finish {
         id: String,
         result: String,
@@ -262,6 +265,17 @@ async fn execute(
                 Box::pin(channel::apply(state, &mut session, expected, *action, now)).await?;
             reply["identity"] = info(state, &session);
             reply
+        }
+        // Bind the root to this browser's sign-in challenge without starting
+        // registration or replacing a pending request in the signer.
+        Command::ProveDevice { challenge } => {
+            if state.invoice.is_some() || state.attempt.is_some() {
+                return Err(CONFLICT);
+            }
+            let params = session
+                .begin_registration(state.provider, challenge.into(), now)
+                .map_err(|_| INVALID)?;
+            serde_json::to_value(params).map_err(|_| INVALID)?
         }
         Command::Begin => {
             let mut request = [0; 32];

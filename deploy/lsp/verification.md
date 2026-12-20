@@ -1,9 +1,9 @@
 # Hosted recovery and interoperability
 
-The private browser flow uses the RUSD issuer at `https://mint.fibernuts.xyz` on CKB
-testnet (Pudge). The [public LSP](https://lsp.fibernuts.xyz/v1/info) exposes status
-and identity only. The public wallet still uses external Fiber invoices for both
-issuers. A healthy endpoint says nothing about available routes or mint reserves.
+The [hosted browser flow](../../wallet/signer/README.md) uses the RUSD issuer at
+`https://mint.fibernuts.xyz` on CKB testnet (Pudge). The [public LSP](https://lsp.fibernuts.xyz/v1/info)
+supports wallet sign-in, funding and payments. External Fiber invoices remain available
+for both issuers. A healthy endpoint says nothing about available routes or mint reserves.
 
 ## Reproduce the checks
 
@@ -76,8 +76,18 @@ test signer, independent monitoring, Fiber `0.11.0-rc2` and stock CDK `0.18.3` w
 the RUSD mint. With no local Fiber node, the browser added 0.10 RUSD and cashed out
 0.05 RUSD. Lost replies and reloads left 0.03 RUSD in ecash after fees without a
 duplicate payment. The peer closed after a timeout. The final on-chain recovery was
-0.9495 RUSD. The revised cooperative close passed separately on devnet. Live JoyID
-funding, a repeat cooperative close on Pudge and unattended protection remain unverified.
+0.9495 RUSD. The revised cooperative close passed separately on devnet.
+
+### Self-service Pudge check on 2026-12-20
+
+The release build used a dedicated native CKB test signer through CCC, the public
+gateway, Fiber `0.11.0-rc2` and the RUSD mint on CDK `0.18.3`. A wallet message
+registered the device. Fiber accepted a private 1 RUSD channel automatically.
+The browser added 0.05 RUSD, cashed out 0.02 RUSD and retained 0.01 RUSD in ecash
+after fees. The cooperative close returned 0.96975 RUSD and 180.99998466 CKB to
+the test wallet, matching the review.
+Two Pudge RPCs confirmed the payout. This run did not exercise a real JoyID passkey,
+an installed MetaMask extension or unattended recovery.
 
 ## External compatibility as of 2026-12-18
 

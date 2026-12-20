@@ -3,22 +3,25 @@ import type { Action, Progress, SetupFault } from "./progress";
 import { terminal } from "./progress";
 
 const labels: Record<Exclude<Action, "connect" | "disconnect" | "wallet">, string> = {
-  load: "Retry setup", create: "Create device signer", register: "Register device",
+  load: "Retry setup", signIn: "Sign message", register: "Reconnect channel",
   estimate: "Check funds", edit: "Edit amount", propose: "Request proposal", resume: "Resume proposal",
-  renew: "Renew for 10 minutes", sync: "Retry saved approval", review: "Check proposal",
-  exit: "Approve my commitment", peer: "Approve peer commitment", replay: "Resend saved signature",
+  renew: "Renew for 10 minutes", sync: "Retry saved approval", review: "Continue to wallet",
   redirect: "Sign in the same tab", submit: "Submit saved funding to Fiber",
   check: "Check status", decline: "Cancel opening",
   retryReturn: "Check JoyID return again", another: "Start another setup",
+  reviewClose: "Close channel", confirmClose: "Confirm close", cancelExit: "Cancel",
+  reviewPayout: "Check for a delayed payout", confirmPayout: "Confirm payout",
 };
 
 function provider(view: Progress) {
-  return view.config ? walletNames[view.config.provider] : "your wallet";
+  return view.account?.name ?? (view.config ? walletNames[view.config.provider] : "your wallet");
 }
 
 export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
-    case "wallet": return "Sign with " + provider(view);
+    case "signIn": return "Sign in with " + provider(view);
+    case "load": return view.signingUp ? "Refresh sign-in" : labels.load;
+    case "wallet": return "Sign and fund with " + provider(view);
     case "disconnect": return "Disconnect " + provider(view);
     default: return labels[action];
   }
@@ -26,41 +29,44 @@ export function actionLabel(action: Exclude<Action, "connect">, view: Progress) 
 
 type Problem = SetupFault | "SignerUnavailable" | "UnknownOutcome";
 export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "SignatureRejected">, string> = {
+  ChallengeExpired: "That sign-in request expired. Refresh it here to get a new message.",
+  SlowDown: "Too many requests. Wait a minute and try again.",
+  RouteCapacity: "The mint route cannot carry this amount right now. Try a smaller transfer or check again later.",
   ProviderMissing: "Enable the selected CKB wallet in this browser and try again.",
   WalletTimeout: "The wallet timed out. Check the saved status before trying the same proposal again.",
   InvalidWalletResponse: "The wallet reply could not be verified. Return to the original testnet account.",
-  WalletMismatch: "This account does not match the funding address. Choose the approved testnet account.",
+  WalletMismatch: "This account does not match the funding address. Reconnect the account you used to set up this browser.",
   InvalidAmount: "Enter a positive RUSD amount with up to eight decimal places.",
   InsufficientRUSD: "Insufficient on-chain RUSD. Fund this testnet address or reduce the amount.",
   InsufficientCapacity: "Insufficient CKB. Add testnet CKB for the reserve, change and funding fee, then check again.",
+  InsufficientRecovery: "Keep at least 200 CKB in one plain CKB cell after funding. Add testnet CKB to this address and check again.",
   Unavailable: "The LSP or chain service is unreachable. Check your connection and retry here. A timeout can leave work pending.",
-  ScopeMismatch: "Check the approved Pudge network, RUSD type script, wallet account and operator profile.",
+  ScopeMismatch: "Check the CKB testnet network, RUSD asset and selected wallet account.",
   SignerConflict: "The device or channel records disagree. Keep browser data intact and check with the operator before retrying.",
   SignerUnavailable: "Return to the browser that holds your channel signer and check again.",
   StorageFailure: "Browser storage is unavailable. Use the original browser with storage enabled. Keep its data intact.",
   Busy: "Close the other tab using this device signer, then retry here.",
   SignedOut: "Register this same device again to resume.",
   AuthExpired: "Access expired. Register the original device again to continue.",
-  ReapprovalRequired: "Ask the LSP operator to approve this device again, then retry registration.",
-  UnknownData: "A reply could not be verified. Check the operator settings and retry the saved step.",
+  ReapprovalRequired: "This session is no longer authorized. Reconnect the original device to retry.",
+  UnknownData: "A reply could not be verified. Check your connection and retry the saved step.",
   RecoveryRequired: "The peer or signer still has work pending. Check again here and keep this device available.",
   UnknownOutcome: "The outcome is uncertain. Check the original transaction here. Never sign a replacement.",
   ChainConflict: "The chain data has changed. Keep this device and check the original transaction again before continuing.",
-  ProtectionUnavailable: "Independent protection is unavailable. Contact the monitor operator and check again before proceeding.",
+  ProtectionUnavailable: "Independent protection is unavailable. Check that you still have 200 CKB in one plain cell for recovery, then try again.",
 };
 
 export function problemMessage(issue: Problem, view: Progress) {
   if (issue === "ProviderDisconnected") return view.config?.provider === "joyid"
     ? "JoyID did not connect. Allow pop-ups, open JoyID testnet and try again."
-    : "Check that " + provider(view) + " is unlocked on CKB testnet. Reconnect the approved account.";
+    : "Check that " + provider(view) + " is unlocked on CKB testnet. Reconnect the original account.";
+  if (issue === "SignatureRejected" && view.signingUp) return "Sign-in cancelled. You can retry or switch wallets. No funds moved.";
   if (issue === "SignatureRejected") return provider(view) + " declined the signature. Review this proposal again to continue.";
   return problems[issue];
 }
 
 export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
   const stage = view.point?.stage;
-  if (view.unconfigured) return ["Channel funding needs approval",
-    "You can connect here. To fund a channel, share only your public CKB testnet address with the operator. Retry setup once your profile is ready."];
   if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
     return [stage === "Closing" ? "Waiting for settlement" : "Channel closed",
       "Check your saved transfer separately from the channel payout. Keep this browser data."];
@@ -84,25 +90,25 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     return ["Waiting for protection", "Funding was confirmed. Recheck the monitor before relying on this channel."];
   }
   switch (action) {
-    case "load": return view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
-      : ["Checking setup", "Checking the private profile and looking for a saved device signer."];
-    case "connect": return ["Connect your wallet", (view.choices?.length ?? 0) > 1
-      ? "Choose your approved testnet account from " + view.choices!.map(id => walletNames[id]).join(", ") + ". Connecting does not move funds."
-      : "Use the approved " + provider(view) + " testnet account. Connecting does not move funds."];
-    case "create": return ["Keep this device", "Create a channel signer in this browser. Your funding wallet alone cannot restore it. Clearing browser data can make funds inaccessible."];
-    case "register": return view.enrollment
-      ? ["Register this device", "Send the public enrollment file privately to your LSP operator. Once approved, register here with the same browser."]
-      : ["Restore device access", "Register the same signer again with your LSP. Your saved funding stays linked to this device."];
+    case "confirmClose": return ["Return funds to your wallet", "Confirm to close this channel with the peer. Keep this tab open while both sides sign."];
+    case "confirmPayout": return ["Claim your delayed payout", "The browser can sign this payout to your original funding address."];
+    case "load": return view.busy ? ["Preparing sign-in", "Checking this browser for an existing channel."]
+      : view.signingUp ? ["Refresh sign-in", "Get a fresh message for this account. This does not move funds."]
+      : view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
+      : ["Checking setup", "Looking for your channel in this browser."];
+    case "connect": return ["Connect your wallet", view.config
+      ? "Reconnect the original testnet account for this browser. Connecting does not move funds."
+      : "Choose a wallet to set up your RUSD channel on CKB testnet."];
+    case "signIn": return ["Sign in to FiberNuts",
+      "Sign one message to link this browser to your testnet account. This is free and moves no funds."];
+    case "register": return ["Restore device access", "Reconnect this browser to your saved channel. Your funds stay linked to the original account."];
     case "estimate": return ["Choose channel funds", "How much on-chain RUSD do you want to put into your private Fiber channel?"];
     case "propose": return ["Review the estimate", "Request a proposal for this amount. Approval lasts 10 minutes. You’ll review the final inputs and costs before signing."];
     case "resume": return ["Resume the opening", "Continue the saved channel request with the LSP. The amount and signer stay the same."];
     case "renew": return ["Opening approval expired", "Allow another 10 minutes for the same opening. This keeps the amount and existing signatures unchanged."];
     case "sync": return ["Confirm the saved approval", "The LSP has not confirmed the new deadline. Retry with the same expiry."];
-    case "review": return ["Review channel funding", "Check the exact proposal and ask the peer which approval it needs next."];
-    case "exit": return ["Approve your commitment", "Your device signs the recovery transaction for your side of this channel."];
-    case "peer": return ["Approve the peer commitment", "Your device signs the peer’s opening commitment for these same terms."];
-    case "replay": return ["Signature still requested", "The peer still requests this exact commitment. Resend the stored signature without signing again."];
-    case "wallet": return ["Approve in " + provider(view), "Both channel commitments are in place. Your wallet signs the funding transaction. You’ll submit it separately."];
+    case "review": return ["Review channel funding", "Continue to sign both channel commitments in this browser. You’ll confirm the funding transaction in your wallet."];
+    case "wallet": return ["Approve in " + provider(view), "Your wallet signs the transaction below. Fiber will broadcast it and lock the displayed RUSD and CKB in your channel."];
     case "retryReturn": return ["Check the wallet reply", "Keep this tab open while we verify the JoyID response against the saved proposal."];
     case "submit": return ["Funding signed", "Send the saved transaction to Fiber for broadcast. This can lock your RUSD and CKB. Only submit if the amounts match."];
     case "check":

@@ -6,6 +6,8 @@ import type { ProtectionMonitor } from "../channel";
 import { testnet } from "../funding-transaction";
 import { bindProfile, check, randomId, RUSD, SignerError, type HostedProfile } from "../profile";
 import { readJson } from "../transport";
+import { provider, publicProfile } from "../provider";
+import { Vault } from "../vault";
 
 export function supportsSetup(mint: string, context: SettlementContext) {
   const network = context.network;
@@ -40,7 +42,7 @@ export function protectionMonitor(origin: string): ProtectionMonitor {
   };
 }
 
-export const walletNames = { joyid: "JoyID", rei: "Rei Wallet", utxoGlobal: "UTXO Global" } as const;
+export const walletNames = { joyid: "JoyID", rei: "Rei Wallet", utxoGlobal: "UTXO Global", evm: "EVM wallet" } as const;
 export type WalletId = keyof typeof walletNames;
 
 export interface SetupConfig {
@@ -59,16 +61,17 @@ interface SetupFile {
   mintNode?: string;
 }
 
-// A single profile still selects its lock family. Multiple approved accounts
-// are explicit. A connector never supplies or replaces an operator profile.
+// Match lock families by script, never by the name an extension advertises.
 export async function walletOptions(data: SetupFile): Promise<SetupConfig[]> {
   check(data && Object.keys(data).length === (data.mintNode === undefined ? 2 : 3) &&
     typeof data.preview === "boolean" && (data.profile !== undefined) !== (data.wallets !== undefined));
   const { preview, mintNode } = data;
   const joyid = await testnet.getKnownScript(ccc.KnownScript.JoyId);
   const native = await testnet.getKnownScript(ccc.KnownScript.Secp256k1Blake160);
+  const omni = await testnet.getKnownScript(ccc.KnownScript.OmniLock);
   const choices = data.profile !== undefined
     ? data.profile?.wallet?.codeHash === joyid.codeHash ? { joyid: data.profile }
+      : data.profile?.wallet?.codeHash === omni.codeHash ? { evm: data.profile }
       : { rei: data.profile, utxoGlobal: data.profile }
     : data.wallets;
   check(choices && typeof choices === "object" && !Array.isArray(choices) &&
@@ -78,8 +81,9 @@ export async function walletOptions(data: SetupFile): Promise<SetupConfig[]> {
     if (!Object.hasOwn(choices, provider)) continue;
     const profile = bindProfile(choices[provider]!);
     const funding = profile.funding;
-    const known = provider === "joyid" ? joyid : native;
-    const args = provider === "joyid" ? /^0x0001[0-9a-f]{40}$/ : /^0x[0-9a-f]{40}$/;
+    const known = provider === "joyid" ? joyid : provider === "evm" ? omni : native;
+    const args = provider === "joyid" ? /^0x0001[0-9a-f]{40}$/ :
+      provider === "evm" ? /^0x12[0-9a-f]{40}00$/ : /^0x[0-9a-f]{40}$/;
     check(funding && profile.wallet.codeHash === known.codeHash && profile.wallet.hashType === known.hashType &&
       args.test(profile.wallet.args) && matches(script(profile.wallet), script(profile.shutdown)) &&
       funding.policy.minimum_shutdown_fee === 100_000_000);
@@ -98,14 +102,12 @@ export async function walletOptions(data: SetupFile): Promise<SetupConfig[]> {
   return result;
 }
 
-export async function loadSetup() {
+export async function loadSetup(connected?: HostedProfile["wallet"]) {
   check(window.isSecureContext && window.top === window && !location.search && !location.hash);
-  let data;
   try {
-    const response = await fetch("./channel-profile.json", { ...options, signal: AbortSignal.timeout(10_000) });
-    if (response.status === 404) return [];
-    check(response.status === 200, "Unavailable");
-    data = await readJson(response) as SetupFile;
-  } catch (error) { throw error instanceof SignerError ? error : new SignerError("Unavailable"); }
-  return walletOptions(data);
+    const saved = await Vault.savedWallet();
+    const lock = saved ?? connected;
+    if (!lock) return [];
+    return await walletOptions({ profile: publicProfile(lock), mintNode: provider.mintNode, preview: false });
+  } catch (error) { throw error instanceof SignerError ? error : new SignerError("SignerConflict"); }
 }

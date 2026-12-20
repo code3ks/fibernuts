@@ -43,7 +43,7 @@ function output(o: Cell["output"]) {
 }
 
 export async function signingRequest(wallet: HostedProfile["wallet"], binding: Binding, raw: FundingTransaction,
-  cells: Cell[], witnessSize: 65 | 129) {
+  cells: Cell[], witnessSize: 65 | 85 | 129) {
   const tx = ccc.Transaction.from({
     version: raw.version, headerDeps: raw.header_deps, witnesses: raw.witnesses,
     cellDeps: raw.cell_deps.map(({ out_point, dep_type }) => ({

@@ -1,9 +1,11 @@
 # Hosted Fiber on Pudge testnet
 
 This standalone Compose project runs a public trampoline node (Public T) with Fiber's hosted
-tenant service. The public interface is read-only. The operator RPC stays on loopback. Public
-tenant registration, wallet funding and hosted payments are disabled. Keep this installation
-unfunded. Existing mint, faucet, relay and SUSD services run independently.
+tenant service. The base deployment exposes status only and starts unfunded. The
+[testnet wallet](https://fibernuts.xyz) uses the public overlay on a routed Pudge node.
+Users connect a [supported CCC wallet](../../wallet/signer/README.md), sign a fresh
+message and fund their own private RUSD channel. Signup and matching channel acceptance
+are automatic. The operator RPC stays on loopback. The SUSD mint runs independently.
 
 The reference host serves [health](https://lsp.fibernuts.xyz/healthz) and
 [identity](https://lsp.fibernuts.xyz/v1/info) over HTTPS. Compare a deployment with its **own**
@@ -13,7 +15,7 @@ recorded public key. A fresh installation must have a different key.
 | --- | --- |
 | Fiber | `v0.11.0-rc2`, reported build `b6f722f-dirty 2026-12-02` |
 | FNN image digest | `sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec` |
-| Public T | `024e61c5fa3b83c32b4bc3ccf4ac8dde418e2685d56a2faa4933741c287a73b165` |
+| Public T | `02990b2b4c8e8ac58e89108bb80bd268b1012b948b8d06094aeaecdacf8ca66b26` |
 | CKB testnet genesis | `0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606` |
 | RUSD code hash | `0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a` |
 | Hash type | `type` |
@@ -23,7 +25,7 @@ recorded public key. A fresh installation must have a different key.
 
 Use a clean Linux Docker environment with Compose v2.24 or newer, Bash, curl, GnuPG with
 `gpgconf` and `shasum`. The images support amd64 and arm64. From the repository root run
-`make lsp-ci` with Node 24 for offline checks. The following opt-in drill needs outbound access
+`npm ci --prefix deploy/lsp --ignore-scripts` and `make lsp-ci` with Node 24. The following opt-in drill needs outbound access
 to Docker Hub, npm, CKB testnet RPC and Fiber peers.
 
 ```sh
@@ -40,7 +42,7 @@ are removed on exit. No mint, funded wallet, channel or invoice payment is invol
 See [Hosted recovery and interoperability](verification.md) for the separate funded devnet
 drill, the browser checks, the Pudge payment result and the limits of external support.
 
-## Start a new installation
+## Start a status-only installation
 
 Use a dedicated host with public DNS and ports 80 and 443 available. Work in `deploy/lsp`
 for all commands. Choose a unique Compose project name and reuse it for every operation.
@@ -85,6 +87,42 @@ in place of `{$LSP_DOMAIN}`, validate the complete Caddy configuration and reloa
 Keep the exact method and path allowlist. Never proxy FNN, its WebSocket listener or an
 operator credential to the public network.
 
+## Hosted wallet on the routed Pudge node
+
+The overlay is specific to the [pinned provider, mint and scripts](../../wallet/src/hosted/provider.ts).
+Keep the existing Compose project, node configuration and route to the RUSD mint.
+Verify the public key, take an encrypted cold backup and set `PUBLIC_CONTEXT` to the
+repository root. Use an absolute `SIGNER_DIR` containing each reviewed JS and WASM
+artifact under its SHA-256 directory. The [wallet build](../../wallet/scripts/prepare-signer.mjs)
+verifies these digests before bundling the files. Keep previous versions available
+while their builds are in use.
+
+Append `compose.public.yaml` to the existing `COMPOSE_FILE` and persist these settings
+outside source control. Keep the `https` profile off. On initial activation only, run
+
+```sh
+docker compose config -q
+docker compose build gateway
+docker compose run --rm --no-deps -T public-init
+docker compose up -d --wait --wait-timeout 120
+```
+
+`public-init` runs offline and requires empty service volumes and the existing provider
+identity. Skip it on updates and restores. Route [the LSP site](PublicCaddyfile) through
+the existing proxy. Include [the observer routes](ClaimRoutes.caddy) before the fallback
+handler on `claim.fibernuts.xyz`. Validate the complete configuration and reload the proxy.
+Only the wallet origin can use the browser API. The gateway checks a one-time challenge,
+wallet signature, browser key and RC2 tenant root before creating a durable device ledger.
+The acceptor matches an authenticated opening to a specific private RUSD proposal.
+Blanket inbound acceptance stays off. The provider contributes CKB and zero RUSD to
+these openings. The reference limits are 128 saved accounts, 20 active tenants and
+15 accepted channels. Capacity and network conditions can prevent new openings.
+
+The separate read-only observer checks the provider channel, the exact funding
+transaction, recovery capacity and two Pudge RPCs. It shares the operator's host, so
+a host outage can interrupt both services. It cannot sign for the user or recover a
+lost device. Keep the original browser available for channel signing and settlement.
+
 ## Health and isolation
 
 - `/healthz` requires working authenticated `node_info` and `lsp_get_status`, rejection of
@@ -109,6 +147,8 @@ operator credential to the public network.
 | `issuer` | Biscuit signing key, public key and CKB password, mounted read-only in FNN |
 | `probe` | Read credential and expected Public T identity, mounted read-only in the status process |
 | `backups` | RC2's automatic database and key copies, independent of the encrypted operator backup |
+| `accounts`, `history` | Public overlay account bindings, device cursors, watches and funding confirmation history |
+| `service`, `observer`, `acceptor` | Separate scoped RPC credentials for the public overlay |
 | `tls`, `caddy-config` | Certificate and configuration state for the optional edge |
 
 ## Backup and restore
@@ -126,8 +166,9 @@ docker compose --profile https up -d --wait --wait-timeout 120
 ```
 
 With an existing proxy, withdraw the site first and restart with `docker compose up -d --wait`
-without the `https` profile. Never pass `-v` to shutdown. The snapshot combines the four
-identity and state volumes in one encrypted stream with the services stopped. Retain proxy
+without the `https` profile. Never pass `-v` to shutdown. Use the same Compose overlays
+for backup and restore. The snapshot combines the four base volumes and, when enabled,
+all five hosted service volumes in one encrypted stream with the services stopped. Retain proxy
 configuration and TLS recovery material separately. Monitor and rotate local RC2 backups only
 after validating independent copies.
 
@@ -149,16 +190,18 @@ resolve an unknown payment. Client channel signer secrets are outside this backu
 
 ## Funding boundary
 
-One RUSD is 100,000,000 base units. One `rusd` ecash unit is 1,000,000 base units. A future
+One RUSD is 100,000,000 base units. One `rusd` ecash unit is 1,000,000 base units. A
 private channel requires the exact script above, user-supplied RUSD and enough CKB for
 occupied capacity, settlement reserves, change, transaction fees and an independent exit.
 Compute reserves from the actual scripts, UDT data and minimum shutdown fee. Keep enough
 CKB for tenant-funded watchtower spends. Public T also needs routable RUSD liquidity in
 the required direction to the chosen mint. The separate SUSD issuer cannot supply it.
 
-Before funding, require the [signer and recovery gates](../../docs/hosted-lsp-contract.md),
-separate operator approval and a verified local exit. The wallet signs only reviewed input
-witnesses and Fiber handles broadcast. This installation exposes no funding API.
+The [signer and recovery checks](../../docs/hosted-lsp-contract.md) run before broadcast.
+The wallet signs only reviewed input witnesses and Fiber handles broadcast. Keep at
+least 200 CKB in a plain wallet cell after funding for delayed settlement. The monitor
+checks the actual transaction and available cells. Add cash and Cash out also depend on
+the user's channel, fees and the largest available route in the requested direction.
 
 ## Upgrade, rollback and incidents
 

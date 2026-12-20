@@ -49,6 +49,11 @@ export async function simulatedExtension(id) {
         tx.setWitnessArgs(0, { lock: signature });
         return id === "rei" ? JsonRpcTransformers.transactionFrom(tx) : JSON.parse(tx.stringify());
       });
+      await page.exposeFunction("signSyntheticLogin", text => {
+        test.signIns = (test.signIns ?? 0) + 1;
+        if (test.mode === "reject") throw new Error("Declined");
+        return ccc.signMessageSecp256k1(ccc.messageHashCkbSecp256k1(text), signer.privateKey);
+      });
       await page.addInitScript(id => {
         const events = new Map();
         const on = (name, fn) => {
@@ -69,6 +74,7 @@ export async function simulatedExtension(id) {
           window.rei = { ckb: { on, off, isConnected: async () => true,
             request: ({ method, data }) => {
               if (method === "ckb_requestAccounts") return window.readSyntheticAccount();
+              if (method === "ckb_signMessage") return window.signSyntheticLogin(data.message);
               if (method === "ckb_signTransaction") return sign(data.txSkeleton);
               throw new Error("Unexpected Rei request");
             } } };
@@ -76,6 +82,7 @@ export async function simulatedExtension(id) {
           window.utxoGlobal = { ckbSigner: { on, removeListener: off, connect: async () => {},
             getAccount: async () => [await window.readSyntheticAccount()], isConnected: async () => true,
             getNetwork: async () => "nervos_testnet",
+            signMessage: message => window.signSyntheticLogin(message),
             signTransaction: tx => sign(JSON.parse(tx.stringify())) } };
         }
       }, id);

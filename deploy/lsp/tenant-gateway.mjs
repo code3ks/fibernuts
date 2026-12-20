@@ -6,14 +6,15 @@ import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-
 // The operator's registration and liveness credentials never cross the private provider.
 export async function fiberRpc(method, params, token, operator) {
   const status = method === "lsp_list_tenants";
-  const privileged = method === "lsp_register_tenant" || status;
+  const privileged = method === "lsp_register_tenant" || method === "lsp_evict_tenant" || status;
   if (privileged !== (token === null) || (status && params !== null)) throw new Denied(403);
   const credential = privileged ? operator : token;
   if (typeof credential !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(credential)) {
     throw new Denied(privileged ? 503 : 401);
   }
   const response = await fetch("http://127.0.0.1:8227", {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
+    method: "POST", redirect: "error",
+    signal: AbortSignal.timeout(method === "open_channel_with_external_funding" ? 24_000 : 6000),
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + credential },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: status ? [] : [params] }),
   });

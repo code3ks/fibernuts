@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { Wallet, getBytes } from "ethers";
 import { ccc } from "@ckb-ccc/ccc";
 import { JsonRpcTransformers } from "@ckb-ccc/ccc/advanced";
 import { expect, test } from "vitest";
 import { signingRequest as prepare, testnet, walletResult } from "../src/hosted/funding-transaction";
 import { nativeDependencies, nativeFunding } from "../src/hosted/native-wallet";
+import { omniDependencies, omniFunding } from "../src/hosted/evm-wallet";
+import { publicProfile } from "../src/hosted/provider";
 import { account, joyIdDependencies, signedFunding, signingRequest } from "../src/hosted/joyid-transaction";
 import { simulatedJoyId } from "./tests/joyid.mjs";
 import { syntheticChannel } from "./tests/synthetic.mjs";
@@ -34,6 +37,7 @@ test.runIf(process.env.FIBERNUTS_JOYID_VM === "1")("Pudge JoyID lock verifies th
   expect(codes.every((c, i) => JSON.stringify(c) === JSON.stringify(second[i]))).toBe(true);
   const provider = await simulatedJoyId();
   const owner = await account("0x" + provider.pubkey);
+  expect(publicProfile(owner.wallet).funding.policy.wallet_deps).toEqual(codes.map(c => c.cell_dep));
   const { lock } = provider.wallet;
   const { inputs, proposal, complete } = await syntheticChannel({ lock, deps: codes.map(c => c.cell_dep) });
   const binding = { channel_id: proposal.channel_id, funding_tx_hash: complete.channel_outpoint.slice(0, -8) };
@@ -62,6 +66,34 @@ test.runIf(process.env.FIBERNUTS_NATIVE_VM === "1")("Pudge CKB lock verifies a C
   checkLock(tx, inputs, codes, 64, "-31");
 }, 120_000);
 
+test.runIf(process.env.FIBERNUTS_EVM_VM === "1")("Pudge OmniLock verifies CCC personal_sign in CKB-VM", async () => {
+  const [codes, second] = await Promise.all(endpoints.map(async rpc => {
+    const [group, script] = await contracts(rpc, await omniDependencies(rpc));
+    const points = ccc.mol.vector(ccc.OutPoint).decode(group.data);
+    const deps = points.map(point => ({ dep_type: "code", out_point: JsonRpcTransformers.outPointFrom(point) }));
+    return [group, script, ...await contracts(rpc, deps)];
+  }));
+  expect(codes.every((c, i) => JSON.stringify(c) === JSON.stringify(second[i]))).toBe(true);
+  const account = Wallet.createRandom();
+  const signer = new ccc.Eip6963.Signer(testnet, {
+    request: async ({ method, params }) => {
+      if (method === "eth_accounts") return [account.address];
+      if (method === "personal_sign" && params[1] === account.address) return account.signMessage(getBytes(params[0]));
+      throw new Error("Unexpected EVM request");
+    },
+  });
+  const { script } = await signer.getRecommendedAddressObj();
+  const lock = JsonRpcTransformers.scriptFrom(script);
+  const deps = codes.slice(0, 2).map(c => c.cell_dep);
+  expect(publicProfile(script).funding.policy.wallet_deps).toEqual(deps);
+  const { inputs, proposal, complete } = await syntheticChannel({ lock, deps });
+  const binding = { channel_id: proposal.channel_id, funding_tx_hash: complete.channel_outpoint.slice(0, -8) };
+  const request = await prepare(script, binding, proposal.unsigned_funding_tx, inputs, 85);
+  const signed = await signer.signOnlyTransaction(request.tx);
+  const tx = await omniFunding(script, request, walletResult(request, signed));
+  checkLock(tx, inputs, codes, 21);
+}, 120_000);
+
 function checkLock(tx, inputs, codes, signatureOffset, rejected) {
   const lock = inputs[0].output.lock;
   const mock_info = {
@@ -82,5 +114,6 @@ function checkLock(tx, inputs, codes, signatureOffset, rejected) {
   const changed = ccc.bytesFrom(ccc.WitnessArgs.fromBytes(tx.witnesses[0]).lock);
   changed[signatureOffset] ^= 1;
   tx.witnesses[0] = ccc.hexFrom(ccc.WitnessArgs.from({ lock: changed }).toBytes());
-  expect(verify().code).toBe(rejected);
+  if (rejected) expect(verify().code).toBe(rejected);
+  else expect(verify().code).toMatch(/^-?[1-9]\d*$/);
 }
