@@ -21,8 +21,7 @@ export async function nativeDependencies(rpc: string, signal = new AbortControll
   const dep = known.cellDeps[0]?.cellDep;
   check(known.cellDeps.length === 1 && dep?.depType === "depGroup");
   const out_point = { tx_hash: dep.outPoint.txHash, index: ccc.numToHex(dep.outPoint.index) };
-  await dependencyReader(rpc, signal).requireDepGroup(out_point);
-  return [{ out_point, dep_type: "dep_group" }];
+  return dependencyReader(rpc, signal).walletDependencies([], out_point);
 }
 
 export async function nativeFunding(wallet: HostedProfile["wallet"], request: SigningRequest, lock: string) {

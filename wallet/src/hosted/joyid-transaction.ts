@@ -30,7 +30,7 @@ export async function joyIdDependencies(rpc: string, signal = new AbortControlle
     check(type && cellDep.depType === "code");
     return script(type);
   });
-  return dependencyReader(rpc, signal).codeDependencies(types);
+  return dependencyReader(rpc, signal).walletDependencies(types);
 }
 
 export function checkProfile(owner: Account, profile: HostedProfile, signal?: AbortSignal) {

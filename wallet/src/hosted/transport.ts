@@ -67,17 +67,24 @@ export class Transport {
   }
 
   async openingStatus(operation: string, channel_id: string, signing: boolean, signal: AbortSignal): Promise<OpeningStatus> {
-    const read = () => this.send("get_opening_status", { operation, channel_id, signing }, signal);
-    let raw;
-    try { raw = await read(); }
-    catch (error) {
-      if (!(error instanceof SignerError) || error.reason !== "Unavailable" || signal.aborted || globalThis.navigator?.onLine === false) {
-        throw error;
+    const deadline = Date.now() + 15_000;
+    const online = () => !signal.aborted && globalThis.navigator?.onLine !== false && Date.now() < deadline;
+    let raw: string;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // Even a read moves the device cursor. Resolve each lost reply
+        // before asking for a fresh snapshot of the same opening.
+        if (attempt) {
+          await this.recover(signal);
+          check(online(), "Unavailable");
+        }
+        raw = await this.send("get_opening_status", { operation, channel_id, signing }, signal);
+        break;
+      } catch (error) {
+        if (attempt >= 2 || !(error instanceof SignerError) || error.reason !== "Unavailable" || !online()) throw error;
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 750));
+        if (!online()) throw error;
       }
-      // A read advances the device cursor too. Resolve its exact position
-      // before issuing a fresh read. Never replay a signature on this path.
-      await this.recover(signal);
-      raw = await read();
     }
     const data = JSON.parse(raw);
     const { all, pending, signing: request, tower, unsubmitted } = data ?? {};

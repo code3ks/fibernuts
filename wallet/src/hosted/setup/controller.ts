@@ -23,6 +23,7 @@ export interface WalletAccount {
 const approvalWindow = 10 * 60_000;
 // RC2's shorter external funding window is a hint to read status only.
 const fundingWindow = 5 * 60_000;
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const beforeFunding = (point: Checkpoint) =>
   point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature";
 const joyIdProfile = "fibernuts.joyid-return-profile";
@@ -382,22 +383,7 @@ export class ChannelSetup {
       if (channel.checkpoint?.stage === "SignerRestored") await channel.prepare(channel.checkpoint);
       const current = channel.checkpoint;
       check(current?.stage === "FundingReview", "SignerConflict");
-      if (channel.openingAttempted) await channel.open(current);
-      else {
-        const wallet = this.#wallet;
-        const generation = this.#generation;
-        check(wallet);
-        try { await wallet.open(channel, current); }
-        catch (error) {
-          const saved = channel.checkpoint;
-          // RC2 may still be building the proposal after an HTTP timeout.
-          // Resume the exact journaled request once, before any signatures.
-          if (fault(error) !== "Unavailable" || generation !== this.#generation || this.#wallet !== wallet ||
-              !navigator.onLine || !channel.openingAttempted || saved?.stage !== "FundingReview" ||
-              saved.operation !== current.operation || !channel.intent || channel.intent.expires <= Date.now()) throw error;
-          await channel.open(saved);
-        }
-      }
+      await this.#requestProposal(client, current);
       this.#publish({ review: await channel.reviewFunding(channel.checkpoint!),
         fundingCheckAt: action === "propose" ? Date.now() + fundingWindow : undefined });
       return;
@@ -455,6 +441,35 @@ export class ChannelSetup {
     }
   }
 
+  async #requestProposal(client: HostedSigner, start: Checkpoint) {
+    const { channel } = client;
+    const wallet = this.#wallet;
+    const generation = this.#generation;
+    const intent = channel.intent;
+    check(intent?.operation === start.operation && !this.#switchPending, "SignerConflict");
+    // Discovery can take several seconds before Fiber starts its first
+    // 24-second proposal attempt. Leave room to recover two lost replies.
+    const deadline = Math.min(intent.expires, Date.now() + 75_000);
+    const current = () => generation === this.#generation && this.#client === client && this.#wallet === wallet &&
+      navigator.onLine && channel.openingAttempted && Date.now() < deadline;
+    let point = start;
+    for (const delay of [600, 1800, 4000, 0]) {
+      try {
+        if (channel.openingAttempted) return await channel.open(point);
+        check(wallet);
+        return await wallet.open(channel, point);
+      } catch (error) {
+        // Fiber can retain the request across several 503s. Only resume the
+        // original journal entry. Discovery alone cannot authorize a retry.
+        if (!delay || fault(error) !== "Unavailable" || !current()) throw error;
+        await wait(delay);
+        const saved = channel.checkpoint;
+        if (!current() || saved?.stage !== "FundingReview" || saved.operation !== start.operation) throw error;
+        point = saved;
+      }
+    }
+  }
+
   async #checkProposal(client: HostedSigner, point: Checkpoint) {
     const { checkpoint: current, nodeObserved, nodeError, openedAt } = await client.channel.observe(point);
     if (terminal(current)) this.#publish({ review: undefined, approval: undefined, fundingCheckAt: undefined });
@@ -479,6 +494,22 @@ export class ChannelSetup {
       check(generation === this.#generation && this.#wallet === wallet && client === this.#client &&
         channel.checkpoint?.binding?.channel_id === reviewed.binding.channel_id &&
         channel.checkpoint.binding.funding_tx_hash === reviewed.binding.funding_tx_hash, "SignerConflict");
+      check(reviewed.intent.expires > Date.now(), "ReapprovalRequired");
+    };
+    // A receipt may precede the next signer request or the final commitment
+    // snapshot. Recheck only those observations, never a submission.
+    const waitForCommitment = async <T>(read: () => Promise<T>) => {
+      const until = Date.now() + 10_000;
+      for (const delay of [350, 1000, 2000]) {
+        try { return await read(); }
+        catch (error) {
+          if (fault(error) !== "RecoveryRequired" || !navigator.onLine || Date.now() + delay >= until) throw error;
+          await wait(delay);
+          current();
+          if (!navigator.onLine || Date.now() >= until) throw error;
+        }
+      }
+      return read();
     };
     let point = channel.checkpoint!;
     if (point.stage === "AwaitingWalletSignature") {
@@ -487,7 +518,8 @@ export class ChannelSetup {
       current();
     }
     // One user decision covers the two device commitments for this exact
-    // proposal. Never sign a different opening or auto-retry a lost reply.
+    // proposal. Never repeat a signature submission after a lost reply.
+    let retriedWatch = false;
     const lanes = new Set<string>();
     while (point.stage === "ProposalVerified") {
       current();
@@ -498,12 +530,26 @@ export class ChannelSetup {
       point = await this.#checkProposal(client, point);
       if (terminal(point)) return;
       current();
-      if (!review.review_started) await channel.watch(point);
+      if (!review.review_started) {
+        try { await channel.watch(point); }
+        catch (error) {
+          // The gateway deduplicates the exact watch registration. Recheck
+          // the proposal and its inputs before retrying it once, pre-signing.
+          if (retriedWatch || lanes.size || fault(error) !== "Unavailable" || !navigator.onLine) throw error;
+          retriedWatch = true;
+          await wait(500);
+          current();
+          const saved = channel.checkpoint;
+          if (!navigator.onLine || saved?.stage !== "ProposalVerified" || saved.operation !== point.operation) throw error;
+          point = saved;
+          continue;
+        }
+      }
       current();
-      const lane = await client.reviewOpening(reviewed.binding.channel_id).catch(error => {
-        if (!review.commitments_signed || fault(error) !== "RecoveryRequired") throw error;
-        return null;
-      });
+      const lane = await waitForCommitment(() => client.reviewOpening(reviewed.binding.channel_id).catch(error => {
+        if (review.commitments_signed && fault(error) === "RecoveryRequired") return null;
+        throw error;
+      }));
       current();
       if (lane) {
         check(lanes.size < 2 && !lanes.has(lane.transition), "RecoveryRequired");
@@ -515,7 +561,7 @@ export class ChannelSetup {
       // After the second receipt, walletRequest itself checks the verified
       // exit, the two empty signing queues and the live funding inputs.
       if (!lane || lane.transition === "SendCommitmentSigned") {
-        await channel.walletRequest(point);
+        await waitForCommitment(() => channel.walletRequest(channel.checkpoint!));
         point = channel.checkpoint!;
         break;
       }

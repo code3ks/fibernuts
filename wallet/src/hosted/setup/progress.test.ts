@@ -61,7 +61,18 @@ describe("hosted setup", () => {
     expect(permitted(attempted, "decline", 100)).toBe(false);
     expect(permitted(attempted, "resume", 200)).toBe(true);
     expect(nextAction(attempted, 199)).toBe("resume");
+    expect(problemMessage("Unavailable", attempted)).toMatch(/Resume to check the same request/);
+    expect(problemMessage("Unavailable", { ...attempted, unavailableService: "chain" })).toMatch(/verify the inputs/);
+    expect(guidance({ ...view, busy: "review" }, "review", false)[0]).toBe("Preparing wallet approval");
     expect(nextAction({ ...view, pendingReturn: true }, 100)).toBe("retryReturn");
+  });
+
+  it("keeps a shallow or conflicting closing payout unverified", () => {
+    const closing = { ...view, point: { ...point, stage: "Closing" as const } };
+    expect(problemMessage("ChainConflict", closing)).toMatch(/unverified.*more confirmations.*chain data/);
+    expect(problemMessage("ChainConflict", view)).toMatch(/original transaction/);
+    expect(nextAction(closing, 100)).toBe("check");
+    expect(ready(closing, 100)).toBe(false);
   });
 
   it("offers same-tab signing only for an approved JoyID review", () => {
