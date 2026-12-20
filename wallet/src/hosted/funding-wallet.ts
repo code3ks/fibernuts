@@ -6,7 +6,8 @@ import { check, randomId, RUSD, type HostedProfile } from "./profile";
 import { provider, recoveryCapacity } from "./provider";
 
 export class WalletError extends Error {
-  constructor(readonly reason: "ProviderMissing" | "ProviderDisconnected" | "SignatureRejected" | "WalletTimeout" | "InvalidWalletResponse") {
+  constructor(readonly reason: "ProviderMissing" | "ProviderDisconnected" | "SignatureRejected" | "WalletTimeout" |
+    "PopupBlocked" | "InvalidWalletResponse") {
     super(reason);
   }
 }
@@ -146,12 +147,12 @@ export class FundingWallet {
     returnPage();
     this.#busy = true;
     try {
-      // Invoke the provider within the click that requested sign-in. Popup
-      // wallets lose user activation across a chain or gateway round trip.
+      // A popup retry needs the original click. Do all network checks before this call.
       let result: string;
       try { result = await this.#connection.signer.signMessageRaw(message); }
       catch (error) {
         await this.checkConnection();
+        if (error instanceof WalletError && error.reason === "PopupBlocked") throw error;
         throw new WalletError(this.#connection.timeout?.(error) ? "WalletTimeout" : "SignatureRejected");
       }
       await this.checkConnection();

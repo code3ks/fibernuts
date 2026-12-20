@@ -153,7 +153,8 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     if (provider.id) {
       provider.mode = "wrongAccount";
       await chooseWallet(page);
-      await title(page, "Sign in to FiberNuts");
+      await expect(page.getByText(/wallet reply could not be verified/)).toBeVisible();
+      expect(provider.signIns).toBe(1);
       await expect(btn(page, "Create device signer")).toHaveCount(0);
       await press(page, "Disconnect");
     } else {
@@ -177,17 +178,14 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     }
     provider.mode = "approve";
     await press(page, "Home");
+    expect(provider.signIns ?? 0).toBe(provider.id ? 1 : 0);
+    await page.evaluate(() => { window.unreachable = true; });
     await chooseWallet(page);
-    await title(page, "Sign in to FiberNuts");
-    const address = page.getByRole("region", { name: "CKB testnet wallet" }).locator("code");
-    await expect(address).toHaveText(provider.address);
-    await layouts(page, "account");
+    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+    expect(provider.signIns).toBe(provider.id ? 2 : 1);
     expect(provider.prompts).toBe(0);
     await expect(btn(page, "Download public enrollment")).toHaveCount(0);
-    await page.evaluate(() => { window.unreachable = true; });
-    await press(page, "Sign in with " + name);
-    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
-    expect(provider.signIns).toBe(1);
+    await expect(page.getByRole("region", { name: "Channel terms" }).getByText(provider.address)).toHaveCount(1);
     expect(Object.keys(approval).sort()).toEqual(["context", "device", "node", "origin", "profile", "root", "tenant"]);
     const other = await page.context().newPage();
     await mint(other, "mint.fibernuts.xyz", "rusd");

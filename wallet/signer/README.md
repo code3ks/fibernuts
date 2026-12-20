@@ -62,9 +62,11 @@ It checks for zero open and pending channels and removes the disposable installa
    are JoyID testnet main keys, native secp256k1 through Rei Wallet or UTXO Global,
    and EVM accounts with the CCC OmniLock address and personal signing support.
    Some other CCC wallets can connect to show an address only.
-2. Sign the short-lived FiberNuts message. This binds the browser, testnet provider
-   and account. The device proof and message have no authority to transfer funds.
-   Reloading after a lost response checks that same registration.
+2. On first use FiberNuts requests a sign-in message as soon as you choose a
+   supported account. Approve it in your wallet to continue to the channel amount.
+   This links the browser, testnet provider and account without moving funds.
+   Cancelling stops sign-in until you retry or choose another wallet. Reloading
+   after a lost response checks the same registration.
 3. Enter testnet RUSD held at the displayed CKB address. Budget for the 181 CKB
    reserve, network fee, any change cells and a plain 200 CKB recovery cell.
    The monitor checks recovery capacity again on the actual proposal. Keep that

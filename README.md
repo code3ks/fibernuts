@@ -53,7 +53,8 @@ A supervised browser on Pudge also added and cashed out RUSD through a private R
 The [verification notes](deploy/lsp/verification.md) cover payment recovery and the remaining limits.
 
 For a hosted RUSD channel, open the [testnet wallet](https://fibernuts.xyz), select RUSD
-and choose **Connect wallet**. Sign the message to register this browser. Review your
+and choose **Connect wallet**. On first use, your wallet automatically receives a
+sign-in request. Approve the message to register this browser. Review your
 RUSD amount, CKB reserve and fees before signing a separate funding transaction.
 Keep the original browser data and leave 200 CKB available in one plain cell for recovery.
 See the [wallet and signer guide](wallet/signer/README.md) for supported CCC accounts

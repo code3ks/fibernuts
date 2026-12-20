@@ -49,8 +49,9 @@ export async function simulatedExtension(id) {
         tx.setWitnessArgs(0, { lock: signature });
         return id === "rei" ? JsonRpcTransformers.transactionFrom(tx) : JSON.parse(tx.stringify());
       });
-      await page.exposeFunction("signSyntheticLogin", text => {
+      await page.exposeFunction("signSyntheticLogin", async text => {
         test.signIns = (test.signIns ?? 0) + 1;
+        await test.beforeSignIn?.();
         if (test.mode === "reject") throw new Error("Declined");
         return ccc.signMessageSecp256k1(ccc.messageHashCkbSecp256k1(text), signer.privateKey);
       });

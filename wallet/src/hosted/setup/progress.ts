@@ -20,6 +20,7 @@ export interface Progress {
   attempted?: boolean;
   renewalPending?: boolean;
   signingUp?: boolean;
+  signInOnConnect?: boolean;
   signInUntil?: number;
   another?: boolean;
   estimate?: ReturnType<typeof fundingPlan>;

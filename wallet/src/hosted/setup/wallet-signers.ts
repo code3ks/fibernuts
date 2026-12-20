@@ -10,7 +10,8 @@ import type { WalletAccount } from "./controller";
 // CCC probes the last selected signer on startup. For some extensions this
 // requests account access. Wait for an explicit selection in this tab.
 class AccountSigner extends ccc.Signer {
-  #selected = false;
+  #selection?: symbol;
+  get selection() { return this.#selection; }
   constructor(readonly source: ccc.Signer) { super(testnet); }
   get type() { return this.source.type; }
   get signType() { return this.source.signType; }
@@ -21,7 +22,7 @@ class AccountSigner extends ccc.Signer {
   async connect() {
     returnPage();
     const signer = this.source;
-    this.#selected = false;
+    this.#selection = undefined;
     try {
       // Request access without asking an extension to switch networks.
       if (signer instanceof ccc.Rei.ReiSigner) await signer.getAddressObj();
@@ -34,7 +35,8 @@ class AccountSigner extends ccc.Signer {
         if (!await signer.isConnected()) await signer.provider.request("wallet_requestPermissions", undefined);
       } else await signer.connect();
       if (!await signer.isConnected()) throw new Error();
-      this.#selected = true;
+      // Discovery can read this account repeatedly for a single picker choice.
+      this.#selection = Symbol();
     } catch {
       throw new Error(signer instanceof ccc.JoyId.CkbSigner
         ? "Allow pop-ups and approve the connection in JoyID testnet."
@@ -43,16 +45,16 @@ class AccountSigner extends ccc.Signer {
   }
 
   async isConnected() {
-    try { return this.#selected && await this.source.isConnected(); }
+    try { return !!this.#selection && await this.source.isConnected(); }
     catch { return false; }
   }
 
   override onReplaced(listener: () => void) {
-    return this.source.onReplaced(() => { this.#selected = false; listener(); });
+    return this.source.onReplaced(() => { this.#selection = undefined; listener(); });
   }
 
   override async disconnect() {
-    this.#selected = false;
+    this.#selection = undefined;
     await this.source.disconnect();
   }
 }
@@ -63,6 +65,15 @@ export class WalletSigners extends ccc.SignersController {
 
   // Installation links are shown separately from wallets that can connect.
   override async addDummySigners() {}
+
+  override async addRealSigners(context: ccc.SignersControllerRefreshContext) {
+    // CCC treats a missing signer in any partial list as a disconnect. Publish
+    // the complete pass first, then forward late EIP-6963 announcements.
+    const batch: ccc.SignersControllerRefreshContext = { ...context, onUpdate() {} };
+    await super.addRealSigners(batch);
+    batch.onUpdate = context.onUpdate;
+    context.onUpdate(batch.wallets);
+  }
 
   protected override async addSigner(name: string, icon: string, info: ccc.SignerInfo,
     context: ccc.SignersControllerRefreshContext) {
@@ -98,11 +109,11 @@ export class WalletSigners extends ccc.SignersController {
 }
 
 export async function readAccount(selected: ccc.Signer, name: string, disconnect: () => void): Promise<WalletAccount> {
-  if (!(selected instanceof AccountSigner) || !await selected.isConnected()) throw new Error();
+  if (!(selected instanceof AccountSigner) || !selected.selection || !await selected.isConnected()) throw new Error();
   const signer = selected.source;
   const address = await selected.getRecommendedAddressObj();
   if (address.prefix !== testnet.addressPrefix) throw new Error();
-  const account = { address: address.toString(), disconnect };
+  const account = { selection: selected.selection, address: address.toString(), disconnect };
   if (signer instanceof ccc.JoyId.CkbSigner) {
     const identity = JSON.parse(await signer.getIdentity());
     const wallet = identity.keyType === "main_key" ? await JoyIdWallet.fromSigner(signer) : undefined;
