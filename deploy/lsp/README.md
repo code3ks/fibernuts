@@ -39,8 +39,9 @@ tenant, restarts the node, then restores an encrypted snapshot to fresh volumes.
 the public, tenant and invoice identities across each restart. Only the disposable projects
 are removed on exit. No mint, funded wallet, channel or invoice payment is involved.
 
-See [Hosted recovery and interoperability](verification.md) for the separate funded devnet
-drill, the browser checks, the Pudge payment result and the limits of external support.
+See the [wallet walkthrough](wallet.md) for signup and funding. The
+[verification guide](verification.md) covers the public checks, local restore drill,
+Pudge payments and signer limits.
 
 ## Start a status-only installation
 
@@ -97,10 +98,13 @@ artifact under its SHA-256 directory. The [wallet build](../../wallet/scripts/pr
 verifies these digests before bundling the files. Keep previous versions available
 while their builds are in use.
 
-Append `compose.public.yaml` to the existing `COMPOSE_FILE` and persist these settings
-outside source control. Keep the `https` profile off. On initial activation only, run
+Keep the existing proxy network and persist these settings outside source control.
+Keep the `https` profile off. From `deploy/lsp`, on initial activation only, run
 
 ```sh
+export COMPOSE_FILE=compose.yaml:compose.proxy.yaml:compose.public.yaml
+export PUBLIC_CONTEXT="$(git rev-parse --show-toplevel)"
+: "${SIGNER_DIR:?Set the absolute signer artifact directory}"
 docker compose config -q
 docker compose build gateway
 docker compose run --rm --no-deps -T public-init
@@ -122,6 +126,12 @@ The separate read-only observer checks the provider channel, the exact funding
 transaction, recovery capacity and two Pudge RPCs. It shares the operator's host, so
 a host outage can interrupt both services. It cannot sign for the user or recover a
 lost device. Keep the original browser available for channel signing and settlement.
+
+Check `/v1/info` through the proxy. Expect `hosted_channel_acceptance`,
+`funding_enabled` and `hosted_payments_enabled` to be true while
+`automatic_channel_acceptance` stays false. The gateway reports
+`registration_enabled` as false at the saved-account limit. The base installation
+alone exposes none of the signup routes.
 
 ## Health and isolation
 
@@ -171,6 +181,12 @@ for backup and restore. The snapshot combines the four base volumes and, when en
 all five hosted service volumes in one encrypted stream with the services stopped. Retain proxy
 configuration and TLS recovery material separately. Monitor and rotate local RC2 backups only
 after validating independent copies.
+
+If you also operate the [single-device gateway](../../wallet/signer/README.md#single-device-operator-drill),
+its operator directory and device ledger are outside these volumes. Stop that writer
+and preserve its directory, approval, SQLite database and journal files alongside the
+corresponding snapshot. Never recreate enrollment after restore. Keep the original
+browser and independent monitoring available throughout any active obligation.
 
 Fence the old writer. On a clean recovery host use the same pinned files, an empty Compose
 project and the trusted digest. Use a controlled keyring with access to the decryption key.
@@ -222,3 +238,46 @@ the user's channel, fees and the largest available route in the requested direct
    reissue the read credential through a reviewed recovery procedure. On identity mismatch,
    storage loss or unexplained signing activity, suspend mutations and retain protected
    evidence. Resume only after verifying current state independently.
+
+### Checking a replacement build
+
+Use the same project name, volume names and Compose files on
+both revisions. With ingress withdrawn and a verified cold backup, run the following
+from the candidate's `deploy/lsp` directory. Set `EXPECTED_PUBLIC_T` from the original
+installation record. Leave the optional HTTPS edge stopped until the comparison passes.
+
+```sh
+(
+  set -eu
+  : "${EXPECTED_PUBLIC_T:?Set the original node public key}"
+  docker compose config -q
+  docker compose pull lsp-node status
+  docker compose build provision
+  docker compose up -d --wait --wait-timeout 120 lsp-node status
+  test "$(docker compose exec -T lsp-node cat /state/identity)" = "$EXPECTED_PUBLIC_T"
+  docker compose ps
+)
+```
+
+Stop on any error. For the routed overlay, keep the same signer files and ledgers.
+Build the shared service image with `docker compose build gateway`, then run
+`docker compose up -d --wait --wait-timeout 120` with the overlay files active.
+Verify the observer, acceptor, signing queues and existing channel obligations before
+restoring ingress. Never rerun `provision` or `public-init` on an existing store.
+
+Resume the selected [HTTPS setup](#start-a-status-only-installation). Check both
+public paths from outside the host. Compare the release, network, asset, node and
+enabled features to the operator record. For the reference deployment, run
+`node deploy/lsp/verify-public.mjs` from the repository root.
+
+### Troubleshooting
+
+| Observation | Next step |
+| --- | --- |
+| Compose cannot find the project, or provisioning refuses a volume | Check the working directory, project name, Compose files and volume inventory. For an existing installation skip provisioning. Never delete volumes to get past startup. |
+| Node restarts or status returns 503 | Check disk and memory, outbound Pudge access and the authenticated container health checks. Confirm the template matches the image. A missing store, incomplete restore or identity mismatch requires the matching backup set. |
+| HTTPS fails but both containers are healthy | Check DNS, certificate renewal and the selected proxy network. Only the edge should publish ports. Check the exact GET path without query parameters. |
+| Status returns 429 | Respect `Retry-After`. Reduce probe frequency and reuse status results. |
+| Backup or restore refuses to continue | Confirm all containers for that project are down, the destination is fresh and the digest comes from the trusted inventory. Quarantine partial restores. Never remove the pending marker by hand. |
+| Health is green but setup is absent | Confirm the RUSD mint, public wallet build and [gateway policy](#hosted-wallet-on-the-routed-pudge-node). Check available account and channel slots, CKB reserves and directional RUSD capacity. A fresh base installation serves status only. |
+| Channel or payment is pending | Preserve the original device and ledger. Follow the [recovery table](verification.md#interruption-and-recovery-checks) and monitor deadlines. A fresh quote or second opening cannot resolve an unknown result. |

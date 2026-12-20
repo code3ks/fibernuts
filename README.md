@@ -49,8 +49,9 @@ The original add-cash and cash-out run used a 3-node Fiber devnet (`nervos/fiber
 The adapter now targets Fiber `v0.11.0-rc2` with stock CDK `v0.18.3` for devnet and testnet.
 Separate devnet runs each minted 200 synthetic ecash units and cashed out 100. The ordinary
 external invoice left 99 units after fees, and the hosted invoice paid through an LSP left 98.
-A supervised browser on Pudge also added and cashed out RUSD through a private RC2 setup.
-The [verification notes](deploy/lsp/verification.md) cover payment recovery and the remaining limits.
+On Pudge, a browser with a dedicated CCC test account opened a hosted RUSD channel,
+added and cashed out ecash and closed cooperatively. See the [wallet walkthrough](deploy/lsp/wallet.md)
+and [verification notes](deploy/lsp/verification.md) for recovery checks and remaining limits.
 
 For a hosted RUSD channel, open the [testnet wallet](https://fibernuts.xyz), select RUSD
 and choose **Connect wallet**. On first use, your wallet automatically receives a
@@ -62,6 +63,11 @@ After a reload, open **Fiber channel setup** to choose from your saved accounts.
 See the [wallet and signer guide](wallet/signer/README.md) for supported CCC accounts
 and [testnet LSP](deploy/lsp/README.md) for capacity limits, [health](https://lsp.fibernuts.xyz/healthz)
 and [node identity](https://lsp.fibernuts.xyz/v1/info). SUSD uses a separate mint and external Fiber invoices.
+
+With Node 24, run `node deploy/lsp/verify-public.mjs` to compare the hosted service and
+both issuers with the expected public settings. Run `node deploy/lsp/verify-payout.mjs`
+to check the [historical Pudge payouts](deploy/lsp/verification.md#check-the-historical-payouts)
+against two CKB endpoints. Both checks are read-only and require no wallet.
 
 The mint registers
 `PaymentProcessorKey { unit: Custom("rusd"), method: Custom("fiber") }` and advertises NUT-04/NUT-05
@@ -103,6 +109,12 @@ or select [SUSD on Pudge testnet](#optional-sapa-usd-mint-on-pudge-testnet). Eac
 balance. You can send ecash between wallets using the same mint. The recipient must settle it with
 that mint. Add cash and cash out require a Fiber route for the selected asset.
 
+For RUSD without a local node, follow the [hosted channel walkthrough](deploy/lsp/wallet.md).
+The provider accepts matching private channels and supplies its side of the CKB reserve.
+You supply the RUSD, your CKB reserve, change capacity and fees.
+
+### Using your own Fiber node
+
 The [Community Market](https://market.fibernuts.xyz) uses RUSD and can offer a bounded testnet
 claim when its operator-funded payer is available. Use these public settings for the RUSD mint.
 
@@ -116,9 +128,9 @@ MINT_CKB_ADDRESS="ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdy3e
 `MINT_CKB_ADDRESS` funds the mint operator's side of Fiber channel cells and fees. It is not a
 Cashu deposit address: sending CKB or RUSD to it does not issue ecash.
 
-To **mint from the reference wallet** (deposit RUSD) you pay the mint's Fiber invoice from your own Fiber node, so first
-fund your node with testnet CKB and on-chain RUSD, then open a public RUSD channel from that node
-into the mint. The mint auto-accepts RUSD channels ≥ 10 RUSD:
+To pay an external invoice directly, fund your node with testnet CKB and on-chain RUSD.
+You can use a routed path or open a public RUSD channel into the mint.
+The direct mint node auto-accepts RUSD channels of at least 10 RUSD.
 
 ```sh
 fnn() { fnn-cli -u <your-node-rpc> "$@"; }
@@ -129,10 +141,11 @@ fnn channel open_channel --pubkey "$MINT_PUBKEY" --funding-amount 1000000000 --p
 fnn channel list_channels        # wait until state is ChannelReady
 ```
 
-Then in the wallet: **Mint** → enter an amount → it shows a `fibt…` invoice → pay it with
-`fnn payment send_payment --invoice <fibt…>` and the balance credits. **Send/Receive** move ecash
-browser-to-browser; **Melt** cashes out to an invoice from `fnn invoice new_invoice --currency Fibt
---udt-type-script "$RUSD"`. Wallet amounts are RUSD; `fnn-cli` uses base units (`1.00 RUSD = 100_000_000`).
+In **Add cash**, enter an amount and pay the external `fibt…` invoice with
+`fnn payment send_payment --invoice <fibt…>`. The wallet credits ecash after it saves the
+proofs issued by the mint. **Cash out** can pay an invoice from `fnn invoice new_invoice
+--currency Fibt --udt-type-script "$RUSD"`. Wallet amounts are in RUSD. The CLI uses
+base units (`1.00 RUSD = 100_000_000`).
 
 ## Run your own mint
 
@@ -269,6 +282,9 @@ and `send_payment` with `dry_run: true` returns a genuinely routed fee without d
 which is exactly what a melt quote needs.
 
 ## Development
+
+Install the [build prerequisites and dependencies](deploy/lsp/verification.md#reproduce-the-checks)
+before running the full suite.
 
 ```sh
 make setup       # rustfmt + clippy, checks for protoc
