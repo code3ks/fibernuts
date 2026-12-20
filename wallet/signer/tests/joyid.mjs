@@ -31,7 +31,7 @@ export async function simulatedJoyId() {
   }
 
   const test = {
-    wallet, pubkey, mode: "approve", prompts: 0,
+    wallet, address, pubkey, mode: "approve", prompts: 0, requests: 0,
     witness(challenge) {
       const { message, signature } = assertion(challenge, "ieee-p1363");
       if (test.mode === "wrongSignature") signature[0] ^= 1;
@@ -46,7 +46,9 @@ export async function simulatedJoyId() {
         const html = script => route.fulfill({ contentType: "text/html", body: "<script>" + script + "</script>" });
         const send = value => html("opener.postMessage(" + JSON.stringify(value) + "," + JSON.stringify(app) + ")");
         if (url.pathname === "/auth") {
+          test.requests++;
           if (test.mode === "unavailable") return send({ type: "Auth", error: "Synthetic provider unavailable" });
+          if (test.mode === "subkey") return send({ type: "Auth", data: { ...identity, keyType: "sub_key" } });
           const data = test.mode === "wrongNetwork" ? { ...identity, address: "ckb" + address.slice(3) } : identity;
           return send({ type: "Auth", data });
         }

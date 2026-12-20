@@ -16,7 +16,7 @@ export async function simulatedExtension(id) {
   const joyid = (await simulatedJoyId()).wallet;
   const test = {
     id, name: id === "rei" ? "Rei Wallet" : "UTXO Global", address: address.toString(),
-    wallet: { lock, deps, types: [null] }, mode: "approve", prompts: 0,
+    wallet: { lock, deps, types: [null] }, mode: "approve", prompts: 0, requests: 0,
     profiles(profile) {
       const alternate = (lock, walletDeps) => {
         const copy = structuredClone(profile);
@@ -32,6 +32,7 @@ export async function simulatedExtension(id) {
     },
     async install(page) {
       await page.exposeFunction("readSyntheticAccount", () => {
+        test.requests++;
         if (test.mode === "unavailable") throw new Error("Synthetic wallet unavailable");
         if (test.mode === "wrongNetwork") return wrongNetwork;
         return (test.mode === "wrongAccount" ? secondary : address).toString();
@@ -50,9 +51,12 @@ export async function simulatedExtension(id) {
       });
       await page.addInitScript(id => {
         const events = new Map();
-        const on = (name, fn) => events.set(name, fn);
-        const off = name => events.delete(name);
-        window.replaceWallet = event => events.get(event)?.();
+        const on = (name, fn) => {
+          if (!events.has(name)) events.set(name, new Set());
+          events.get(name).add(fn);
+        };
+        const off = (name, fn) => events.get(name)?.delete(fn);
+        window.replaceWallet = event => [...(events.get(event) ?? [])].forEach(fn => fn());
         const sign = async data => {
           const result = await window.signSyntheticOpening(data);
           if (window.changeDuringApproval) {

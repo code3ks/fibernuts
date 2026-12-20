@@ -55,8 +55,8 @@ It checks for zero open and pending channels and removes the disposable installa
 
 ## Private wallet setup
 
-The separate `hosted.html` entry adds **Fiber channel setup** to the RUSD home
-screen. SUSD keeps its existing invoice path. Use the same device and browser
+The separate `hosted.html` entry adds **Connect wallet** and **Fiber channel setup**
+to the RUSD home screen. SUSD keeps its existing invoice path. Use the same device and browser
 profile to return to a saved opening or payment. Clearing site data can lose the
 channel signer and ecash even if the funding wallet still works. Funding a
 channel alone never credits a Cashu balance.
@@ -68,16 +68,25 @@ for the second issuer. Run `npm --prefix wallet run build:hosted`. Serve
 query logging for the JoyID return and use no third-party resources. Keep this
 origin stable and separate from the public wallet.
 
-Supply `/channel-profile.json` privately, outside the checkout and build output,
+Open **Connect wallet** in a regular browser to use the
+[CCC React connector](https://docs.ckbccc.com/en/docs/packages/core-packages/connector-react).
+Choose **JoyID Passkey** and approve the sign-in on `testnet.joyid.dev`, or
+select an installed Rei Wallet or UTXO Global CKB extension set to testnet.
+Check the displayed CKB address against the wallet. Connecting requires no
+channel profile, creates no device signer and requests no funding signature.
+The picker remembers the provider name. After reload, reconnect explicitly.
+**Disconnect** ends the app connection and discards pending approvals.
+It leaves saved channel and payment records intact.
+
+For channel funding, supply `/channel-profile.json` privately, outside the checkout and build output,
 as compact `application/json` with no trailing whitespace. Set `preview` to `false`
 and choose one of the following configuration formats.
 
 - `profile` contains one [HostedProfile](../src/hosted/profile.ts). A JoyID
-  main-key lock offers JoyID alone. A standard CKB secp256k1 lock offers Rei
-  Wallet and UTXO Global for the same address.
+  main-key lock permits JoyID funding. A standard CKB secp256k1 lock permits
+  Rei Wallet and UTXO Global for the same address.
 - `wallets` maps one or more of `joyid`, `rei` and `utxoGlobal` to a complete
-  HostedProfile for each approved account. JoyID appears first when approved.
-  Set each extension to CKB testnet before connecting.
+  HostedProfile for each approved account.
 
 Use the same LSP origin, node, Pudge RPC and independent HTTPS `funding.monitor`
 origin across profiles. Each profile must use the same lock for funding and
@@ -85,6 +94,11 @@ shutdown and include its reviewed [funding policy](../src/hosted/channel.ts).
 Keep the enrolled profile available and unchanged. After enrollment, only
 wallets matching that exact profile can resume setup. Never include credentials
 or private keys in this file.
+
+**Fiber channel setup** reuses the connected CCC signer after checking the
+provider and address against the profile. With no profile (HTTP 404), a new
+device can still connect and copy its address for the operator. An enrolled
+device needs its original profile to resume.
 
 The tester connects the approved wallet, creates the device signer and shares
 the public enrollment file privately with the operator. Verify it before installing
@@ -306,10 +320,11 @@ status check. A pending or conflicting result blocks another channel payment.
 ## Private JoyID integration
 
 Import `JoyIdWallet` and `takeJoyIdReturn` from `wallet/src/hosted/joyid.ts` only in
-the private client. This path supports a native P-256 main key on JoyID testnet.
-Subkeys need additional transaction data and are rejected.
+the private client. Funding requires a native P-256 main key on JoyID testnet.
+Subkeys can display an address but need additional transaction data for funding.
 
-1. Call `JoyIdWallet.connect()` on a clean, secure page. Show `wallet.address` and
+1. Pass the connected CCC signer to `JoyIdWallet.fromSigner(signer)` or call
+   `JoyIdWallet.connect()` directly on a clean, secure page. Show `wallet.address` and
    use `wallet.lock` for both wallet and shutdown. Before enrollment, use
    `await JoyIdWallet.dependencies(rpc)` to resolve CCC's JoyID Type IDs on Pudge.
    Review and pin these outpoints in `wallet_deps` and include them alongside the
@@ -344,7 +359,8 @@ Pin it in `wallet_deps` and include it exactly once in `funding_deps`, even if
 the peer uses the same dep group. A plain change cell needs 61 CKB and an RUSD
 change cell needs 142 CKB. The RC2 opening reserve still uses padded shutdown args.
 
-`NativeWallet.connect("rei")` and `NativeWallet.connect("utxoGlobal")` use the
+Use `NativeWallet.fromSigner(signer)` with the selected CCC signer. The direct
+helpers `NativeWallet.connect("rei")` and `NativeWallet.connect("utxoGlobal")` use the
 same discovery, review and submission steps as JoyID. They have no redirect step.
 An account or network change invalidates the current approval. Reconnect the
 original testnet account to review again. Once funding is saved, check the
@@ -357,7 +373,10 @@ with the actual wallets before public use.
 ## Dependency review
 
 The private adapter uses the [pinned CCC release](../../docs/compatibility.md#browser-funding-target)
-and its matching JoyID redirect helpers. The wallet lockfile overrides the nested
+and its matching JoyID redirect helpers. The MIT-licensed React connector provides
+discovery and the wallet picker in the private build. Its peer pairing option
+is disabled. The public wallet entry imports neither the picker nor the signer.
+The wallet lockfile overrides the nested
 `ethers` WebSocket dependency to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 The CKB utilities still pull in [elliptic](https://github.com/advisories/GHSA-848j-6mx2-7j84).
 The wallet holds the funding key. The adapter uses Web Crypto for JoyID

@@ -103,6 +103,7 @@ export async function loadSetup() {
   let data;
   try {
     const response = await fetch("./channel-profile.json", { ...options, signal: AbortSignal.timeout(10_000) });
+    if (response.status === 404) return [];
     check(response.status === 200, "Unavailable");
     data = await readJson(response) as SetupFile;
   } catch (error) { throw error instanceof SignerError ? error : new SignerError("Unavailable"); }

@@ -1,12 +1,18 @@
 import type { Checkpoint, ProtectionMonitor } from "../channel";
 import { HostedSigner } from "../client";
 import { WalletError, type FundingWallet } from "../funding-wallet";
-import { JoyIdWallet, takeJoyIdReturn } from "../joyid";
-import { NativeWallet } from "../native-wallet";
+import { takeJoyIdReturn } from "../joyid";
 import { check, SignerError } from "../profile";
 import { Settlement } from "../settlement";
 import { loadSetup, type SetupConfig, type WalletId } from "./config";
-import { afterSigning, parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
+import { parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
+
+export interface WalletAccount {
+  provider: WalletId;
+  address: string;
+  wallet?: FundingWallet;
+  disconnect(): void;
+}
 
 const approvalWindow = 10 * 60_000;
 
@@ -18,7 +24,7 @@ function fault(error: unknown): SetupFault {
  * Approval tickets and protection checks do not survive navigation. */
 export class ChannelSetup {
   #client?: HostedSigner;
-  #wallet?: FundingWallet;
+  #account?: WalletAccount;
   #config?: SetupConfig;
   #choices: SetupConfig[] = [];
   #ticket?: string;
@@ -41,10 +47,18 @@ export class ChannelSetup {
     return () => { this.#listeners.delete(listener); };
   };
 
+  get #wallet() {
+    const account = this.#account;
+    if (account && this.#config?.provider === account.provider && this.#config.address === account.address &&
+        account.wallet?.address === account.address) return account.wallet;
+  }
+
   #publish(change: Partial<Progress>) {
     const client = this.#client;
     this.#state = {
       ...this.#state, ...change, connected: !!this.#wallet, phase: client?.status.phase,
+      account: this.#account && { provider: this.#account.provider, address: this.#account.address,
+        supportsFunding: !!this.#account.wallet },
       expiry: client?.status.expires, point: client?.channel.checkpoint, intent: client?.channel.intent,
       attempted: client?.channel.openingAttempted,
       payment: client?.channel.payment, balances: client?.channel.balances,
@@ -65,17 +79,27 @@ export class ChannelSetup {
     this.#publish({ approval: undefined, checked: false, readyUntil: undefined });
   }
 
-  choose(view: Progress, provider: WalletId) {
-    if (view !== this.#state || !permitted(view, "connect", Date.now())) return;
-    const choice = this.#choices.find(config => config.provider === provider);
-    if (choice) this.#select(choice);
+  setAccount = (account?: WalletAccount) => {
+    if (this.#account === account) return;
+    this.#ticket = undefined;
+    this.#account?.wallet?.invalidate();
+    this.#account = account;
+    const matching = this.#approvedAccount();
+    if (this.#config && matching && !this.#state.busy) this.#select(matching);
+    else this.#publish({ approval: undefined, estimate: undefined });
+  };
+
+  #approvedAccount() {
+    const account = this.#account;
+    return account && this.#choices.find(c => c.provider === account.provider && c.address === account.address);
   }
 
   #select(config: SetupConfig) {
     this.#config = config;
     const { profile, address, preview, mintNode, provider } = config;
     this.#publish({ config: { profile, address, preview, mintNode, provider },
-      choices: this.#choices.map(c => c.provider), estimate: undefined, fault: undefined });
+      choices: this.#choices.map(c => c.provider), estimate: undefined, approval: undefined,
+      fault: this.#state.fault === "ProviderDisconnected" ? undefined : this.#state.fault });
   }
 
   #bindDevice(client: HostedSigner) {
@@ -86,10 +110,9 @@ export class ChannelSetup {
   }
 
   #disconnect() {
-    const wallet = this.#wallet;
-    this.#wallet = undefined;
-    this.#publish({});
-    void wallet?.disconnect().catch(() => {});
+    const account = this.#account;
+    this.setAccount();
+    account?.disconnect();
   }
 
   async payment<T>(view: Progress, run: (service: Settlement) => Promise<T>) {
@@ -111,7 +134,7 @@ export class ChannelSetup {
     return JSON.stringify(approval);
   }
 
-  async run(view: Progress, action: Action, amount = "") {
+  async run(view: Progress, action: Exclude<Action, "connect">, amount = "") {
     if (this.#state !== view || !permitted(view, action, Date.now())) return;
     const generation = this.#generation;
     const ticket = this.#ticket;
@@ -133,13 +156,17 @@ export class ChannelSetup {
   async #load() {
     if (this.#client) await this.#client.close();
     this.#client = undefined;
-    this.#disconnect();
     this.#config = undefined;
+    this.#choices = [];
     this.#state = { busy: "load", connected: false };
     this.#choices = await loadSetup();
     const existing = await HostedSigner.existing(this.#choices.map(c => c.profile));
+    if (!this.#choices.length) {
+      check(!this.returning, "SignerConflict");
+      return this.#publish({ unconfigured: true });
+    }
     if (existing) this.#bindDevice(existing);
-    this.#select(this.#choices[0]);
+    this.#select(this.#approvedAccount() ?? this.#choices[0]);
     if (this.#returnError) {
       this.#publish({ fault: this.#returnError });
       this.#returnError = undefined;
@@ -175,25 +202,10 @@ export class ChannelSetup {
     }
   }
 
-  async #advance(action: Action, view: Progress, ticket?: string, amount?: string) {
+  async #advance(action: Exclude<Action, "connect">, view: Progress, ticket?: string, amount?: string) {
     if (action === "load") return this.#load();
     const config = this.#config;
     check(config);
-    if (action === "connect") {
-      const wallet = config.provider === "joyid" ? await JoyIdWallet.connect() : await NativeWallet.connect(config.provider);
-      if (wallet.address !== config.address) {
-        await wallet.disconnect();
-        this.#publish({ fault: "WalletMismatch" });
-        return;
-      }
-      wallet.onReplaced(() => {
-        if (this.#wallet !== wallet) return;
-        this.#disconnect();
-        if (!afterSigning(this.#state.point)) this.#publish({ fault: "ProviderDisconnected" });
-      });
-      this.#wallet = wallet;
-      return;
-    }
     if (action === "disconnect") return this.#disconnect();
     if (action === "create") {
       check(!this.#client && this.#wallet && this.#wallet.address === config.address);
@@ -282,6 +294,7 @@ export class ChannelSetup {
       check(point.problem?.reason !== "ChainConflict", "ChainConflict");
       try {
         const lane = await client.reviewOpening(point.binding.channel_id);
+        check(this.#wallet === wallet, "SignerConflict");
         this.#ticket = lane.ticket;
         this.#publish({ approval: lane.signed ? "replay" :
           lane.transition === "CompleteReceivedCommitment" ? "exit" : "peer" });
@@ -296,6 +309,7 @@ export class ChannelSetup {
     }
     check(point.stage === "AwaitingWalletSignature", "SignerConflict");
     const approval = await wallet.review(channel, point);
+    check(this.#wallet === wallet, "SignerConflict");
     this.#ticket = approval.ticket;
     this.#publish({ approval: "wallet" });
   }

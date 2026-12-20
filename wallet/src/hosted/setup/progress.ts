@@ -8,7 +8,9 @@ export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" 
 
 export interface Progress {
   config?: Omit<SetupConfig, "monitor">;
+  unconfigured?: boolean;
   choices?: WalletId[];
+  account?: { provider: WalletId; address: string; supportsFunding: boolean };
   phase?: Phase;
   connected: boolean;
   expiry?: number | null;

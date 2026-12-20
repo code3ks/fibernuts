@@ -5,7 +5,8 @@ import type { HostedUI } from "../../App";
 import { AmountInput, Button, Notice } from "../../components/Primitives";
 import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
 import { mountWallet } from "../../mount";
-import { supportsSetup, walletNames } from "./config";
+import { supportsSetup } from "./config";
+import { ConnectWallet, WalletProvider } from "./ConnectWallet";
 import { ChannelSetup } from "./controller";
 import { FundingDetails } from "./FundingDetails";
 import { Payments } from "./Payments";
@@ -22,13 +23,15 @@ function useProgress() {
 
 function Entry({ onOpen }: { onOpen: () => void }) {
   const view = useProgress();
-  return (
+  const online = useAvailability(view);
+  return (<>
+    <ConnectWallet view={view} online={online} />
     <button className="channel-entry" type="button" onClick={onOpen}>
       <Waypoints size={22} aria-hidden="true" />
       <span><strong>{view.point ? "View Fiber channel" : "Fiber channel setup"}</strong>
         <small>Start or resume on testnet with your own RUSD and CKB</small></span>
       <ChevronRight size={18} aria-hidden="true" />
-    </button>
+    </button></>
   );
 }
 
@@ -82,7 +85,6 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const compatible = supportsSetup(PUBLIC_RUSD_MINT, context);
   const now = Date.now();
   const action = nextAction(view, now);
-  const choices = action === "connect" && view.choices && view.choices.length > 1 ? view.choices : undefined;
   const done = online && ready(view, now);
   const [title, detail] = guidance(view, action, done);
   const busy = view.busy;
@@ -100,14 +102,14 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
 
   useEffect(() => {
-    if (compatible && online && !view.config && !busy && !view.fault) void setup.run(view, "load");
+    if (compatible && online && !view.config && !view.unconfigured && !busy && !view.fault) void setup.run(view, "load");
   }, [compatible, online, view, busy]);
 
   useEffect(() => {
     if (!busy) heading.current?.focus();
   }, [title, busy]);
 
-  const button = (command: Action, primary = false) => (
+  const button = (command: Exclude<Action, "connect">, primary = false) => (
     <Button key={command} variant={primary ? "primary" : "secondary"} busy={busy === command}
       disabled={!permitted(view, command, now) || (!online && command !== "disconnect") ||
         (!canStart && !["load", "disconnect", "edit"].includes(command))}
@@ -130,7 +132,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         <p>{detail}</p>
       </header>
       {!online ? <Notice tone="recoverable" title="You’re offline">Reconnect here to check your saved setup.</Notice>
-        : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
+        : !canStart && !view.unconfigured && <Notice tone="pending" title="Waiting for the RUSD mint">
           Return to the wallet and check the mint connection before starting a new channel.
         </Notice>}
       {issue && (!activePayment || view.fault || action === "register") &&
@@ -141,19 +143,11 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         <Notice tone="recoverable" title="Channel payments paused">
           Ask the operator to restore the original RUSD mint node in the private profile. Keep your browser data.
         </Notice>}
-      {choices && <>
-        <fieldset className="funding-wallets" disabled={!!busy || !online}>
-          <legend className="eyebrow">Funding wallet</legend>
-          {choices.map(id => (
-            <label key={id}>
-              <input type="radio" name="funding-wallet" value={id} checked={view.config?.provider === id}
-                onChange={() => setup.choose(view, id)} />
-              <strong>{walletNames[id]}</strong>
-              <span>{id === "joyid" ? "Passkey" : "CKB extension"}</span>
-            </label>
-          ))}
-        </fieldset>
-        {button("connect", true)}
+      {(action === "connect" || view.unconfigured) && <>
+        {view.account && !view.account.supportsFunding
+          ? <Notice tone="recoverable" title="Use your JoyID main key">This passkey can connect, but channel funding requires the approved main key.</Notice>
+          : view.account && !view.unconfigured && <Notice tone="failed" title="Check your wallet">{problems.WalletMismatch}</Notice>}
+        <ConnectWallet view={view} online={online} />
       </>}
       {payments && view.config?.mintNode && !keyChanged &&
         <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
@@ -162,7 +156,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {pending ? <details className="channel-receipt">
         <summary>View funding details{view.intent && " · " + exact(view.intent.amount) + " RUSD"}</summary>
         <FundingDetails view={view} />
-      </details> : <FundingDetails view={view} />}
+      </details> : (action !== "connect" || view.phase || view.choices?.length === 1) && <FundingDetails view={view} />}
       {view.config && <div className="channel-trust">
         <p><strong>You supply the RUSD and CKB.</strong> Your ecash balance stays separate.
           The mint controls redemption. An online LSP proves neither liquidity nor solvency.</p>
@@ -175,9 +169,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       <div className="channel-actions">
         {action === "register" && view.enrollment &&
           <Button variant="secondary" icon={Download} onClick={downloadEnrollment} disabled={!!busy}>Download public enrollment</Button>}
+        {view.unconfigured && <Button variant="secondary" onClick={onDone}>Return to wallet</Button>}
         {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {!choices && (!activePayment || action === "register" || action === "load" || canObserve) &&
-          button(action, !done && !activePayment)}
+        {action !== "connect" && (!activePayment || action === "register" || action === "load" || canObserve) &&
+          button(action, !done && !view.unconfigured && !activePayment)}
         {action === "propose" && button("edit")}
         {action === "wallet" && view.config?.provider === "joyid" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}
@@ -193,4 +188,4 @@ mountWallet({
   get returning() { return setup.returning; },
   get busy() { return !!setup.snapshot.busy || !!setup.snapshot.paying; },
   leave: () => setup.leave(),
-});
+}, ({ children }) => <WalletProvider onAccount={setup.setAccount}>{children}</WalletProvider>);

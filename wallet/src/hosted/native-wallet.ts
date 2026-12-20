@@ -62,6 +62,11 @@ export class NativeWallet extends FundingWallet {
       try { await signer.provider.connect(); }
       catch { throw new WalletError("ProviderDisconnected"); }
     }
+    return this.fromSigner(signer);
+  }
+
+  static async fromSigner(signer: ccc.Rei.ReiSigner | ccc.UtxoGlobal.SignerCkb) {
+    returnPage();
     const { address, wallet } = await readAccount(signer);
     return new NativeWallet({
       signer, address, wallet, witnessSize: 65,

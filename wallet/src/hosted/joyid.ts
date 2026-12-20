@@ -15,6 +15,13 @@ function redirectState(point: Checkpoint, continuation: string, address: string,
     point.binding!.channel_id, point.binding!.funding_tx_hash, continuation, address, challenge]));
 }
 
+class JoyIdSigner extends ccc.JoyId.CkbSigner {
+  override async connect() {
+    try { await super.connect(); }
+    catch { throw new Error("Allow pop-ups and approve the connection in JoyID testnet."); }
+  }
+}
+
 export class JoyIdWallet extends FundingWallet {
   static readonly dependencies = joyIdDependencies;
 
@@ -39,12 +46,21 @@ export class JoyIdWallet extends FundingWallet {
     });
   }
 
+  static signer() {
+    // Never restore an unverified account from CCC's default localStorage repo.
+    return new JoyIdSigner(testnet, "FiberNuts", location.origin + "/icon-192.png", JOYID,
+      undefined, { async get() { return undefined; }, async set() {} });
+  }
+
   static async connect() {
     returnPage();
-    // Never restore an unverified account from CCC's default localStorage repo.
-    const signer = new ccc.JoyId.CkbSigner(testnet, "FiberNuts", location.origin + "/icon-192.png", JOYID,
-      undefined, { async get() { return undefined; }, async set() {} });
+    const signer = this.signer();
     try { await signer.connect(); } catch { throw new WalletError("ProviderDisconnected"); }
+    return this.fromSigner(signer);
+  }
+
+  static async fromSigner(signer: ccc.JoyId.CkbSigner) {
+    returnPage();
     const identity = JSON.parse(await signer.getIdentity());
     check(identity.keyType === "main_key");
     const wallet = new JoyIdWallet(signer, await account("0x" + identity.publicKey));

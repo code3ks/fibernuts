@@ -16,9 +16,8 @@ function provider(view: Progress) {
   return view.config ? walletNames[view.config.provider] : "your wallet";
 }
 
-export function actionLabel(action: Action, view: Progress) {
+export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
-    case "connect": return "Connect " + provider(view);
     case "wallet": return "Sign with " + provider(view);
     case "disconnect": return "Disconnect " + provider(view);
     default: return labels[action];
@@ -60,6 +59,8 @@ export function problemMessage(issue: Problem, view: Progress) {
 
 export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
   const stage = view.point?.stage;
+  if (view.unconfigured) return ["Channel funding needs approval",
+    "You can connect here. To fund a channel, share only your public CKB testnet address with the operator. Retry setup once your profile is ready."];
   if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
     return [stage === "Closing" ? "Waiting for settlement" : "Channel closed",
       "Check your saved transfer separately from the channel payout. Keep this browser data."];
@@ -86,7 +87,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     case "load": return view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
       : ["Checking setup", "Checking the private profile and looking for a saved device signer."];
     case "connect": return ["Connect your wallet", (view.choices?.length ?? 0) > 1
-      ? "Choose a wallet for your RUSD and CKB on testnet. Connecting does not move funds."
+      ? "Choose your approved testnet account from " + view.choices!.map(id => walletNames[id]).join(", ") + ". Connecting does not move funds."
       : "Use the approved " + provider(view) + " testnet account. Connecting does not move funds."];
     case "create": return ["Keep this device", "Create a channel signer in this browser. Your funding wallet alone cannot restore it. Clearing browser data can make funds inaccessible."];
     case "register": return view.enrollment

@@ -103,11 +103,15 @@ export class FundingWallet {
     });
   }
 
-  async disconnect() {
+  invalidate() {
     this.#closed = true;
     this.#review = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
+  }
+
+  async disconnect() {
+    this.invalidate();
     await this.#connection.signer.disconnect();
   }
 
