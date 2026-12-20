@@ -58,7 +58,11 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
 };
 
 export function problemMessage(issue: Problem, view: Progress) {
-  if (issue === "Unavailable" && view.point?.stage === "ProposalVerified") {
+  const opening = view.point?.stage === "ProposalVerified" || view.point?.stage === "AwaitingWalletSignature";
+  if (issue === "RecoveryRequired" && opening) {
+    return "Fiber hasn’t confirmed this opening yet. Continue to recheck the same proposal. Keep this browser data.";
+  }
+  if (issue === "Unavailable" && opening) {
     if (view.unavailableService === "chain") {
       return "The CKB testnet check was interrupted. Continue again to recheck the inputs for this proposal.";
     }
@@ -84,8 +88,10 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
   if (terminal(view.point) && !view.another && action !== "register") {
     if (stage === "Closed") return ["Channel closed", "The signer confirmed the closing payout. Your ecash balance is separate."];
     switch (view.point?.problem?.reason) {
-      case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your funding wallet."];
-      case "OpeningRejected": return ["Funding stopped", "Fiber cancelled this proposal before wallet approval. Start another setup to check your funds and get a fresh proposal."];
+      case "FundingAborted": return ["Funding stopped", stage === "FundingSubmitted"
+        ? "A different confirmed transaction spent a funding input. Check your funding wallet."
+        : "This channel did not open. Start another setup to check the funds available in your wallet."];
+      case "OpeningRejected": return ["Funding stopped", "Fiber cancelled this proposal before funding was sent. Start another setup to check your funds and get a fresh proposal."];
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
   }
@@ -119,12 +125,19 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     case "renew": return ["Opening approval expired", "Renew your approval for the same amount and proposal. This does not extend Fiber’s own deadline."];
     case "sync": return ["Confirm the saved approval", "The LSP has not confirmed the new deadline. Retry with the same expiry."];
     case "review": return ["Review channel funding", "Continue to sign both channel commitments in this browser. Confirm funding in your wallet within 5 minutes of the proposal."];
-    case "wallet": return ["Approve in " + provider(view), "Your wallet signs the transaction below. Fiber will broadcast it and lock the displayed RUSD and CKB in your channel."];
+    case "wallet": {
+      const deadline = view.fundingCheckAt
+        ? "Fiber can cancel this proposal around " + new Date(view.fundingCheckAt).toLocaleTimeString() + "."
+        : "Fiber can cancel the proposal after 5 minutes.";
+      return ["Approve in " + provider(view), deadline + " Your wallet signs the transaction. Fiber broadcasts it to lock the displayed RUSD and CKB in your channel."];
+    }
     case "retryReturn": return ["Check the wallet reply", "Keep this tab open while we verify the JoyID response against the saved proposal."];
     case "submit": return ["Funding signed", "Send the saved transaction to Fiber for broadcast. This can lock your RUSD and CKB. Only submit if the amounts match."];
     case "check":
       switch (stage) {
-        case "FundingDispatchRecorded": return ["Signed funding saved", "Check whether Fiber received the transaction. Keep this browser and avoid signing a replacement."];
+        case "FundingDispatchRecorded": return ["Signed funding saved", view.stopped
+          ? "Fiber cancelled the opening, but this browser can’t rule out an earlier submission. Keep the saved transaction and check its status here. Avoid signing a replacement."
+          : "Check whether Fiber received the transaction. Keep this browser and avoid signing a replacement."];
         case "FundingSubmitted": return ["Waiting for confirmations", "Funding was submitted. Check again for confirmation on CKB testnet."];
         case "ChannelPending": return ["Waiting for the peer", "Funding is confirmed. The peer, signer and protection must all be available before the channel is ready."];
         case "Closing": return ["Waiting for settlement", "A close is in progress. Keep monitoring until your wallet payout is confirmed."];

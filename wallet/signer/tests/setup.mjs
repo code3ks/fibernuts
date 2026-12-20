@@ -198,7 +198,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
   };
 
   await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose,
-    abortOpening, watchCount }) => {
+    abortOpening, nearDeadline, watchCount }) => {
     // A second saved signer with no channel. It must never receive the first
     // account's JoyID reply, funding transaction or unfinished payment.
     let alternate;
@@ -305,6 +305,28 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
         expect(counts()).toMatchObject({ opens: 2, signatures: 2, submissions: 0 });
         expect(watchCount()).toBe(2);
         expect(provider.prompts).toBe(0);
+        // The peer cancels between the two buttons. A stale ticket must
+        // stop before bringing up the funding wallet, including after reload.
+        abortOpening();
+        await press(page, sign);
+        await title(page, "Funding stopped");
+        expect(provider.prompts).toBe(0);
+        await restart();
+        await page.reload();
+        await install();
+        await reopen();
+        await retry();
+        expect(counts()).toMatchObject({ opens: 3, signatures: 2, submissions: 0 });
+        // Both commitments reached Fiber, but the second reply was lost
+        // before this browser could advance to wallet approval.
+        await page.evaluate(() => { window.skipBeforeLoss = 1; window.losePayment = "submit_channel_signature"; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        abortOpening();
+        await press(page, "Continue to wallet");
+        await title(page, "Funding stopped");
+        expect(counts()).toMatchObject({ opens: 3, signatures: 4, submissions: 0 });
+        expect(provider.prompts).toBe(0);
         return;
       }
       await page.evaluate(() => { window.losePayment = "create_watch_channel"; });
@@ -338,10 +360,32 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       await title(page, "Approve in " + name);
       expect(counts()).toMatchObject({ opens: 4, signatures: 2, submissions: 0 });
       expect(watchCount()).toBe(2);
+      // A saved signature that never left the signer can be retired only
+      // after the peer's exact abort and fresh chain and gateway checks.
+      await press(page, sign);
+      await expect(page.getByText(/Independent protection is unavailable/)).toBeVisible();
+      expect(provider.prompts).toBe(1);
+      abortOpening();
+      await page.route("**/v1/tenant", route => route.fulfill({ status: 401 }), { times: 1 });
+      await press(page, "Check status");
+      await press(page, "Reconnect channel");
+      await retry();
+      expect(counts()).toMatchObject({ opens: 5, signatures: 2, submissions: 0 });
+      expect(provider.prompts).toBe(1);
       return;
     }
+    if (method === "deadline") nearDeadline();
     await press(page, "Continue to wallet");
     await title(page, "Approve in " + name);
+    if (method === "deadline") {
+      await expect(page.getByText(/Fiber can cancel this proposal around/)).toBeVisible();
+      abortOpening();
+      await title(page, "Funding stopped");
+      await expect(btn(page, "Start another setup")).toBeEnabled();
+      expect(provider.prompts).toBe(0);
+      expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
+      return;
+    }
     if (provider.id) {
       await expect(btn(page, "Sign in the same tab")).toHaveCount(0);
       await page.evaluate(() => window.replaceWallet("accountsChanged"));
@@ -365,15 +409,23 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       await chooseWallet(page);
       await press(page, "Continue to wallet");
     }
-    if (method === "redirect") {
+    if (method === "redirect" || method === "late") {
       await saveOther();
       await press(page, "Sign in the same tab");
       await title(page, "Check the wallet reply");
       expect(page.url()).toBe(baseURL + "/hosted.html");
       await install("submit_signed_funding_tx");
+      if (method === "late") abortOpening();
       await press(page, "Check JoyID return again");
-      await title(page, "Funding signed");
-      await press(page, "Submit saved funding to Fiber");
+      if (method === "late") {
+        await title(page, "Funding stopped");
+        await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
+        await expect(btn(page, "Check JoyID return again")).toHaveCount(0);
+        expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
+        return;
+      }
+      await title(page, "Signed funding saved");
+      await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
     } else {
       await press(page, sign);
     }

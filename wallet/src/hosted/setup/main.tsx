@@ -96,7 +96,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const issue = view.fault ?? (problem?.status === "Recoverable" && problem.reason !== "UnknownOutcome" ? problem.reason : null);
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
   const choosing = action === "connect" || action === "signIn" || action === "load";
-  const rejected = action === "another" && problem?.reason === "OpeningRejected";
+  const rejected = action === "another" && (problem?.reason === "OpeningRejected" ||
+    (problem?.reason === "FundingAborted" && view.point?.stage === "FundingDispatchRecorded"));
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
   const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault;
@@ -118,6 +119,15 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   useEffect(() => {
     if (!busy && view.point?.stage !== "ChannelPending") heading.current?.focus({ preventScroll: true });
   }, [title, busy, view.point?.stage]);
+
+  useEffect(() => {
+    if (!online || !compatible || busy || view.fault || !view.fundingCheckAt ||
+        (action !== "review" && action !== "wallet")) return;
+    // Recheck once. The timer cannot cancel an opening, sign or submit.
+    const timer = window.setTimeout(() => void setup.run(view, "check"),
+      Math.max(0, view.fundingCheckAt - Date.now() + 1500));
+    return () => clearTimeout(timer);
+  }, [view, online, compatible, action, busy]);
 
   useEffect(() => {
     if (!online || !compatible || busy || view.paying || view.fault || action !== "check" || activePayment ||

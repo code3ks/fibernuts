@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
 import { fiberRpc } from "./tenant-gateway.mjs";
 import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-registry.mjs";
 
@@ -341,8 +342,10 @@ function syntheticRequest(node, lock, script) {
   };
 }
 
-test("opening status binds both inventories and queues, and reports a watch-only abort only before dispatch", async t => {
+test("opening status distinguishes watch-only and commitment aborts and seals only undispatched funding", async t => {
   const channel_id = "0x" + hash(), request_id = "0x" + hash();
+  const tx = { version: "0x0", cell_deps: [], header_deps: [], inputs: [], outputs: [], outputs_data: [], witnesses: [] };
+  const funding_tx_hash = JsonRpcTransformers.transactionTo(tx).hash();
   const ctx = { local_amount: "0xf4240", remote_amount: "0x0", remote_funding_key: "02" + hash(),
     remote_settlement_key: "03" + hash() };
   const signing = { channel_id, status: { type: "SignatureRequired", transition: "CompleteReceivedCommitment",
@@ -350,9 +353,9 @@ test("opening status binds both inventories and queues, and reports a watch-only
     settlement: { local_amount: ctx.local_amount, remote_amount: ctx.remote_amount, tlcs: [] } } };
   const tower = { channel_id, status: { type: "NoSignatureRequired" } };
   let all = [], pending = [];
-  const { reserve, message, send, token, approval, calls, restart } = fixture(t, (method, params) => {
+  const { path, reserve, message, send, token, approval, calls, restart } = fixture(t, (method, params) => {
     if (method === "list_channels") return { channels: params.only_pending ? pending : all };
-    if (method === "open_channel_with_external_funding") return { channel_id, opening_context: ctx, unsigned_funding_tx: {} };
+    if (method === "open_channel_with_external_funding") return { channel_id, opening_context: ctx, unsigned_funding_tx: tx };
     if (method === "create_watch_channel") return null;
     if (method === "get_channel_signing_status") return signing;
     if (method === "get_watchtower_signing_status") return tower;
@@ -381,12 +384,16 @@ test("opening status binds both inventories and queues, and reports a watch-only
   await assert.rejects(status({ tenant: approval.tenant }), denied(403));
   assert.equal(calls.length, before);
   const stopped = { channel_id, pubkey: approval.node, is_public: false, is_acceptor: false, is_one_way: false,
+    tlc_expiry_delta: "0x0", tlc_fee_proportional_millionths: "0x0",
     state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" }, channel_features: "0x1", enabled: false,
     local_balance: ctx.local_amount, remote_balance: "0x0", pending_tlcs: [], offered_tlc_balance: "0x0",
     received_tlc_balance: "0x0", channel_outpoint: null, funding_udt_type_script: null,
     shutdown_transaction_hash: null, latest_commitment_transaction_hash: null };
   pending = [stopped];
   assert.equal((await status()).unsubmitted, undefined);
+  const confirm = async overrides => JSON.parse((await dispatch("confirm_unfunded_opening",
+    { operation, channel_id, funding_tx_hash, ...overrides })).result);
+  assert.equal(await confirm(), null);
   const keys = request.external_channel_signer.base_public_keys;
   const watch = { operation, request: { channel_id, channel_features: "0x1",
     funding_udt_type_script: script, local_funding_pubkey: keys.funding_pubkey, local_settlement_key_pubkey: keys.tlc_base_key,
@@ -409,6 +416,47 @@ test("opening status binds both inventories and queues, and reports a watch-only
   all = [];
   pending = [stopped];
   assert.equal((await status()).unsubmitted, undefined);
+  for (const wrong of [{ operation: hash() }, { channel_id: "0x" + hash() }, { funding_tx_hash: "0x" + hash() }]) {
+    await assert.rejects(confirm(wrong), denied(409));
+  }
+  all = [stopped];
+  assert.equal(await confirm(), null);
+  all = pending = [];
+  assert.equal(await confirm(), null);
+  for (const mismatch of [{ pending_tlcs: [{}] }, { pubkey: "02" + hash() }, { tlc_expiry_delta: "0x1" },
+    { latest_commitment_transaction_hash: "0x" + hash() }]) {
+    pending = [{ ...stopped, ...mismatch }];
+    await assert.rejects(confirm(), denied(409));
+  }
+  pending = [stopped];
+  const other = new DatabaseSync(path);
+  try {
+    other.prepare("INSERT INTO actions VALUES(?,?,?)").run(operation, "submit_channel_signatureSendCommitmentSigned", hash());
+    // A lost funding reply still leaves the pre-dispatch row. A receipt
+    // without that row is also insufficient evidence of non-submission.
+    for (const table of ["actions", "receipts"]) {
+      other.prepare(`INSERT INTO ${table} VALUES(?,?,?)`).run(operation, "submit_signed_funding_tx", funding_tx_hash);
+      try {
+        assert.equal(await confirm(), null);
+      } finally {
+        other.prepare(`DELETE FROM ${table} WHERE operation=? AND kind='submit_signed_funding_tx'`).run(operation);
+      }
+    }
+  } finally { other.close(); }
+  const expected = { all: { channels: [] }, pending: { channels: pending },
+    stopped: { operation, binding: { channel_id, funding_tx_hash } } };
+  assert.deepEqual(await confirm(), expected);
+  restart();
+  assert.deepEqual(await confirm(), expected);
+  all = lists.all.channels;
+  await assert.rejects(status(), denied(409));
+  all = [];
+  await assert.rejects(dispatch("open_channel_with_external_funding", { intent, request, supersedes: null }), denied(409));
+  await assert.rejects(dispatch("create_watch_channel", watch), denied(409));
+  await assert.rejects(dispatch("renew_opening", { operation, channel_id, expires: intent.expires }), denied(409));
+  await assert.rejects(dispatch("submit_signed_funding_tx", { operation, funding_tx_hash,
+    request: { channel_id, signed_funding_tx: { ...tx, witnesses: ["0x1234"] } } }), denied(409));
+  assert.equal(calls.filter(m => m === "submit_signed_funding_tx").length, 0);
 });
 
 test("an expired opening can read a cached proposal but needs fresh approval for any dispatch", async t => {

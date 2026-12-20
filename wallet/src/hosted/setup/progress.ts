@@ -31,6 +31,8 @@ export interface Progress {
   approval?: "wallet";
   checked?: boolean;
   pendingReturn?: boolean;
+  fundingCheckAt?: number;
+  stopped?: boolean;
   readyUntil?: number;
   busy?: Action;
   paying?: boolean;
