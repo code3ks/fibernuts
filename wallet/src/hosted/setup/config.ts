@@ -4,10 +4,8 @@ import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
 import { matches, script } from "../chain";
 import type { ProtectionMonitor } from "../channel";
 import { testnet } from "../funding-transaction";
-import { bindProfile, check, randomId, RUSD, SignerError, type HostedProfile } from "../profile";
+import { bindProfile, check, randomId, RUSD, type HostedProfile } from "../profile";
 import { readJson } from "../transport";
-import { provider, publicProfile } from "../provider";
-import { Vault } from "../vault";
 
 export function supportsSetup(mint: string, context: SettlementContext) {
   const network = context.network;
@@ -100,14 +98,4 @@ export async function walletOptions(data: SetupFile): Promise<SetupConfig[]> {
   }
   check(result.length);
   return result;
-}
-
-export async function loadSetup(connected?: HostedProfile["wallet"]) {
-  check(window.isSecureContext && window.top === window && !location.search && !location.hash);
-  try {
-    const saved = await Vault.savedWallet();
-    const lock = saved ?? connected;
-    if (!lock) return [];
-    return await walletOptions({ profile: publicProfile(lock), mintNode: provider.mintNode, preview: false });
-  } catch (error) { throw error instanceof SignerError ? error : new SignerError("SignerConflict"); }
 }

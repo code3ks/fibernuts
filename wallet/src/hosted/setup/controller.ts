@@ -4,10 +4,11 @@ import { HostedSigner } from "../client";
 import { WalletError, type FundingWallet } from "../funding-wallet";
 import { takeJoyIdReturn } from "../joyid";
 import { routeLiquidity } from "../liquidity";
-import { closeDeps, payoutDeps } from "../provider";
+import { closeDeps, payoutDeps, provider, publicProfile } from "../provider";
 import { check, SignerError } from "../profile";
 import { Settlement } from "../settlement";
-import { loadSetup, type SetupConfig, type WalletId } from "./config";
+import { Vault } from "../vault";
+import { walletOptions, type SetupConfig, type WalletId } from "./config";
 import { parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
 
 export interface WalletAccount {
@@ -176,7 +177,11 @@ export class ChannelSetup {
     this.#choices = [];
     this.#state = { busy: "load", connected: false };
     this.#challenge = undefined;
-    this.#choices = await loadSetup(this.#account?.wallet?.lock);
+    check(window.isSecureContext && window.top === window && !location.search && !location.hash);
+    try {
+      const lock = await Vault.savedWallet() ?? this.#account?.wallet?.lock;
+      if (lock) this.#choices = await walletOptions({ profile: publicProfile(lock), mintNode: provider.mintNode, preview: false });
+    } catch (error) { throw error instanceof SignerError ? error : new SignerError("SignerConflict"); }
     const existing = await HostedSigner.existing(this.#choices.map(c => c.profile));
     if (!this.#choices.length) {
       check(!this.returning, "SignerConflict");
