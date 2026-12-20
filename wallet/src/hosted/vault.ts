@@ -10,6 +10,7 @@ interface Cursor {
 interface Device {
   id: string;
   context: string;
+  wallet?: HostedProfile["wallet"];
   seal: CryptoKey;
   signer: CryptoKey;
   publicKey: string;
@@ -111,14 +112,34 @@ async function newDevice(context: string): Promise<Device> {
 export class Vault {
   private constructor(
     readonly device: Device, private readonly node: string, private readonly db: IDBDatabase,
-    private readonly release: () => void, private current?: Stored,
+    private readonly release: () => void, private current?: Stored, private staged = false,
   ) {}
+
+  // This hint can select a wallet lock only. Rebuild the complete profile
+  // from local pins and verify its context before opening the sealed record.
+  static async savedWallet() {
+    const db = await database();
+    try {
+      const records = await new Promise<Stored[]>((resolve, reject) => {
+        const request = db.transaction("profiles").objectStore("profiles").getAll(undefined, 2);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(new SignerError("StorageFailure"));
+      });
+      if (!records.length) return null;
+      check(records.length === 1 && records[0]?.device?.wallet, "SignerConflict");
+      return records[0].device.wallet;
+    } finally { db.close(); }
+  }
 
   // The private wallet has one approved device. A changed profile or an
   // ambiguous store must never send a returning user through new enrollment.
   static async profileId(profile: HostedProfile): Promise<string | null> {
+    return (await this.matchProfile([profile]))?.id ?? null;
+  }
+
+  static async matchProfile(profiles: HostedProfile[]) {
     check(window.isSecureContext && navigator.locks && window.indexedDB && crypto.subtle, "StorageFailure");
-    const context = await sha256(JSON.stringify(profile));
+    const contexts = await Promise.all(profiles.map(p => sha256(JSON.stringify(p))));
     const db = await database();
     try {
       const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
@@ -127,14 +148,15 @@ export class Vault {
         request.onerror = () => reject(new SignerError("StorageFailure"));
       });
       if (!keys.length) return null;
-      check(keys.length === 1 && keys[0] === context, "SignerConflict");
+      const context = keys[0];
+      check(keys.length === 1 && typeof context === "string" && contexts.includes(context), "SignerConflict");
       const stored = await access(db, context);
       check(stored && digest(stored.device?.id), "SignerConflict");
-      return stored.device.id;
+      return { id: stored.device.id, profile: profiles[contexts.indexOf(context)] };
     } finally { db.close(); }
   }
 
-  static async open(profile: HostedProfile, existing?: string) {
+  static async open(profile: HostedProfile, existing?: string, stage = false) {
     let release: (() => void) | undefined;
     let db: IDBDatabase | undefined;
     try {
@@ -150,8 +172,9 @@ export class Vault {
       } else {
         check(current === undefined, "SignerConflict");
       }
-      const device = current?.device ?? await newDevice(context);
-      const vault = new Vault(device, profile.node, db, release, current);
+      check(!stage || !current, "SignerConflict");
+      const device = current?.device ?? { ...await newDevice(context), wallet: profile.wallet };
+      const vault = new Vault(device, profile.node, db, release, current, stage);
       const identity = current
         ? await vault.step<PublicIdentity>({ type: "inspect" })
         : await vault.step<PublicIdentity>({ type: "create" }, { head: null, pending: null, checkedAt: null });
@@ -170,6 +193,15 @@ export class Vault {
     this.release();
   }
 
+  get provisional() { return this.staged; }
+
+  async persist() {
+    if (!this.staged) return;
+    check(this.current?.revision === 1, "SignerConflict");
+    await access(this.db, this.device.context, { next: this.current });
+    this.staged = false;
+  }
+
   get cursor(): Cursor {
     const { head, pending, checkedAt } = this.current!;
     return { head, pending, checkedAt };
@@ -183,7 +215,7 @@ export class Vault {
     let result: Awaited<ReturnType<typeof transition>> | undefined;
     try {
       if (old) {
-        const latest = await access(this.db, device.context);
+        const latest = this.staged ? old : await access(this.db, device.context);
         check(latest && latest.tag === old.tag && latest.revision === old.revision &&
           latest.device?.id === device.id && latest.device.context === device.context &&
           latest.device.publicKey === device.publicKey && latest.iv instanceof Uint8Array && latest.iv.length === 12 &&
@@ -212,10 +244,11 @@ export class Vault {
           nextState.fill(0);
         }
         const next: Stored = { ...header, device, iv, ciphertext };
-        await access(this.db, device.context, { previous: old, next });
+        if (this.staged) check(!old && command.type === "create", "SignerConflict");
+        else await access(this.db, device.context, { previous: old, next });
         this.current = next;
       } else {
-        check(["inspect", "access", "channels"].includes(command.type), "SignerConflict");
+        check(["inspect", "access", "channels", "prove_device"].includes(command.type), "SignerConflict");
       }
       return reply;
     } catch (error) {

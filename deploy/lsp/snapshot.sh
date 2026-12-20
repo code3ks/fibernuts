@@ -26,6 +26,11 @@ verify_state='
   done
   test ! -e /state/first-start
   for dir in /tenants /issuer /probe; do cmp /state/identity "$dir/identity" >/dev/null; done
+  if test -d /hosted; then
+    for item in accounts/accounts.sqlite history/monitor.sqlite service/token observer/token acceptor/token; do
+      test -s "/hosted/$item" || { echo "Incomplete hosted service state." >&2; exit 1; }
+    done
+  fi
 '
 
 case "$mode" in
@@ -36,7 +41,9 @@ case "$mode" in
     trap 'rm -f "$tmp/data.gpg"; rmdir "$tmp"' EXIT
     offline "$verify_state"'
       test ! -e /state/restore-pending
-      tar -C / --exclude=state/fiber/backups --exclude=state/lsp -cf - state tenants issuer probe
+      set -- state tenants issuer probe
+      if test -d /hosted; then set -- "$@" hosted/accounts hosted/history hosted/service hosted/observer hosted/acceptor; fi
+      tar -C / --exclude=state/fiber/backups --exclude=state/lsp -cf - "$@"
     ' | gpg --batch --encrypt --recipient "$key" --output "$tmp/data.gpg"
     ln "$tmp/data.gpg" "$file"
     shasum -a 256 "$file"
@@ -46,7 +53,9 @@ case "$mode" in
     digest=$(shasum -a 256 "$file")
     [[ "${digest%% *}" == "$key" ]] || fail "Backup checksum mismatch."
     offline '
-      for dir in /state /tenants /issuer /probe /backups; do
+      set -- /state /tenants /issuer /probe /backups
+      if test -d /hosted; then set -- "$@" /hosted/*; fi
+      for dir in "$@"; do
         [ -z "$(ls -A "$dir")" ] || { echo "Restore requires empty volumes." >&2; exit 1; }
       done
       touch /state/restore-pending

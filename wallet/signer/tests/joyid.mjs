@@ -31,7 +31,7 @@ export async function simulatedJoyId() {
   }
 
   const test = {
-    wallet, pubkey, mode: "approve", prompts: 0,
+    wallet, address, pubkey, mode: "approve", prompts: 0, requests: 0,
     witness(challenge) {
       const { message, signature } = assertion(challenge, "ieee-p1363");
       if (test.mode === "wrongSignature") signature[0] ^= 1;
@@ -46,9 +46,19 @@ export async function simulatedJoyId() {
         const html = script => route.fulfill({ contentType: "text/html", body: "<script>" + script + "</script>" });
         const send = value => html("opener.postMessage(" + JSON.stringify(value) + "," + JSON.stringify(app) + ")");
         if (url.pathname === "/auth") {
+          test.requests++;
           if (test.mode === "unavailable") return send({ type: "Auth", error: "Synthetic provider unavailable" });
+          if (test.mode === "subkey") return send({ type: "Auth", data: { ...identity, keyType: "sub_key" } });
           const data = test.mode === "wrongNetwork" ? { ...identity, address: "ckb" + address.slice(3) } : identity;
           return send({ type: "Auth", data });
+        }
+        if (url.pathname === "/sign-message" && payload.address === address && url.searchParams.get("type") === "popup") {
+          test.signIns = (test.signIns ?? 0) + 1;
+          const type = "SignMessage";
+          if (test.mode === "reject") return send({ type, error: "Declined" });
+          const { signature, message } = assertion(test.mode === "wrongChallenge" ? "other" : payload.challenge, "der");
+          return send({ type, data: { ...identity, challenge: payload.challenge,
+            signature: signature.toString("base64url"), message: message.toString("base64url") } });
         }
         test.prompts++;
         if (url.pathname === "/sign-message" && payload.address === address && url.searchParams.get("type") === "redirect") {

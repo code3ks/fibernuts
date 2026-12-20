@@ -86,7 +86,8 @@ export class Transport {
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
     try {
-      const request = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      const timeout = method === "open_channel_with_external_funding" ? 27_000 : 12_000;
+      const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
       // A suspended tab can resume with a completed fetch and a paused timer.
       // Enforce the signed wall-clock window at both ends of the durable write.
       const fresh = () => {

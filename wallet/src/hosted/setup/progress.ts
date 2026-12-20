@@ -1,13 +1,17 @@
-import type { Checkpoint, FundingReview, PaymentView } from "../channel";
+import type { Checkpoint, CloseReview, FundingReview, PaymentView, PayoutReview } from "../channel";
+import { matches, script } from "../chain";
 import type { Phase } from "../client";
-import type { JoyIdError, fundingPlan } from "../joyid";
+import type { WalletError, fundingPlan } from "../funding-wallet";
 import type { OpeningIntent, SignerFault } from "../profile";
-import type { SetupConfig } from "./config";
+import type { SetupConfig, WalletId } from "./config";
 
-export type SetupFault = SignerFault | JoyIdError["reason"] | "WalletMismatch" | "InvalidAmount";
+export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" | "InvalidAmount";
 
 export interface Progress {
   config?: Omit<SetupConfig, "monitor">;
+  selecting?: boolean;
+  choices?: WalletId[];
+  account?: { provider?: WalletId; name: string; address: string; supportsFunding: boolean };
   phase?: Phase;
   connected: boolean;
   expiry?: number | null;
@@ -15,11 +19,13 @@ export interface Progress {
   point?: Checkpoint | null;
   attempted?: boolean;
   renewalPending?: boolean;
-  enrollment?: boolean;
+  signingUp?: boolean;
+  signInUntil?: number;
   another?: boolean;
   estimate?: ReturnType<typeof fundingPlan>;
   review?: FundingReview;
-  approval?: "exit" | "peer" | "replay" | "wallet";
+  exit?: CloseReview | PayoutReview;
+  approval?: "wallet";
   checked?: boolean;
   pendingReturn?: boolean;
   readyUntil?: number;
@@ -30,9 +36,10 @@ export interface Progress {
   fault?: SetupFault;
 }
 
-export type Action = "load" | "connect" | "create" | "register" | "estimate" | "edit" | "propose"
-  | "resume" | "renew" | "review" | "exit" | "peer" | "replay" | "wallet" | "redirect"
-  | "submit" | "check" | "disconnect" | "decline" | "retryReturn" | "another" | "sync";
+export type Action = "load" | "connect" | "signIn" | "register" | "estimate" | "edit" | "propose"
+  | "resume" | "renew" | "review" | "wallet" | "redirect"
+  | "submit" | "check" | "disconnect" | "decline" | "retryReturn" | "another" | "sync"
+  | "reviewClose" | "reviewPayout" | "confirmClose" | "confirmPayout" | "cancelExit";
 
 export function parsePrincipal(text: string) {
   const parts = /^(0|[1-9]\d{0,30})(?:\.(\d{1,8}))?$/.exec(text.trim());
@@ -53,6 +60,16 @@ export function terminal(point?: Checkpoint | null) {
   return point?.stage === "Closed" || point?.problem?.status === "Failed";
 }
 
+export function walletOutput({ exit, config }: Progress) {
+  if (!exit || !config) return;
+  const { outputs, outputs_data } = exit.transaction;
+  const { shutdown, asset } = config.profile;
+  const indices = outputs.flatMap((o, i) =>
+    matches(o.lock, script(shutdown)) && matches(o.type, script(asset)) ? [i] : []);
+  if (indices.length !== 1 || !/^0x[0-9a-f]{32}$/.test(outputs_data[indices[0]])) return;
+  return { capacity: outputs[indices[0]].capacity, data: outputs_data[indices[0]] };
+}
+
 export function afterSigning(point?: Checkpoint | null) {
   return !!point && ["FundingDispatchRecorded", "FundingSubmitted", "ChannelPending", "ChannelReady",
     "Closing", "Closed"].includes(point.stage);
@@ -71,7 +88,13 @@ export function needsAccess(view: Progress, now: number) {
 export function nextAction(view: Progress, now: number): Action {
   const { intent, phase } = view;
   const point = view.another && terminal(view.point) ? null : view.point;
-  if (!view.config) return "load";
+  if (!view.config) return view.selecting && !view.account?.supportsFunding ? "connect" : "load";
+  if (view.signingUp) {
+    if (!view.connected) return "connect";
+    if (!view.signInUntil || view.signInUntil <= now || ["Unavailable", "SlowDown", "ChallengeExpired", "SignerConflict",
+      "StorageFailure", "Busy", "ScopeMismatch"].includes(view.fault ?? "")) return "load";
+    return "signIn";
+  }
   if (view.fault === "StorageFailure" || view.fault === "Busy") return "load";
   if (point?.stage === "Closed" && view.payment && !view.payment.finished) {
     return needsAccess(view, now) ? "register" : "check";
@@ -79,6 +102,7 @@ export function nextAction(view: Progress, now: number): Action {
   if (terminal(point)) return "another";
   if (view.pendingReturn) return "retryReturn";
   if (needsAccess(view, now)) return "register";
+  if (view.exit) return "request_id" in view.exit ? "confirmPayout" : "confirmClose";
   if (afterSigning(point)) {
     if (point?.stage !== "FundingDispatchRecorded" || !view.checked || !view.review ||
         (view.readyUntil !== undefined && view.readyUntil <= now) ||
@@ -89,7 +113,7 @@ export function nextAction(view: Progress, now: number): Action {
   if (view.renewalPending && point?.binding) return "sync";
   if (point?.stage === "FundingReview" && view.attempted) return "resume";
   if (!view.connected) return "connect";
-  if (!phase) return "create";
+  if (!phase) return "signIn";
   if (!point) return view.estimate ? "propose" : "estimate";
   if (point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature") {
     return view.approval ?? "review";
@@ -101,9 +125,15 @@ export function permitted(s: Progress, action: Action, now: number) {
   if (s.busy || s.paying) return false;
   const next = nextAction(s, now);
   switch (action) {
+    case "reviewClose": return next === "check" && ready(s, now) && (!s.payment || s.payment.finished);
+    case "reviewPayout": return next === "check" && s.point?.stage === "Closing" && (!s.payment || s.payment.finished);
+    case "cancelExit": return !!s.exit;
+    case "confirmClose": return action === next && s.point?.stage === "ChannelReady" && !!walletOutput(s) && (!s.payment || s.payment.finished);
+    case "confirmPayout": return action === next && s.point?.stage === "Closing" && !!s.exit &&
+      "request_id" in s.exit && s.exit.expires_at_ms > now && !!walletOutput(s) && (!s.payment || s.payment.finished);
     case "disconnect": return s.connected;
     case "edit": return next === "propose";
-    case "redirect": return next === "wallet";
+    case "redirect": return next === "wallet" && s.config?.provider === "joyid";
     case "resume": return next === "resume" || (next === "renew" && !!s.attempted);
     case "decline": return s.point?.stage === "FundingReview" && !s.attempted && !terminal(s.point);
     case "check": return !!s.point?.binding && !terminal(s.point);

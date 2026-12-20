@@ -1,4 +1,4 @@
-import { ChevronRight, Download, Waypoints } from "lucide-react";
+import { ChevronRight, Waypoints } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import type { HostedUI } from "../../App";
@@ -6,10 +6,14 @@ import { AmountInput, Button, Notice } from "../../components/Primitives";
 import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
 import { mountWallet } from "../../mount";
 import { supportsSetup } from "./config";
+import { OnChainBalance } from "./OnChainBalance";
+import { RouteCapacity } from "./RouteCapacity";
+import { ConnectWallet, WalletProvider } from "./ConnectWallet";
 import { ChannelSetup } from "./controller";
 import { FundingDetails } from "./FundingDetails";
+import { ExitDetails } from "./ExitDetails";
 import { Payments } from "./Payments";
-import { guidance, labels, problems } from "./guidance";
+import { actionLabel, guidance, problemMessage, problems } from "./guidance";
 import { afterSigning, exact, nextAction, permitted, ready, type Action, type Progress } from "./progress";
 import "./setup.css";
 
@@ -22,22 +26,22 @@ function useProgress() {
 
 function Entry({ onOpen }: { onOpen: () => void }) {
   const view = useProgress();
-  return (
+  const online = useAvailability(view);
+  const last = useRef(view.account);
+  useEffect(() => {
+    const connected = !last.current && !!view.account;
+    last.current = view.account;
+    if (connected) onOpen();
+  }, [view.account, onOpen]);
+  return (<>
+    <ConnectWallet view={view} online={online} />
     <button className="channel-entry" type="button" onClick={onOpen}>
       <Waypoints size={22} aria-hidden="true" />
       <span><strong>{view.point ? "View Fiber channel" : "Fiber channel setup"}</strong>
         <small>Start or resume on testnet with your own RUSD and CKB</small></span>
       <ChevronRight size={18} aria-hidden="true" />
-    </button>
+    </button></>
   );
-}
-
-function downloadEnrollment() {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([setup.enrollment()], { type: "application/json" }));
-  link.download = "public-enrollment.json";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 function useAvailability(view: Progress) {
@@ -49,7 +53,8 @@ function useAvailability(view: Progress) {
     window.addEventListener("offline", offline);
     document.addEventListener("visibilitychange", update);
     const now = Date.now();
-    const next = Math.min(...[view.readyUntil, view.expiry, view.intent?.expires, view.payment?.expires]
+    const next = Math.min(...[view.signInUntil, view.readyUntil, view.expiry, view.intent?.expires, view.payment?.expires,
+      view.exit && "expires_at_ms" in view.exit ? view.exit.expires_at_ms : undefined]
       .flatMap(t => t && t > now ? [t] : []));
     const timer = Number.isFinite(next) ? window.setTimeout(update, Math.min(next - now + 1, 2_147_483_647)) : undefined;
     return () => {
@@ -58,7 +63,7 @@ function useAvailability(view: Progress) {
       window.removeEventListener("offline", offline);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [tick, view.expiry, view.intent?.expires, view.payment?.expires, view.readyUntil]);
+  }, [tick, view.signInUntil, view.expiry, view.intent?.expires, view.payment?.expires, view.readyUntil, view.exit]);
   return navigator.onLine;
 }
 
@@ -99,18 +104,32 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
 
   useEffect(() => {
-    if (compatible && online && !view.config && !busy && !view.fault) void setup.run(view, "load");
-  }, [compatible, online, view, busy]);
+    if (compatible && online && action === "load" && !view.config && !busy && !view.fault) void setup.run(view, "load");
+  }, [compatible, online, view, busy, action]);
 
   useEffect(() => {
-    if (!busy) heading.current?.focus();
-  }, [title, busy]);
+    if (!busy && view.point?.stage !== "ChannelPending") heading.current?.focus({ preventScroll: true });
+  }, [title, busy, view.point?.stage]);
 
-  const button = (command: Action, primary = false) => (
+  useEffect(() => {
+    if (!online || !compatible || busy || view.paying || view.fault || action !== "check" || activePayment ||
+        (view.point?.stage === "ChannelReady" ? done : !["FundingSubmitted", "ChannelPending", "Closing"].includes(view.point?.stage ?? ""))) return;
+    const check = () => {
+      if (document.visibilityState === "visible") void setup.run(view, "check");
+    };
+    const timer = window.setTimeout(check, view.point?.stage === "ChannelReady" && !view.point.problem ? 500 : 10_000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      document.removeEventListener("visibilitychange", check);
+      clearTimeout(timer);
+    };
+  }, [view, online, compatible, action, busy, activePayment, done]);
+
+  const button = (command: Exclude<Action, "connect">, primary = false) => (
     <Button key={command} variant={primary ? "primary" : "secondary"} busy={busy === command}
       disabled={!permitted(view, command, now) || (!online && command !== "disconnect") ||
         (!canStart && !["load", "disconnect", "edit"].includes(command))}
-      onClick={event => { if (event.detail <= 1) void setup.run(view, command, amount); }}>{labels[command]}</Button>
+      onClick={event => { if (event.detail <= 1) void setup.run(view, command, amount); }}>{actionLabel(command, view)}</Button>
   );
 
   if (!compatible) return (
@@ -124,7 +143,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     <div className="flow-column channel-setup">
       <Steps view={view} done={done} />
       <header className="intro-copy">
-        <span className="eyebrow">{view.config?.preview ? "Simulated preview · No live funds" : "Private testnet"}</span>
+        <span className="eyebrow">{view.config?.preview ? "Simulated preview · No live funds" : "CKB testnet · RUSD"}</span>
         <h2 tabIndex={-1} ref={heading}>{title}</h2>
         <p>{detail}</p>
       </header>
@@ -134,40 +153,56 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         </Notice>}
       {issue && (!activePayment || view.fault || action === "register") &&
         <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
-        {issue === "Unavailable" && !view.config ? "Ask the operator to check the private setup profile, then retry." : problems[issue]}
+        {problemMessage(issue, view)}
       </Notice>}
       {keyChanged && payments &&
         <Notice tone="recoverable" title="Channel payments paused">
-          Ask the operator to restore the original RUSD mint node in the private profile. Keep your browser data.
+          The RUSD mint node has changed. Keep your browser data and retry when the original route is available.
         </Notice>}
-      {payments && view.config?.mintNode && !keyChanged &&
+      {(action === "connect" || action === "signIn" || (action === "load" && view.account)) && <>
+        {view.account && !view.account.supportsFunding
+          ? <Notice tone="recoverable" title={view.account.provider === "joyid" ? "Use your JoyID main key" : "Choose a funding wallet"}>
+            This account can connect. To sign for an RUSD channel, choose a JoyID main passkey, a native CKB wallet or an EVM wallet such as MetaMask.
+          </Notice>
+          : view.account && view.config && !view.connected && <Notice tone="failed" title="Check your wallet">{problems.WalletMismatch}</Notice>}
+        <ConnectWallet view={view} online={online} />
+      </>}
+      {view.exit && <ExitDetails view={view} />}
+      {payments && !view.exit && view.config?.mintNode && !keyChanged &&
         <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
+      {online && view.account && ["estimate", "connect"].includes(action) && <OnChainBalance address={view.account.address} />}
+      {online && view.config?.mintNode && !activePayment && !view.exit && (action === "estimate" || view.point?.stage === "ChannelReady") &&
+        <RouteCapacity origin={view.config.profile.funding!.monitor!} revision={view.point?.revision} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
         value={amount} onChange={setAmount} disabled={!!busy} hint="Use up to eight decimal places." />}
       {pending ? <details className="channel-receipt">
         <summary>View funding details{view.intent && " · " + exact(view.intent.amount) + " RUSD"}</summary>
         <FundingDetails view={view} />
-      </details> : <FundingDetails view={view} />}
-      {view.config && <div className="channel-trust">
+      </details> : !["connect", "load", "signIn"].includes(action) && <FundingDetails view={view} />}
+      {action === "signIn" && <p className="channel-saved">Your channel key stays in this browser. Keep its data. You’ll see the amount and fees before funding.</p>}
+      {view.config && !["connect", "load", "signIn"].includes(action) && <div className="channel-trust">
         <p><strong>You supply the RUSD and CKB.</strong> Your ecash balance stays separate.
           The mint controls redemption. An online LSP proves neither liquidity nor solvency.</p>
-        <p>JoyID signs for your wallet. This browser holds your channel key. The LSP cannot restore it.</p>
+        <p>Your wallet signs the funding transaction. This browser holds your channel key. The LSP cannot restore it.</p>
       </div>}
-      {busy ? <Notice tone="processing" title="In progress">Keep this tab open until the step finishes.</Notice>
-        : view.point && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
+      {busy ? <Notice tone="processing" title="In progress">
+        {(busy === "propose" || busy === "resume") && "Fiber is preparing the same proposal. This can take a minute. "}
+        Keep this tab open until the step finishes.</Notice>
+        : view.point && !activePayment && !view.paying && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
           Progress is saved in this browser. You can return here to check again.
         </p>}
       <div className="channel-actions">
-        {action === "register" && view.enrollment &&
-          <Button variant="secondary" icon={Download} onClick={downloadEnrollment} disabled={!!busy}>Download public enrollment</Button>}
         {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {(!activePayment || action === "register" || action === "load" || canObserve) &&
+        {action !== "connect" && (!activePayment || action === "register" || action === "load" || canObserve) &&
           button(action, !done && !activePayment)}
         {action === "propose" && button("edit")}
-        {action === "wallet" && button("redirect")}
+        {permitted(view, "reviewClose", now) && button("reviewClose")}
+        {view.point?.stage === "Closing" && permitted(view, "reviewPayout", now) && button("reviewPayout")}
+        {view.exit && button("cancelExit")}
+        {action === "wallet" && view.config?.provider === "joyid" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}
         {permitted(view, "decline", now) && button("decline")}
-        {view.connected && (!afterSigning(view.point) || view.another) && button("disconnect")}
+        {view.connected && action !== "signIn" && action !== "load" && (!afterSigning(view.point) || view.another) && button("disconnect")}
       </div>
     </div>
   );
@@ -178,4 +213,4 @@ mountWallet({
   get returning() { return setup.returning; },
   get busy() { return !!setup.snapshot.busy || !!setup.snapshot.paying; },
   leave: () => setup.leave(),
-});
+}, ({ children }) => <WalletProvider onAccount={setup.setAccount}>{children}</WalletProvider>);

@@ -1,4 +1,5 @@
 interface ImportMetaEnv {
+  readonly MODE: string;
   /** Default mint URL, baked in at build time (e.g. set in Vercel project settings). */
   readonly VITE_MINT_URL?: string;
   /** Optional, separate Sapa USD Cashu mint on Pudge testnet. */

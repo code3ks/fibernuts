@@ -16,6 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - run: npm ci --prefix deploy/lsp --ignore-scripts
       - run: make evidence-ci lsp-ci
 
   mint:
@@ -68,6 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: wallet/signer
+      - run: npm ci --prefix deploy/lsp --ignore-scripts
       - run: npm ci
         working-directory: wallet
       - run: npx playwright install --with-deps chrome

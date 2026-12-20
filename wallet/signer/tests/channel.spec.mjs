@@ -5,6 +5,7 @@ import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
 import { simulatedJoyId } from "./joyid.mjs";
+import { simulatedExtension } from "./native-wallet.mjs";
 import { exerciseSetup } from "./setup.mjs";
 
 const schema = new URL("../../../docs/hosted-channel-checkpoint.schema.json", import.meta.url);
@@ -126,6 +127,9 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
     return page.evaluate(async ({ inputs, proposal, lose, wallet, fundingHash }) => {
       const { PUDGE, sha256 } = await import("/src/hosted/profile.ts");
       const send = window.fetch.bind(window);
+      const recovery = { out_point: { tx_hash: "0x" + "a7".repeat(32), index: "0x0" }, data: "0x",
+        output: { type: null, lock: inputs[0].output.lock, capacity: "0x" + (200n * 100_000_000n).toString(16) } };
+      const walletCells = [...inputs.slice(0, 2), recovery];
       window.point = () => window.client?.channel.checkpoint;
       window.digest = sha256;
       window.fault = fn => Promise.resolve().then(fn).then(() => "released", e => e.reason);
@@ -135,6 +139,10 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       window.fetch = async (url, init) => {
         if (url === "https://chain.invalid") {
           const { id, method, params } = JSON.parse(init.body);
+          if (method === "get_cells" && window.changeDuringEstimate) {
+            window.changeDuringEstimate = false;
+            window.replaceWallet("accountsChanged");
+          }
           const hash = point()?.binding?.funding_tx_hash ?? fundingHash;
           const block = "0x" + "77".repeat(32);
           let result;
@@ -150,7 +158,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
               { status: "live", cell: { output: { type: wallet.types[i] } } };
           }
           else if (method === "get_cells") result = {
-            objects: inputs.slice(0, window.lowCapacity ? 1 : 2).map(cell =>
+            objects: walletCells.slice(0, window.lowCapacity ? 1 : window.lowRecovery ? 2 : 3).map(cell =>
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
@@ -167,7 +175,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
               ? { output: signed.outputs[0], data: signed.outputs_data[0] }
-              : inputs.find(i => i.out_point.tx_hash === params[0].tx_hash);
+              : [...inputs, recovery].find(i => i.out_point.tx_hash === params[0].tx_hash);
             const output = window.altered ? { ...cell.output, capacity: "0x1" } : cell.output;
             result = { status: "live", cell: { output, data: { content: cell.data } } };
           } else throw new Error("Unexpected chain query");
@@ -196,6 +204,13 @@ for (const method of ["popup", "redirect"]) {
   test("hosted setup with JoyID " + method + " " + outcome, async ({ baseURL }) => {
     test.setTimeout(90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
+  });
+}
+
+for (const provider of ["rei", "utxoGlobal"]) {
+  test("CCC wallet selector binds " + provider + " through a lost funding reply", async ({ baseURL }) => {
+    test.setTimeout(90_000);
+    await exerciseSetup(baseURL, await simulatedExtension(provider), withChannel, "extension");
   });
 }
 

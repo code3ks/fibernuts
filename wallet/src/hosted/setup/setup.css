@@ -1,3 +1,8 @@
+.ckb-account { display: grid; gap: 10px; }
+.ckb-account code { overflow-wrap: anywhere; user-select: all; font: 13px/1.5 var(--font-mono); }
+.ckb-account > div { display: flex; flex-wrap: wrap; gap: 10px; }
+.ckb-account > div button { flex: 1 0 auto; width: auto; }
+
 .channel-entry {
   display: grid;
   grid-template-columns: 24px 1fr 18px;
@@ -73,3 +78,7 @@
 .channel-payment h3 { scroll-margin: 110px 0 88px; font-size: 20px; }
 .channel-payment .review-receipt__amount { flex-wrap: wrap; }
 .channel-payment .detail-list dd { overflow-wrap: anywhere; }
+
+.on-chain { display: flex; gap: 12px; align-items: center; justify-content: space-between; font-size: 14px; }
+.on-chain small { display: block; font-size: 13px; color: var(--ink-muted); line-height: 1.5; margin-top: 4px; }
+.on-chain button { min-height: 44px; flex: none; color: var(--primary); font-weight: 600; }

@@ -20,7 +20,7 @@ export function checkProvider(info, node) {
       script: { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args } }), 503);
 }
 
-function deviceKey(approval) {
+export function deviceKey(approval) {
   fields(approval, "profile context node origin tenant root device");
   const { profile, context, tenant, node, root, device, origin } = approval;
   requireThat([profile, context, tenant].every(hash) &&
@@ -154,11 +154,11 @@ export function setSuspended(path, approval, suspended) {
   }
 }
 
-export function registry(path, expected, rpc, channels = false, mintNode) {
+export function registry(path, expected, rpc, channels = false, mintNode, profile) {
   const approval = Object.freeze(structuredClone(expected));
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
-  const opening = channels === true ? channelLedger(db, approval) : null;
+  const opening = channels === true ? channelLedger(db, approval, profile) : null;
   const payments = opening && mintNode !== undefined ? paymentLedger(db, approval, mintNode) : null;
   const get = db.prepare("SELECT * FROM device WHERE id=1");
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
@@ -220,6 +220,11 @@ export function registry(path, expected, rpc, channels = false, mintNode) {
 
   return {
     close: () => db.close(),
+    watchedTransaction(operation, id) {
+      const row = db.prepare("SELECT proposal FROM openings WHERE operation=? AND channel=?").get(operation, id);
+      requireThat(row?.proposal, 409);
+      return JSON.parse(row.proposal).unsigned_funding_tx;
+    },
     async handle(body, token) {
       const now = Date.now();
       const p = authenticate(body, token, approval, key, now, opening, payments);

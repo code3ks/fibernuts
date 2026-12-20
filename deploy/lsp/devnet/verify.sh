@@ -26,6 +26,7 @@ name=$(basename "$DRILL_DIR" | tr '[:upper:]' '[:lower:]' | tr -d .)
 export DRILL_NETWORK="$name-net"
 chain_id=
 cleanup() {
+  export SIGNER_DIR="$DRILL_DIR" COMPOSE_FILE=compose.yaml:devnet/compose.yaml:compose.public.yaml
   for project in "$name-source" "$name-restore"; do
     docker compose -p "$project" --profile operator down --volumes --rmi local || echo "Check $project" >&2
   done
@@ -63,10 +64,25 @@ docker compose down
 gpg --batch --quiet --pinentry-mode loopback --passphrase '' --quick-generate-key \
   'Disposable channel verification' default default 1d
 fingerprint=$(gpg --with-colons --list-keys | awk -F: '$1=="fpr" && !seen++ {print $10}')
+# Exercise the public overlay's offline mounts with disposable markers.
+# Neither a public service nor an ingress network is needed in this drill.
+export SIGNER_DIR="$DRILL_DIR" COMPOSE_FILE="$COMPOSE_FILE:compose.public.yaml"
+offline() { docker compose run --rm --no-deps -T --entrypoint /bin/sh provision -ec "$1"; }
+offline '
+  for item in accounts/accounts.sqlite history/monitor.sqlite service/token observer/token acceptor/token; do
+    echo "$item" > "/hosted/$item"
+  done
+'
 ./snapshot.sh save "$DRILL_DIR/state.gpg" "$fingerprint" > "$DRILL_DIR/digest"
 export COMPOSE_PROJECT_NAME="$name-restore"
 docker compose build --quiet provision
 ./snapshot.sh restore "$DRILL_DIR/state.gpg" "$(cut -d' ' -f1 "$DRILL_DIR/digest")"
+offline '
+  for item in accounts/accounts.sqlite history/monitor.sqlite service/token observer/token acceptor/token; do
+    test "$(cat "/hosted/$item")" = "$item"
+  done
+'
+export COMPOSE_FILE=compose.yaml:devnet/compose.yaml
 start
 node devnet/channel.mjs check
 echo "Restored the RC2 tenant, private channel and signing state on a synthetic UDT devnet."

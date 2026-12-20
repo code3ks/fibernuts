@@ -123,9 +123,9 @@ interface Owner {
 function reason(error: SignerError): Reason {
   switch (error.reason) {
     case "AuthExpired": case "ReapprovalRequired": return "AuthExpired";
-    case "InsufficientRUSD": case "InsufficientCapacity": return "ScopeMismatch";
+    case "InsufficientRUSD": case "InsufficientCapacity": case "InsufficientRecovery": case "RouteCapacity": return "ScopeMismatch";
     case "Unavailable": case "RecoveryRequired": return "UnknownOutcome";
-    case "Busy": case "SignedOut": return "SignerUnavailable";
+    case "ChallengeExpired": case "SlowDown": case "Busy": case "SignedOut": return "SignerUnavailable";
     default: return error.reason;
   }
 }
@@ -433,8 +433,11 @@ export class HostedChannel {
 
   observe(expected: Checkpoint, monitor?: ProtectionMonitor) {
     return this.#run(expected, async signal => {
-      const { canSubmit } = await this.#observe(signal, false, monitor);
-      return { checkpoint: this.checkpoint!, canSubmit };
+      const { canSubmit, node, live } = await this.#observe(signal, false, monitor);
+      const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
+        ? JSON.parse(node.signing)?.status : undefined;
+      const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
+      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature };
     }, true);
   }
 
