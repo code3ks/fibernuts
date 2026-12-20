@@ -32,7 +32,13 @@ describe("hosted setup", () => {
   it("requires the exact operator-declared Pudge RUSD profile and issuer", () => {
     const ctx = createSettlementContext({ mintUrl: profile.mint, unit: "rusd",
       operatorDeclaration: { mintUrl: profile.mint, network: "CKB Testnet / Fiber", assetTypeScript: RUSD } });
-    expect(supportsSetup(profile.mint, ctx)).toBe(true);
+    for (const value of ["CKB Testnet", "CKB Testnet / Fiber", "Pudge Testnet / Fiber"]) {
+      expect(supportsSetup(profile.mint, { ...ctx, network: { ...ctx.network!, value } })).toBe(true);
+    }
+    expect(supportsSetup(profile.mint, { ...ctx, network: { value: "CKB Testnet", source: "mint_response" } })).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, network: { ...ctx.network!, value: "CKB Testnet (dev)" } })).toBe(false);
+    expect(supportsSetup(profile.mint, { ...ctx, network: { ...ctx.network!, value: "CKB Testnet" },
+      assetTypeScript: undefined })).toBe(false);
     expect(supportsSetup("https://susd.fibernuts.xyz", ctx)).toBe(false);
     expect(supportsSetup(profile.mint, { ...ctx, network: { ...ctx.network!, value: "Mainnet" } })).toBe(false);
     expect(supportsSetup(profile.mint, { ...ctx, unit: { ...ctx.unit, value: "SUSD" } })).toBe(false);

@@ -11,7 +11,8 @@ export function supportsSetup(mint: string, context: SettlementContext) {
   const network = context.network;
   const asset = context.assetTypeScript;
   return mint === PUBLIC_RUSD_MINT && context.unit.value === "RUSD" && context.paymentMethod.value === "Fiber" &&
-    network?.source === "operator_configuration" && ["CKB Testnet / Fiber", "Pudge Testnet / Fiber"].includes(network.value) &&
+    network?.source === "operator_configuration" &&
+    ["CKB Testnet", "CKB Testnet / Fiber", "Pudge Testnet / Fiber"].includes(network.value) &&
     asset?.source === "operator_configuration" && matches(script(asset.value), script(RUSD));
 }
 
