@@ -2,8 +2,8 @@ import { walletNames } from "./config";
 import type { Action, Progress, SetupFault } from "./progress";
 import { terminal } from "./progress";
 
-const labels: Record<Exclude<Action, "connect" | "disconnect" | "wallet">, string> = {
-  load: "Retry setup", signIn: "Sign message", register: "Reconnect channel",
+const labels: Record<Exclude<Action, "connect" | "disconnect" | "wallet" | "signIn">, string> = {
+  load: "Retry setup", register: "Reconnect channel",
   estimate: "Check funds", edit: "Edit amount", propose: "Request proposal", resume: "Resume proposal",
   renew: "Renew for 10 minutes", sync: "Retry saved approval", review: "Continue to wallet",
   redirect: "Sign in the same tab", submit: "Submit saved funding to Fiber",
@@ -19,7 +19,7 @@ function provider(view: Progress) {
 
 export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
-    case "signIn": return "Sign in with " + provider(view);
+    case "signIn": return "Retry sign-in with " + provider(view);
     case "load": return view.signingUp ? "Refresh sign-in" : labels.load;
     case "wallet": return "Sign and fund with " + provider(view);
     case "disconnect": return "Disconnect " + provider(view);
@@ -33,6 +33,7 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   SlowDown: "Too many requests. Wait a minute and try again.",
   RouteCapacity: "The mint route cannot carry this amount right now. Try a smaller transfer or check again later.",
   ProviderMissing: "Enable the selected CKB wallet in this browser and try again.",
+  PopupBlocked: "Your browser blocked JoyID. Allow pop-ups for this site and retry sign-in.",
   WalletTimeout: "The wallet timed out. Check the saved status before trying the same proposal again.",
   InvalidWalletResponse: "The wallet reply could not be verified. Return to the original testnet account.",
   WalletMismatch: "This account does not match the funding address. Reconnect the account you used to set up this browser.",
@@ -61,6 +62,7 @@ export function problemMessage(issue: Problem, view: Progress) {
     ? "JoyID did not connect. Allow pop-ups, open JoyID testnet and try again."
     : "Check that " + provider(view) + " is unlocked on CKB testnet. Reconnect the original account.";
   if (issue === "SignatureRejected" && view.signingUp) return "Sign-in cancelled. You can retry or switch wallets. No funds moved.";
+  if (issue === "WalletTimeout" && view.signingUp) return "Sign-in timed out. Request a new message to continue.";
   if (issue === "SignatureRejected") return provider(view) + " declined the signature. Review this proposal again to continue.";
   return problems[issue];
 }
@@ -98,9 +100,10 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
       : ["Checking setup", "Looking for your channel in this browser."];
     case "connect": return ["Connect your wallet", view.config
       ? "Reconnect the original testnet account for this browser. Connecting does not move funds."
-      : "Choose a wallet to set up your RUSD channel on CKB testnet."];
-    case "signIn": return ["Sign in to FiberNuts",
-      "Sign one message to link this browser to your testnet account. This is free and moves no funds."];
+      : "Choose a wallet to sign in for an RUSD channel on CKB testnet. Signing in is free."];
+    case "signIn": return view.fault || (!view.signInOnConnect && !view.busy)
+      ? ["Sign-in paused", "Retry with this account or disconnect to choose another wallet."]
+      : ["Check " + provider(view), "Approve the sign-in message in your wallet. It links this browser to your account and moves no funds."];
     case "register": return ["Restore device access", "Reconnect this browser to your saved channel. Your funds stay linked to the original account."];
     case "estimate": return ["Choose channel funds", "How much on-chain RUSD do you want to put into your private Fiber channel?"];
     case "propose": return ["Review the estimate", "Request a proposal for this amount. Approval lasts 10 minutes. You’ll review the final inputs and costs before signing."];

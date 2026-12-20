@@ -12,6 +12,7 @@ import { walletOptions, type SetupConfig, type WalletId } from "./config";
 import { parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
 
 export interface WalletAccount {
+  selection: symbol;
   provider?: WalletId;
   name: string;
   address: string;
@@ -31,6 +32,7 @@ export class ChannelSetup {
   #client?: HostedSigner;
   #challenge?: Awaited<ReturnType<typeof prepareSignIn>>;
   #account?: WalletAccount;
+  #handledSelection?: symbol;
   #config?: SetupConfig;
   #choices: SetupConfig[] = [];
   #ticket?: string;
@@ -63,6 +65,7 @@ export class ChannelSetup {
     const client = this.#client;
     this.#state = {
       ...this.#state, ...change, connected: !!this.#wallet, phase: client?.status.phase,
+      signInOnConnect: !!this.#wallet && this.#account?.selection !== this.#handledSelection,
       account: this.#account && { provider: this.#account.provider, name: this.#account.name, address: this.#account.address,
         supportsFunding: !!this.#account.wallet },
       expiry: client?.status.expires, point: client?.channel.checkpoint, intent: client?.channel.intent,
@@ -82,6 +85,7 @@ export class ChannelSetup {
 
   leave() {
     this.#generation++;
+    if (this.#account) this.#handledSelection = this.#account.selection;
     this.#ticket = undefined;
     this.#publish({ approval: undefined, checked: false, readyUntil: undefined, exit: undefined });
   }
@@ -150,6 +154,8 @@ export class ChannelSetup {
 
   async run(view: Progress, action: Exclude<Action, "connect">, amount = "") {
     if (this.#state !== view || !permitted(view, action, Date.now())) return;
+    if (action === "signIn") this.#handledSelection = this.#account?.selection;
+    if (action === "load" && view.signingUp && view.connected) this.#handledSelection = undefined;
     const generation = this.#generation;
     const ticket = this.#ticket;
     this.#ticket = undefined;

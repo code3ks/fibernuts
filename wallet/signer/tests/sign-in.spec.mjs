@@ -18,6 +18,7 @@ async function evmAccount() {
   account.install = async page => {
     await page.exposeFunction("signTestMessage", async hex => {
       account.signIns++;
+      await account.beforeSignIn?.();
       return wallet.signMessage(getBytes(hex));
     });
     await page.addInitScript(address => {
@@ -77,7 +78,7 @@ async function exercise(browser, baseURL, run) {
     server.close();
     server = selfService({ dir, site: baseURL, rpc });
   };
-  async function open(account, loseReply = false) {
+  async function open(account, { loseReply = false, expired = false } = {}) {
     const context = await browser.newContext({ viewport: { width: 375, height: 850 } });
     contexts.push(context);
     const page = await context.newPage();
@@ -92,7 +93,11 @@ async function exercise(browser, baseURL, run) {
       const headers = { "Access-Control-Allow-Origin": baseURL };
       if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
       try {
-        if (path === "/v1/challenge") return route.fulfill({ json: server.challenge(req.postDataJSON()), headers });
+        if (path === "/v1/challenge") {
+          const json = server.challenge(req.postDataJSON(), Date.now() - (expired ? 181_000 : 0));
+          expired = false;
+          return route.fulfill({ json, headers });
+        }
         if (path === "/v1/sign-in") {
           const request = req.postDataJSON();
           for (const invalid of [
@@ -126,10 +131,9 @@ async function exercise(browser, baseURL, run) {
       await expect(connect).toHaveCount(1);
       if (choice === "MetaMask") await expect(dialog.getByRole("link", { name: choice })).toBeHidden();
       await connect.click();
-      await expect(page.getByRole("heading", { name: "Sign in to FiberNuts" })).toBeVisible();
     };
     await choose();
-    return { page, choose, name, signIn: () => button(page, "Sign in with " + name).click(), failures: () => failures };
+    return { page, choose, failures: () => failures };
   }
   try { await run({ open, restart, devices, dispatches: () => dispatches, idle: now => server.idle(now), evictions }); }
   finally {
@@ -144,17 +148,23 @@ test("different CCC wallets sign into independent accounts without an operator",
   await exercise(browser, baseURL, async ({ open, devices, dispatches, idle, evictions }) => {
     const providers = await Promise.all([simulatedJoyId(), evmAccount(), simulatedExtension("rei"), simulatedExtension("utxoGlobal")]);
     const clients = await Promise.all(providers.map(p => open(p)));
-    await layouts(clients[0].page, "sign in");
-    expect(dispatches()).toBe(0);
     await Promise.all(clients.map(async client => {
-      await client.signIn();
       await expect(client.page.getByRole("heading", { name: "Choose channel funds" })).toBeVisible({ timeout: 10_000 });
+      await expect(client.page.getByLabel("Channel amount")).toHaveValue("");
       expect(client.failures()).toBe(0);
     }));
     expect(providers.map(p => p.signIns)).toEqual([1, 1, 1, 1]);
     expect(devices.size).toBe(4);
     expect(new Set(devices.values()).size).toBe(4);
     expect(dispatches()).toBe(4);
+    await button(clients[0].page, "Home").click();
+    await button(clients[0].page, /Fiber channel setup/).click();
+    await expect(clients[0].page.getByLabel("Channel amount")).toBeVisible();
+    await clients[0].page.reload();
+    await clients[0].choose();
+    await expect(clients[0].page.getByLabel("Channel amount")).toBeVisible();
+    expect(providers[0].signIns).toBe(1);
+    expect(providers[0].prompts).toBe(0);
     await idle(Date.now());
     expect(evictions).toEqual([]);
     await idle(Date.now() + 901_000);
@@ -163,22 +173,110 @@ test("different CCC wallets sign into independent accounts without an operator",
   });
 });
 
+test("a CCC discovery refresh keeps the selected wallet's pending sign-in", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, dispatches }) => {
+    const account = await evmAccount();
+    const pending = Promise.withResolvers();
+    account.beforeSignIn = () => pending.promise;
+    const { page } = await open(account);
+    try {
+      await expect.poll(() => account.signIns).toBe(1);
+      // Changing the connector icon triggers the same discovery pass as its startup timer.
+      await page.evaluate(async () => {
+        const connector = document.querySelector("ccc-connector");
+        connector.icon = location.origin + "/favicon.svg";
+        await connector.updateComplete;
+      });
+      await layouts(page, "pending MetaMask sign-in");
+    } finally { pending.resolve(); }
+    await expect(page.getByLabel("Channel amount")).toBeVisible();
+    expect(account.signIns).toBe(1);
+    expect(dispatches()).toBe(1);
+  });
+});
+
+test("one sign-in request per selection discards a reply after the account changes", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
+    const account = await simulatedExtension("rei");
+    const pending = Promise.withResolvers();
+    account.beforeSignIn = () => pending.promise;
+    const { page } = await open(account);
+    try {
+      await expect.poll(() => account.signIns).toBe(1);
+      await expect(page.getByRole("heading", { name: "Check Rei Wallet" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "CKB testnet wallet" }).locator("code")).toHaveText(account.address);
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await layouts(page, "sign in");
+      await expect(page.getByRole("button", { name: /sign.in|sign in|sign message/i })).toHaveCount(0);
+      await page.evaluate(() => window.replaceWallet("accountsChanged"));
+    } finally { pending.resolve(); }
+    await expect(button(page, "Connect wallet")).toBeEnabled();
+    expect(account.signIns).toBe(1);
+    expect(account.prompts).toBe(0);
+    expect(devices.size).toBe(0);
+    expect(dispatches()).toBe(0);
+  });
+});
+
+test("an expired message waits for a refresh and only requests the fresh signature", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, dispatches }) => {
+    const account = await simulatedExtension("utxoGlobal");
+    const { page } = await open(account, { expired: true });
+    const refresh = button(page, "Refresh sign-in");
+    await expect(refresh).toBeEnabled();
+    expect(account.signIns ?? 0).toBe(0);
+    await refresh.click();
+    await expect(page.getByLabel("Channel amount")).toBeVisible();
+    expect(account.signIns).toBe(1);
+    expect(dispatches()).toBe(1);
+  });
+});
+
+test("a blocked JoyID popup can be retried from the keyboard without reconnecting", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, dispatches }) => {
+    const account = await simulatedJoyId();
+    const install = account.install;
+    account.install = async page => {
+      await install(page);
+      await page.addInitScript(() => {
+        const open = window.open.bind(window);
+        let calls = 0;
+        window.open = (...args) => ++calls === 2 ? null : open(...args);
+      });
+    };
+    const { page } = await open(account);
+    await expect(page.getByText(/browser blocked JoyID/)).toBeVisible();
+    expect(account.signIns ?? 0).toBe(0);
+    expect(dispatches()).toBe(0);
+    const retry = button(page, "Retry sign-in with JoyID");
+    await retry.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByLabel("Channel amount")).toBeVisible();
+    expect(account.requests).toBe(1);
+    expect(account.signIns).toBe(1);
+    expect(account.prompts).toBe(0);
+    expect(dispatches()).toBe(1);
+  });
+});
+
 test("cancelled sign-in leaves no durable account, a lost reply survives reload", async ({ browser, baseURL }) => {
   await exercise(browser, baseURL, async ({ open, restart, devices, dispatches }) => {
     const account = await simulatedJoyId();
-    const { page, choose, signIn, failures } = await open(account, true);
     account.mode = "reject";
-    await signIn();
+    const { page, choose, failures } = await open(account, { loseReply: true });
     await expect(page.getByText(/Sign-in cancelled/)).toBeVisible();
+    await button(page, "Home").click();
+    await button(page, /Fiber channel setup/).click();
+    await expect(button(page, "Retry sign-in with JoyID")).toBeEnabled();
+    expect(account.signIns).toBe(1);
     await button(page, "Disconnect").click();
     account.mode = "wrongChallenge";
     await choose();
-    await signIn();
     await expect(page.getByText(/wallet reply could not be verified/)).toBeVisible();
     expect(devices.size).toBe(0);
     expect(await page.evaluate(async () => (await import("/src/hosted/vault.ts")).Vault.savedWallet())).toBeNull();
     account.mode = "approve";
-    await signIn();
+    await button(page, "Retry sign-in with JoyID").click();
     await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
     expect(devices.size).toBe(1);
     expect(dispatches()).toBe(0);

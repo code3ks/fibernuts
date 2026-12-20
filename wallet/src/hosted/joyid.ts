@@ -1,7 +1,7 @@
 import { ccc } from "@ckb-ccc/ccc";
 import {
-  DappRequestType, PopupTimeoutError, RedirectErrorWithState, signMessageCallback, signMessageWithRedirect,
-  type SignMessageResponseData,
+  DappRequestType, openPopup, PopupTimeoutError, RedirectErrorWithState, signMessageCallback,
+  signMessageWithPopup, signMessageWithRedirect, type SignMessageResponseData,
 } from "@joyid/common";
 import { ChainReader } from "./chain";
 import type { Checkpoint, HostedChannel } from "./channel";
@@ -19,6 +19,22 @@ class JoyIdSigner extends ccc.JoyId.CkbSigner {
   override async connect() {
     try { await super.connect(); }
     catch { throw new Error("Allow pop-ups and approve the connection in JoyID testnet."); }
+  }
+
+  override async signMessageRaw(message: string | ccc.BytesLike) {
+    if (typeof message !== "string") return super.signMessageRaw(message);
+    const address = await this.getInternalAddress();
+    // Let the wallet show a keyboard-accessible retry when the browser blocks
+    // a second popup after connection. Never reopen it without another click.
+    const popup = openPopup();
+    if (!popup) throw new WalletError("PopupBlocked");
+    try {
+      const reply = await signMessageWithPopup({
+        address, challenge: message, isData: false, redirectURL: returnPage(),
+        joyidAppURL: JOYID, name: "FiberNuts", logo: location.origin + "/icon-192.png",
+      }, { popup, timeoutInSeconds: 180 });
+      return JSON.stringify({ signature: reply.signature, alg: reply.alg, message: reply.message });
+    } finally { if (!popup.closed) popup.close(); }
   }
 }
 

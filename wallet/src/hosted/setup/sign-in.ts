@@ -38,12 +38,15 @@ export async function prepareSignIn(client: HostedSigner) {
   return {
     expires,
     async sign(wallet: FundingWallet, current: () => boolean) {
-      check(current() && expires > Date.now(), "ChallengeExpired");
+      const checkRequest = () => {
+        check(current(), "SignerConflict");
+        check(expires > Date.now(), "ChallengeExpired");
+      };
+      checkRequest();
       const account = await wallet.signIn(message);
-      check(current(), "SignerConflict");
-      check(expires > Date.now(), "ChallengeExpired");
+      checkRequest();
       const attestation = await client.proveDevice(message);
-      check(current() && expires > Date.now(), "ChallengeExpired");
+      checkRequest();
       const result = await post(approval.origin, "sign-in", {
         approval, wallet: wallet.lock, nonce, ...attestation, account,
       });

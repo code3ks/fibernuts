@@ -38,7 +38,8 @@ function Entry({ onOpen }: { onOpen: () => void }) {
     <button className="channel-entry" type="button" onClick={onOpen}>
       <Waypoints size={22} aria-hidden="true" />
       <span><strong>{view.point ? "View Fiber channel" : "Fiber channel setup"}</strong>
-        <small>Start or resume on testnet with your own RUSD and CKB</small></span>
+        <small>{view.account || view.point ? "Start or resume on testnet with your own RUSD and CKB"
+          : "Connect to sign in. You’ll review costs before funding."}</small></span>
       <ChevronRight size={18} aria-hidden="true" />
     </button></>
   );
@@ -95,6 +96,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
+  const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault;
+  const preparing = busy === "load" || busy === "signIn" || (action === "load" && !view.config && !view.fault);
   const keyChanged = view.payment && view.payment.mintKey !== view.config?.mintNode;
   const activePayment = view.payment && !view.payment.finished;
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
@@ -104,8 +107,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
 
   useEffect(() => {
-    if (compatible && online && action === "load" && !view.config && !busy && !view.fault) void setup.run(view, "load");
-  }, [compatible, online, view, busy, action]);
+    if (!compatible || !online || busy || view.fault) return;
+    if (action === "load" && !view.config) void setup.run(view, "load");
+    if (signInOnConnect && canStart) void setup.run(view, "signIn");
+  }, [compatible, online, view, busy, action, signInOnConnect, canStart]);
 
   useEffect(() => {
     if (!busy && view.point?.stage !== "ChannelPending") heading.current?.focus({ preventScroll: true });
@@ -193,7 +198,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         </p>}
       <div className="channel-actions">
         {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {action !== "connect" && (!activePayment || action === "register" || action === "load" || canObserve) &&
+        {action !== "connect" && !preparing && !signInOnConnect &&
+          (!activePayment || action === "register" || action === "load" || canObserve) &&
           button(action, !done && !activePayment)}
         {action === "propose" && button("edit")}
         {permitted(view, "reviewClose", now) && button("reviewClose")}
