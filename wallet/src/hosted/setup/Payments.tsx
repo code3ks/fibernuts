@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AmountInput, Button, Notice } from "../../components/Primitives";
-import { isChangePending, type WalletOperation } from "../../domain/operations";
+import { isChangePending, operationNeedsAttention, type WalletOperation } from "../../domain/operations";
 import { fmt, parseAmount, sumProofs } from "../../lib/wallet";
 import { WalletChanged } from "../../lib/storage";
 import type { PaymentView } from "../channel";
@@ -80,7 +80,10 @@ export function Payments({ setup, view, account, ready, online }: {
   const submitted = active && p.prepared;
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
   const unresolved = closing && submitted && !p.balanced;
-  const op = account.snapshot().operations.find(o => o.id === p?.id);
+  const { operations } = account.snapshot();
+  const op = operations.find(o => o.id === p?.id && "hosted" in o && o.hosted?.profile === view.point?.profile);
+  const otherPending = !active && !closing && operations.some(o =>
+    "hosted" in o && o.hosted && o.hosted.profile !== view.point?.profile && operationNeedsAttention(o));
   const completed = p?.finished && p.balanced;
   const busy = view.paying || !!view.busy;
   const disabled = busy || !online || needsAccess(view, Date.now());
@@ -171,7 +174,9 @@ export function Payments({ setup, view, account, ready, online }: {
       {!account.wallet && <p>Waiting for the RUSD mint. Saved channel requests can still be checked.</p>}
       {warning && <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
       {view.paying && <Notice tone="processing">Checking the saved terms and current status. Keep this tab open.</Notice>}
-      {(!closing || active) && <div className="channel-actions">
+      {otherPending ? <Notice tone="recoverable" title="A transfer on another channel needs attention">
+        Open Activity and select that transfer to finish it before starting another.
+      </Notice> : (!closing || active) && <div className="channel-actions">
         {submitted ? !unresolved && <Button disabled={disabled} onClick={() => void resume()}>Check transfer</Button> : active ? <>
           {closing || op?.state === "failed" ? <p>No payment was sent. Finish cancelling this review.</p>
             : expired ? <p>This payment approval expired. No new payment can be sent.</p> : review ? <>

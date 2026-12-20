@@ -57,6 +57,8 @@ and choose **Connect wallet**. On first use, your wallet automatically receives 
 sign-in request. Approve the message to register this browser. Review your
 RUSD amount, CKB reserve and fees before signing a separate funding transaction.
 Keep the original browser data and leave 200 CKB available in one plain cell for recovery.
+Use **Switch wallet** to change funding accounts. Each address keeps its own channel.
+After a reload, open **Fiber channel setup** to choose from your saved accounts.
 See the [wallet and signer guide](wallet/signer/README.md) for supported CCC accounts
 and [testnet LSP](deploy/lsp/README.md) for capacity limits, [health](https://lsp.fibernuts.xyz/healthz)
 and [node identity](https://lsp.fibernuts.xyz/v1/info). SUSD uses a separate mint and external Fiber invoices.

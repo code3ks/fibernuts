@@ -67,15 +67,21 @@ export function WalletProvider(props: ConnectionProps) {
     signersController={discovery} defaultClient={testnet}><Connection {...props} /></ccc.Provider>;
 }
 
-export function ConnectWallet({ view, online }: { view: Progress; online: boolean }) {
+export function ConnectWallet({ view, online, compact }: { view: Progress; online: boolean; compact?: boolean }) {
   const { signerInfo, open, isOpen, disconnect } = ccc.useCcc();
   const connectionError = useContext(ConnectionError);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   const account = view.account;
+  const disabled = isOpen || !online || !!view.busy || view.paying || view.pendingReturn;
   function connect() {
     setError("");
-    try { returnPage(); open(); }
+    setCopied("");
+    try {
+      returnPage();
+      if (account) disconnect();
+      open();
+    }
     catch { setError("Open the wallet on a secure page without a query or fragment."); }
   }
   async function copyAddress(address: string) {
@@ -87,7 +93,7 @@ export function ConnectWallet({ view, online }: { view: Progress; online: boolea
   }
   const issue = error || connectionError;
   return <section className="ckb-account" aria-label="CKB testnet wallet">
-    {account ? <>
+    {account && !compact && <>
       <strong>{account.name} · CKB testnet</strong>
       <code>{account.address}</code>
       <div>
@@ -96,7 +102,9 @@ export function ConnectWallet({ view, online }: { view: Progress; online: boolea
         </Button>
         <Button variant="secondary" disabled={!!view.busy || view.paying} onClick={() => { setCopied(""); setError(""); disconnect(); }}>Disconnect</Button>
       </div>
-    </> : <Button icon={Wallet} disabled={isOpen || !online || !!view.busy || view.paying} busy={!!signerInfo} onClick={connect}>Connect wallet</Button>}
+    </>}
+    <Button icon={Wallet} variant={account || compact ? "secondary" : "primary"} disabled={disabled}
+      busy={!account && !!signerInfo} onClick={connect}>{account ? "Switch wallet" : "Connect wallet"}</Button>
     {issue && <p role="alert">{issue}</p>}
   </section>;
 }
