@@ -58,6 +58,14 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
 };
 
 export function problemMessage(issue: Problem, view: Progress) {
+  if (issue === "Unavailable" && view.point?.stage === "ProposalVerified") {
+    if (view.unavailableService === "chain") {
+      return "The CKB testnet check was interrupted. Continue again to recheck the inputs for this proposal.";
+    }
+    if (view.unavailableService === "lsp") {
+      return "Fiber didn’t confirm the last step. Continue again to check the saved proposal before signing.";
+    }
+  }
   if (issue === "ProviderDisconnected") return view.config?.provider === "joyid"
     ? "JoyID did not connect. Allow pop-ups, open JoyID testnet and try again."
     : "Check that " + provider(view) + " is unlocked on CKB testnet. Reconnect the original account.";
@@ -77,7 +85,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     if (stage === "Closed") return ["Channel closed", "The signer confirmed the closing payout. Your ecash balance is separate."];
     switch (view.point?.problem?.reason) {
       case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your funding wallet."];
-      case "OpeningRejected": return ["Funding stopped", "Fiber cancelled this proposal before signing. No funds moved. Start another setup to get a fresh proposal."];
+      case "OpeningRejected": return ["Funding stopped", "Fiber cancelled this proposal before wallet approval. Start another setup to check your funds and get a fresh proposal."];
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
   }

@@ -75,7 +75,9 @@ It checks for zero open and pending channels and removes the disposable installa
 4. Check funds, request the proposal and review the address, inputs, amount, change
    and fees. **Continue to wallet** signs the two commitments for this exact proposal
    with the device key. **Sign and fund** requests your funding wallet signature.
-   The browser submits only the verified transaction to Fiber for broadcast.
+   If the connection drops, continue with the same proposal. The browser checks
+   where Fiber stopped before asking for another signature. It submits only
+   the verified transaction to Fiber for broadcast.
    The same-tab JoyID return requires an explicit submission.
 5. Wait for confirmation, peer connectivity and the protection check. Keep the tab
    open while signing. **Add cash from channel** and **Cash out to channel** use
@@ -105,6 +107,7 @@ browser entry into `dist/index.html`. The build checks both signer artifacts aga
 [their SHA-256 pins](../scripts/prepare-signer.mjs), fetching missing files from the
 provider at build time. The browser loads the signer from its own origin. When the
 signer changes, rebuild it, verify and publish both artifacts, then update the pins.
+Deploy the gateway with `get_opening_status` support before updating the wallet.
 The separate `build:hosted` target produces `hosted.html` for integration tests.
 Only the configured wallet origin is allowed to use the deployed service.
 
@@ -196,7 +199,7 @@ a private `status.token` with Fiber's `read("lsp")` permission. Only a boolean f
 tenant's bound channel can leave the provider's liveness check. Never expose either
 operator credential to the browser. Keep the original ledger across restarts. It stores
 the unsigned proposal, public keys, approved shutdown lock, request digests and matched
-funding and close acknowledgements. An authenticated retry of an acknowledged request
+watch, funding and close acknowledgements. An authenticated retry of an acknowledged request
 uses the saved receipt. The browser keeps the signed funding transaction and recovery
 commitments in the sealed signer snapshot. Neither service exposes payment or
 `abandon_channel` RPCs.
@@ -226,12 +229,18 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
 2. Inspect `channel.reviewFunding` before approving either signature. Costs show RUSD
    base units and CKB shannons. This implementation accepts a single wallet lock group
    starting at input zero, one peer funding lock and no separate service fee.
-   Reconcile the saved proposal before renewing it or installing a watch. RC2 can
-   remove a failed actor while retaining a matching `FUNDING_ABORTED` record in
-   the pending list. The signer accepts this as `OpeningRejected` only before any
-   commitment review, with no other active opening and all frozen inputs independently
-   confirmed live. Keep the bound signer. A new setup uses fresh keys and references
-   the rejected channel. A missing record or elapsed deadline alone cannot release it.
+   Reconcile the saved proposal before renewing it or installing a watch. One
+   `get_opening_status` request reads the two Fiber channel lists separately and,
+   when needed, both signing queues. A lost status reply allows one repeat after
+   reconciling the saved cursor. Signature submissions require a fresh review on retry.
+   RC2 can remove a failed actor while retaining a matching `FUNDING_ABORTED`
+   record in the pending list. Before wallet handoff, verify the rejection and
+   independently confirm either the unchanged live inputs or a different transaction
+   spending a frozen input at the required depth. If the first commitment review
+   started, also require a removed actor and a matching gateway ledger showing only
+   a watch, with no signing or funding dispatch. A second commitment review blocks
+   this path. Keep the bound signer. A new setup uses fresh keys and references the
+   rejected channel. A missing record or elapsed deadline alone cannot release it.
    For a live proposal install the public watch data with `channel.watch`. Review each opening lane with
    `reviewOpening` and submit only its current ticket with `submitOpening`.
 3. `channel.walletRequest` requires both lanes and a verified local exit. It rechecks

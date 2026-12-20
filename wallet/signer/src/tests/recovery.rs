@@ -300,6 +300,41 @@ pub(super) async fn rejected(private: &[u8], row: &Value, proposal: &Value) {
     reopen(&result.private, &view).await;
 
     let pending = pending_abort(&rejected);
+    let mut spent = proposal["unsigned_funding_tx"].clone();
+    spent["outputs"][0]["lock"] = policy()["wallet"].clone();
+    let conflict = json!({"type":"conflict","spender":mined(&spent)});
+    let mut shallow = conflict.clone();
+    shallow["spender"]["confirmations"] = json!(3);
+    for (chain, node) in [(&shallow, &pending), (&conflict, &Value::Null)] {
+        let blocked = next(private, reconcile(chain, node, false), "ProposalVerified").await;
+        assert_eq!(
+            checkpoint(&blocked.private)["problem"]["reason"],
+            "ChainConflict"
+        );
+        assert!(act(&blocked.private, start()).await.is_err());
+    }
+    let original = json!({"type":"conflict","spender":mined(&proposal["unsigned_funding_tx"])});
+    let mut forged = conflict.clone();
+    forged["spender"]["hash"] = original["spender"]["hash"].clone();
+    spent["inputs"] = json!([]);
+    let unrelated = json!({"type":"conflict","spender":mined(&spent)});
+    for bad in [original, forged, unrelated] {
+        assert!(act(private, reconcile(&bad, &pending, false))
+            .await
+            .is_err());
+    }
+    let stopped = next(
+        private,
+        reconcile(&conflict, &pending, false),
+        "ProposalVerified",
+    )
+    .await;
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"]["reason"],
+        "OpeningRejected"
+    );
+    reopen(&stopped.private, &pending).await;
+
     for field in ["all", "signing", "tower", "online", "protection"] {
         let mut mixed = pending.clone();
         mixed[field] = view[field].clone();
@@ -350,14 +385,45 @@ pub(super) async fn rejected(private: &[u8], row: &Value, proposal: &Value) {
     reopen(&stopped.private, &pending).await;
 }
 
-pub(super) async fn blocks_abort_after_review(private: &[u8], row: &Value, proposal: &Value) {
+pub(super) async fn interrupted_review(
+    private: &[u8],
+    row: &Value,
+    proposal: &Value,
+    remote: bool,
+) {
     let observation = json!({"type":"absent","inputs":inputs(proposal)});
-    assert!(
-        act(private, reconcile(&observation, &pending_abort(row), false))
-            .await
-            .is_err()
-    );
+    let mut pending = pending_abort(row);
+    assert!(act(private, reconcile(&observation, &pending, false))
+        .await
+        .is_err());
     assert!(act(private, start()).await.is_err());
+    let point = checkpoint(private);
+    pending["unsubmitted"] = json!({"operation":point["operation"],"channel_id":row["channel_id"]});
+    for field in ["operation", "channel_id"] {
+        let mut wrong = pending.clone();
+        wrong["unsubmitted"][field] = json!("ab".repeat(32));
+        assert!(act(private, reconcile(&observation, &wrong, false))
+            .await
+            .is_err());
+    }
+    let action = reconcile(&observation, &pending, false);
+    if remote {
+        assert!(act(private, action).await.is_err());
+        return;
+    }
+    let stopped = next(private, action, "ProposalVerified").await;
+    let info = apply(&stopped.private, json!({"type":"inspect"}))
+        .await
+        .unwrap();
+    assert_eq!(output(&info)["unresolved"], false);
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"]["reason"],
+        "OpeningRejected"
+    );
+    assert!(act(&stopped.private, json!({"kind":"watch"}))
+        .await
+        .is_err());
+    reopen(&stopped.private, &pending).await;
 }
 
 fn pending_abort(row: &Value) -> Value {

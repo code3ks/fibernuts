@@ -214,11 +214,12 @@ export class ChannelSetup {
       this.#ticket = undefined;
       const reason = fault(error);
       if (reason === "ProviderDisconnected" && !this.#switchPending) this.#disconnect();
-      if (action === "load" && reason !== "Busy" && reason !== "Unavailable" && !this.#state.pendingReturn) {
+      if (action === "load" && !["Busy", "Unavailable", "SlowDown"].includes(reason) && !this.#state.pendingReturn) {
         this.#return = null;
         this.#returnError = undefined;
       }
-      this.#publish({ fault: reason, approval: undefined });
+      this.#publish({ fault: reason, approval: undefined,
+        unavailableService: error instanceof SignerError ? error.service : undefined });
     } finally {
       if (this.#switchPending) this.#applyAccount();
       else {
@@ -296,10 +297,7 @@ export class ChannelSetup {
       await finish(this.#client.channel);
       this.#publish({ checked: true });
     } catch (error) {
-      if (fault(error) === "Unavailable") {
-        this.#publish({ pendingReturn: true });
-        throw error;
-      }
+      if (["Unavailable", "SlowDown"].includes(fault(error))) this.#publish({ pendingReturn: true });
       throw error;
     } finally {
       if (!this.#state.pendingReturn) this.#return = null;
@@ -429,12 +427,12 @@ export class ChannelSetup {
   }
 
   async #checkProposal(client: HostedSigner, point: Checkpoint) {
-    const { checkpoint: current, nodeObserved } = await client.channel.observe(point);
+    const { checkpoint: current, nodeObserved, nodeError } = await client.channel.observe(point);
     if (terminal(current)) this.#publish({ review: undefined, approval: undefined });
     else {
       check(current.stage === "ProposalVerified" && current.binding, "RecoveryRequired");
       check(current.problem?.reason !== "ChainConflict", "ChainConflict");
-      check(nodeObserved, "Unavailable");
+      if (!nodeObserved) throw nodeError ?? new SignerError("Unavailable", "lsp");
     }
     return current;
   }
@@ -470,15 +468,20 @@ export class ChannelSetup {
         return null;
       });
       current();
-      if (!lane) {
+      if (lane) {
+        check(lanes.size < 2 && !lanes.has(lane.transition), "RecoveryRequired");
+        lanes.add(lane.transition);
+        await client.submitOpening(lane.ticket);
+        current();
+        point = channel.checkpoint!;
+      }
+      // After the second receipt, walletRequest itself checks the verified
+      // exit, the two empty signing queues and the live funding inputs.
+      if (!lane || lane.transition === "SendCommitmentSigned") {
         await channel.walletRequest(point);
         point = channel.checkpoint!;
         break;
       }
-      check(lanes.size < 2 && !lanes.has(lane.transition), "RecoveryRequired");
-      lanes.add(lane.transition);
-      await client.submitOpening(lane.ticket);
-      point = channel.checkpoint!;
     }
     current();
     check(point.stage === "AwaitingWalletSignature", "SignerConflict");

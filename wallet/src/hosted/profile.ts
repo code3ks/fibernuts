@@ -66,7 +66,7 @@ export type SignerFault = "Busy" | "StorageFailure" | "ScopeMismatch" | "SignerC
   | "InsufficientCapacity" | "InsufficientRecovery" | "InsufficientRUSD" | "ChainConflict" | "ProtectionUnavailable" | "RouteCapacity";
 
 export class SignerError extends Error {
-  constructor(readonly reason: SignerFault) {
+  constructor(readonly reason: SignerFault, readonly service?: "chain" | "lsp") {
     super(reason);
   }
 }

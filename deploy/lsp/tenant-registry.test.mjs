@@ -341,6 +341,76 @@ function syntheticRequest(node, lock, script) {
   };
 }
 
+test("opening status binds both inventories and queues, and reports a watch-only abort only before dispatch", async t => {
+  const channel_id = "0x" + hash(), request_id = "0x" + hash();
+  const ctx = { local_amount: "0xf4240", remote_amount: "0x0", remote_funding_key: "02" + hash(),
+    remote_settlement_key: "03" + hash() };
+  const signing = { channel_id, status: { type: "SignatureRequired", transition: "CompleteReceivedCommitment",
+    request_id, content: { v2: { channel_id } },
+    settlement: { local_amount: ctx.local_amount, remote_amount: ctx.remote_amount, tlcs: [] } } };
+  const tower = { channel_id, status: { type: "NoSignatureRequired" } };
+  let all = [], pending = [];
+  const { reserve, message, send, token, approval, calls, restart } = fixture(t, (method, params) => {
+    if (method === "list_channels") return { channels: params.only_pending ? pending : all };
+    if (method === "open_channel_with_external_funding") return { channel_id, opening_context: ctx, unsigned_funding_tx: {} };
+    if (method === "create_watch_channel") return null;
+    if (method === "get_channel_signing_status") return signing;
+    if (method === "get_watchtower_signing_status") return tower;
+    if (method === "submit_channel_signature") throw new Error("lost dispatch reply");
+    throw new Error("unexpected method");
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params) => {
+    const call = message(head, { method, params, bearer: digest(token) });
+    head = call.id;
+    return send(call, token);
+  };
+  const { intent } = reserve(head).params;
+  const { operation } = intent;
+  const script = { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args };
+  const request = syntheticRequest(approval.node, { code_hash: "0x" + hash(), hash_type: "type", args: "0xaa" }, script);
+  await dispatch("open_channel_with_external_funding", { intent, request, supersedes: null });
+  const status = async overrides => JSON.parse((await dispatch("get_opening_status",
+    { operation, channel_id, signing: true, ...overrides })).result);
+  const before = calls.length;
+  await assert.rejects(status({ operation: hash() }), denied(409));
+  await assert.rejects(status({ channel_id: "0x" + hash() }), denied(409));
+  await assert.rejects(status({ signing: 1 }), denied(409));
+  await assert.rejects(status({ tenant: approval.tenant }), denied(403));
+  assert.equal(calls.length, before);
+  const stopped = { channel_id, pubkey: approval.node, is_public: false, is_acceptor: false, is_one_way: false,
+    state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" }, channel_features: "0x1", enabled: false,
+    local_balance: ctx.local_amount, remote_balance: "0x0", pending_tlcs: [], offered_tlc_balance: "0x0",
+    received_tlc_balance: "0x0", channel_outpoint: null, funding_udt_type_script: null,
+    shutdown_transaction_hash: null, latest_commitment_transaction_hash: null };
+  pending = [stopped];
+  assert.equal((await status()).unsubmitted, undefined);
+  const keys = request.external_channel_signer.base_public_keys;
+  const watch = { operation, request: { channel_id, channel_features: "0x1",
+    funding_udt_type_script: script, local_funding_pubkey: keys.funding_pubkey, local_settlement_key_pubkey: keys.tlc_base_key,
+    remote_funding_pubkey: ctx.remote_funding_key, remote_settlement_key: ctx.remote_settlement_key,
+    settlement_data: signing.status.settlement } };
+  await dispatch("create_watch_channel", watch);
+  restart();
+  assert.equal((await dispatch("create_watch_channel", watch)).result, "null");
+  assert.equal(calls.filter(m => m === "create_watch_channel").length, 1);
+  assert.deepEqual((await status()).unsubmitted, { operation, channel_id });
+  pending = [{ ...stopped, pending_tlcs: [{}] }];
+  await assert.rejects(status(), denied(409));
+  all = pending = [{ channel_id, state: { state_name: "SigningCommitment" } }];
+  const lists = { all: { channels: all }, pending: { channels: pending } };
+  assert.deepEqual(await status({ signing: false }), lists);
+  assert.deepEqual(await status(), { ...lists, signing, tower });
+  await assert.rejects(dispatch("submit_channel_signature", { operation, request: {
+    channel_id, request_id, partial_signature: "0x" + hash(), next_material: null } }), /lost dispatch reply/);
+  restart();
+  all = [];
+  pending = [stopped];
+  assert.equal((await status()).unsubmitted, undefined);
+});
+
 test("an expired opening can read a cached proposal but needs fresh approval for any dispatch", async t => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);

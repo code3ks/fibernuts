@@ -4,8 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 // Vercel builds the wallet without a Rust toolchain. Only these two pinned
 // outputs of signer/build.sh may be bundled. Browsers load both same-origin.
 const pins = {
-  "fibernuts_signer.js": "96b7429c3a53fceeaf8e083e6c4484e20e3540718404860999a7c50ee10936b0",
-  "fibernuts_signer_bg.wasm": "76104f784dad2818bd29b23b3a7b1724456df15bb16279d82ab000b4840e23d9",
+  "fibernuts_signer.js": "0dab8d3dc484293abdc28d0a987aebe856ba41086d2f1168ac7c50ad2a158865",
+  "fibernuts_signer_bg.wasm": "2ef56a06f99cd7af75e9bab4935d2063cdbad7b9d7d07a3e0fe7ec7bf237e680",
 };
 const dir = new URL("../signer/target/browser/", import.meta.url);
 await mkdir(dir, { recursive: true });
