@@ -96,6 +96,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const issue = view.fault ?? (problem?.status === "Recoverable" && problem.reason !== "UnknownOutcome" ? problem.reason : null);
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
   const choosing = action === "connect" || action === "signIn" || action === "load";
+  const rejected = action === "another" && problem?.reason === "OpeningRejected";
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
   const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault;
@@ -198,9 +199,9 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {pending ? <details className="channel-receipt">
         <summary>View funding details{view.intent && " · " + exact(view.intent.amount) + " RUSD"}</summary>
         <FundingDetails view={view} />
-      </details> : !["connect", "load", "signIn"].includes(action) && <FundingDetails view={view} />}
+      </details> : !choosing && !rejected && <FundingDetails view={view} />}
       {action === "signIn" && <p className="channel-saved">Your channel key stays in this browser. Keep its data. You’ll see the amount and fees before funding.</p>}
-      {view.config && !["connect", "load", "signIn"].includes(action) && <div className="channel-trust">
+      {view.config && !choosing && !rejected && <div className="channel-trust">
         <p><strong>You supply the RUSD and CKB.</strong> Your ecash balance stays separate.
           The mint controls redemption. An online LSP proves neither liquidity nor solvency.</p>
         <p>Your wallet signs the funding transaction. This browser holds your channel key. The LSP cannot restore it.</p>
@@ -208,7 +209,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {busy ? <Notice tone="processing" title="In progress">
         {(busy === "propose" || busy === "resume") && "Fiber is preparing the same proposal. This can take a minute. "}
         Keep this tab open until the step finishes.</Notice>
-        : view.point && !activePayment && !view.paying && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
+        : view.point && !rejected && !activePayment && !view.paying && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
           Progress is saved in this browser. You can return here to check again.
         </p>}
       <div className="channel-actions">

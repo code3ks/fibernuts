@@ -221,11 +221,18 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    `channel.renewOpening(checkpoint, expires)` to approve a fresh deadline for the same
    operation. After a lost renewal reply, retry with the saved `channel.intent.expires`.
    The first acknowledgment advances the checkpoint revision once. Refresh the checkpoint
-   before continuing. Renewal preserves keys, witnesses and earlier signatures and cannot submit funding.
+   before continuing. Renewal preserves keys, witnesses and earlier signatures. It cannot
+   submit funding or extend Fiber's external funding timeout.
 2. Inspect `channel.reviewFunding` before approving either signature. Costs show RUSD
    base units and CKB shannons. This implementation accepts a single wallet lock group
    starting at input zero, one peer funding lock and no separate service fee.
-   Install the public watch data with `channel.watch`. Review each opening lane with
+   Reconcile the saved proposal before renewing it or installing a watch. RC2 can
+   remove a failed actor while retaining a matching `FUNDING_ABORTED` record in
+   the pending list. The signer accepts this as `OpeningRejected` only before any
+   commitment review, with no other active opening and all frozen inputs independently
+   confirmed live. Keep the bound signer. A new setup uses fresh keys and references
+   the rejected channel. A missing record or elapsed deadline alone cannot release it.
+   For a live proposal install the public watch data with `channel.watch`. Review each opening lane with
    `reviewOpening` and submit only its current ticket with `submitOpening`.
 3. `channel.walletRequest` requires both lanes and a verified local exit. It rechecks
    every frozen input against the independent RPC before each wallet handoff. Its

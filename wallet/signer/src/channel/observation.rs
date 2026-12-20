@@ -27,6 +27,11 @@ struct Protection {
     protected_until: u64,
 }
 
+enum AbortCheck {
+    BeforeSigning,
+    AfterDispatch(Hash256),
+}
+
 impl Node {
     fn idle(&self, id: Hash256) -> bool {
         let expected = json!({"channel_id":id,"status":{"type":"NoSignatureRequired"}});
@@ -106,7 +111,7 @@ impl Node {
         Ok((row, status))
     }
 
-    fn aborted(&self, journal: &Journal, state: &State, exit: Option<Hash256>) -> Result<bool> {
+    fn aborted(&self, journal: &Journal, state: &State, check: AbortCheck) -> Result<bool> {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (all, pending) = inventory::current(state, &self.all, &self.pending)?;
         let Some(row) = pending.get(&id) else {
@@ -117,16 +122,25 @@ impl Node {
             || row
                 .latest_commitment_transaction_hash
                 .as_ref()
-                .is_some_and(|h| Some(h.0) != exit.map(|e| e.0))
+                .is_some_and(|h| !matches!(check, AbortCheck::AfterDispatch(exit) if exit.0 == h.0))
             || !clear(row)
         {
             return Ok(false);
         }
         if all.contains_key(&id) {
-            return self.row(journal, state).map(|_| true);
+            let actor = self.row(journal, state)?;
+            return Ok(matches!(check, AbortCheck::AfterDispatch(_)) || self.idle(actor.channel_id));
         }
-        // After actor cleanup RC2 emits a pending-only tombstone without an
-        // outpoint or asset. It can corroborate an independent spend, never prove one.
+        // RC2 deletes the failed actor, so there is no signing status to query.
+        // Never mix evidence from a live actor with a pending-only record.
+        if matches!(check, AbortCheck::BeforeSigning)
+            && (self.signing.is_some()
+                || self.tower.is_some()
+                || self.online.is_some()
+                || self.protection.is_some())
+        {
+            return Ok(false);
+        }
         Ok(pending.len() == 1 && all.is_empty() && journal.tombstone(state, row))
     }
 }
@@ -149,6 +163,8 @@ impl Journal {
             && row.channel_outpoint.is_none()
             && row.funding_udt_type_script.is_none()
             && !row.enabled
+            && row.tlc_expiry_delta == 0
+            && row.tlc_fee_proportional_millionths == 0
             && row.local_balance.to_string() == self.terms.amount
             && row.latest_commitment_transaction_hash.is_none()
             && row.remote_balance == 0
@@ -462,17 +478,18 @@ impl Journal {
             if !chain.inputs_live(&self.inputs) {
                 self.point.problem(Reason::ChainConflict)?;
             } else if let Some(node) = node {
-                let row = node.row(self, state)?;
                 if stage == ProposalVerified
                     && !self.bound(state)?.unresolved()
-                    && node.idle(binding.channel_id)
-                    && node.aborted(self, state, None)?
+                    && node.aborted(self, state, AbortCheck::BeforeSigning)?
                 {
                     self.evidence =
-                        Some(json!({"rejection":"FUNDING_ABORTED","channel":row.channel_id}));
+                        Some(json!({"rejection":"FUNDING_ABORTED","channel":binding.channel_id}));
                     self.point
                         .advance(stage, Some(Problem::Failed(Failure::OpeningRejected)))?;
-                } else if matches!(
+                    return Ok(Value::Null);
+                }
+                let row = node.row(self, state)?;
+                if matches!(
                     row.state,
                     ChannelState::Closed(_) | ChannelState::ShuttingDown(_)
                 ) {
@@ -535,7 +552,9 @@ impl Journal {
                 let exit = self.exit(session).await?;
                 if stage <= FundingSubmitted
                     && spender.confirmations >= depth
-                    && node.is_some_and(|n| n.aborted(self, state, Some(exit)) == Ok(true))
+                    && node.is_some_and(|n| {
+                        n.aborted(self, state, AbortCheck::AfterDispatch(exit)) == Ok(true)
+                    })
                 {
                     self.evidence =
                         Some(json!({"conflict":spender.anchor(),"input":input.out_point}));

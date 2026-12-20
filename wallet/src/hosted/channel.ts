@@ -255,7 +255,7 @@ export class HostedChannel {
     });
   }
 
-  async #node(signal: AbortSignal, monitor?: ProtectionMonitor) {
+  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, beforeWatch = false) {
     const { rpc } = this.#owner;
     const point = this.checkpoint!;
     check(point?.binding, "SignerConflict");
@@ -264,6 +264,9 @@ export class HostedChannel {
     const pending = await rpc.send("list_channels", { only_pending: true }, signal);
     const row = JSON.parse(all)?.channels?.find((c: { channel_id: string }) => c.channel_id === channel_id);
     if (!row || (row.state?.state_name === "Closed" && point.stage !== "ProposalVerified")) return { all, pending };
+    // An unsigned opening may have no watch yet. A retained closed actor
+    // still needs both signing statuses before we can accept a rejection.
+    if (beforeWatch && row.state?.state_name !== "Closed") return { all, pending };
     const signing = await rpc.send("get_channel_signing_status", { channel_id }, signal);
     const tower = await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
     const online = row.state?.state_name === "ChannelReady" &&
@@ -418,7 +421,7 @@ export class HostedChannel {
     if (identity.expires && !identity.registering) {
       try {
         await this.#owner.rpc.recover(signal);
-        node = await this.#node(signal, monitor);
+        node = await this.#node(signal, monitor, this.checkpoint?.stage === "ProposalVerified");
       } catch (error) { failure = error; }
     }
     signal.throwIfAborted();
@@ -437,7 +440,7 @@ export class HostedChannel {
       const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
         ? JSON.parse(node.signing)?.status : undefined;
       const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
-      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature };
+      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node };
     }, true);
   }
 

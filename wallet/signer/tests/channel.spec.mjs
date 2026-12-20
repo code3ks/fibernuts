@@ -59,6 +59,13 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
   await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
     let opens = 0, signatures = 0, submissions = 0, closes = 0, closingPolls = 0;
     let row, online = false, submitted, opening;
+    const aborted = [];
+    let watches = 0;
+    const abortOpening = () => {
+      aborted.push({ ...row, state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" },
+        channel_outpoint: null, funding_udt_type_script: null, enabled: false, failure_detail: "Funding aborted" });
+      row = undefined;
+    };
     const idle = { channel_id, status: { type: "NoSignatureRequired" } };
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
@@ -66,7 +73,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       if (payments?.started && payments.handles(method)) return payments.rpc(method, args, row, idle);
       switch (method) {
         case "list_channels":
-          return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
+          return { channels: args.only_pending ? [...aborted, ...(row && !submissions ? [row] : [])] : row ? [row] : [] };
         case "open_channel_with_external_funding":
           opens++;
           if (enrollDevice) {
@@ -78,6 +85,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           row = vectors[0].row;
           return proposal;
         case "create_watch_channel":
+          watches++;
           if ("local_settlement_key" in args) throw new Error("Unexpected secret");
           return null;
         case "get_channel_signing_status":
@@ -117,6 +125,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       await page.evaluate(tx => { window.spent = true; window.payout = tx; }, { ...tx, hash });
     };
     await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
+      abortOpening, watchCount: () => watches,
       counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
@@ -216,6 +225,10 @@ for (const provider of ["rei", "utxoGlobal"]) {
 
 test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
+});
+
+test("Review recovers pending-only unsigned aborts on Continue and reload", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedExtension("rei"), withChannel, "aborted");
 });
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {

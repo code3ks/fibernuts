@@ -298,6 +298,79 @@ pub(super) async fn rejected(private: &[u8], row: &Value, proposal: &Value) {
         "OpeningRejected"
     );
     reopen(&result.private, &view).await;
+
+    let pending = pending_abort(&rejected);
+    for field in ["all", "signing", "tower", "online", "protection"] {
+        let mut mixed = pending.clone();
+        mixed[field] = view[field].clone();
+        assert!(
+            act(private, reconcile(&observation, &mixed, false))
+                .await
+                .is_err(),
+            "{field}"
+        );
+    }
+    let failed = serde_json::from_str::<Value>(pending["pending"].as_str().unwrap()).unwrap();
+    let hash = json!(format!("0x{}", "55".repeat(32)));
+    for (field, value) in [
+        ("state", row["state"].clone()),
+        ("channel_id", hash.clone()),
+        ("pubkey", json!(Privkey::from(&[3; 32]).pubkey())),
+        ("local_balance", json!("0x1")),
+        ("offered_tlc_balance", json!("0x1")),
+        ("latest_commitment_transaction_hash", hash.clone()),
+        ("shutdown_transaction_hash", hash),
+        ("enabled", json!(true)),
+    ] {
+        let mut wrong = failed.clone();
+        wrong["channels"][0][field] = value;
+        let mut node = pending.clone();
+        node["pending"] = json!(wrong.to_string());
+        assert!(
+            act(private, reconcile(&observation, &node, false))
+                .await
+                .is_err(),
+            "{field}"
+        );
+    }
+    let empty = json!({"all":pending["all"],"pending":pending["all"]});
+    assert!(act(private, reconcile(&observation, &empty, false))
+        .await
+        .is_err());
+    let stopped = next(
+        &unknown.private,
+        reconcile(&observation, &pending, false),
+        "ProposalVerified",
+    )
+    .await;
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"],
+        json!({"status":"Failed","reason":"OpeningRejected"})
+    );
+    reopen(&stopped.private, &pending).await;
+}
+
+pub(super) async fn blocks_abort_after_review(private: &[u8], row: &Value, proposal: &Value) {
+    let observation = json!({"type":"absent","inputs":inputs(proposal)});
+    assert!(
+        act(private, reconcile(&observation, &pending_abort(row), false))
+            .await
+            .is_err()
+    );
+    assert!(act(private, start()).await.is_err());
+}
+
+fn pending_abort(row: &Value) -> Value {
+    let mut failed = row.clone();
+    failed["state"] = json!(ChannelState::Closed(CloseFlags(
+        CloseFlags::FUNDING_ABORTED
+    )));
+    failed["enabled"] = json!(false);
+    failed["channel_outpoint"] = Value::Null;
+    failed["funding_udt_type_script"] = Value::Null;
+    failed["latest_commitment_transaction_hash"] = Value::Null;
+    json!({"all":json!({"channels":[]}).to_string(),
+        "pending":json!({"channels":[failed]}).to_string()})
 }
 
 async fn reopen(private: &[u8], view: &Value) {
@@ -813,13 +886,7 @@ async fn close_and_abort(
             "Recoverable"
         );
     }
-    let mut tombstone = row.clone();
-    tombstone["enabled"] = json!(false);
-    tombstone["channel_outpoint"] = Value::Null;
-    tombstone["funding_udt_type_script"] = Value::Null;
-    tombstone["latest_commitment_transaction_hash"] = Value::Null;
-    let mut only_pending = node_view(dispatch, &tombstone, true);
-    only_pending["all"] = json!(json!({"channels":[]}).to_string());
+    let only_pending = pending_abort(&row);
     let retired = next(
         dispatch,
         reconcile(&conflict, &only_pending, false),
