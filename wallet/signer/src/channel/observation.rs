@@ -14,6 +14,7 @@ pub(crate) struct Node {
     all: String,
     pending: String,
     unsubmitted: Option<Unsubmitted>,
+    stopped: Option<Stopped>,
     signing: Option<String>,
     tower: Option<String>,
     online: Option<bool>,
@@ -27,6 +28,13 @@ struct Unsubmitted {
     channel_id: Hash256,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Stopped {
+    operation: String,
+    binding: Binding,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Protection {
@@ -36,7 +44,7 @@ struct Protection {
 }
 
 enum AbortCheck {
-    BeforeSigning,
+    BeforeFunding,
     AfterDispatch(Hash256),
 }
 
@@ -67,7 +75,9 @@ impl Node {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (mut all, mut pending) = inventory::current(state, &self.all, &self.pending)?;
         let row = all.remove(&id).ok_or(PENDING)?;
-        if !inventory::matches_binding(state, journal.bound(state)?, &row)
+        if self.stopped.is_some()
+            || self.unsubmitted.is_some()
+            || !inventory::matches_binding(state, journal.bound(state)?, &row)
             || row.state.is_pending() != pending.contains_key(&id)
             || pending
                 .remove(&id)
@@ -124,7 +134,7 @@ impl Node {
         let id = hex::encode(channel_id.0);
         let (all, pending) = inventory::current(state, &self.all, &self.pending)?;
         if let Some(record) = &self.unsubmitted {
-            if !matches!(check, AbortCheck::BeforeSigning)
+            if !matches!(check, AbortCheck::BeforeFunding)
                 || record.operation != journal.point.operation
                 || record.channel_id != channel_id
                 || all.contains_key(&id)
@@ -132,11 +142,27 @@ impl Node {
                 return Err(CONFLICT);
             }
         }
-        if matches!(check, AbortCheck::BeforeSigning) {
+        if let Some(stopped) = &self.stopped {
+            if self.unsubmitted.is_some()
+                || self.signing.is_some()
+                || self.tower.is_some()
+                || self.online.is_some()
+                || self.protection.is_some()
+                || stopped.operation != journal.point.operation
+                || stopped.binding != journal.binding()?
+                || !journal.bound(state)?.local_signed()
+                || all.contains_key(&id)
+            {
+                return Err(CONFLICT);
+            }
+        } else if matches!(check, AbortCheck::BeforeFunding) {
             let bound = journal.bound(state)?;
             // The first local response can be durable before it reaches the
             // gateway. Require its watch-only ledger and a removed actor.
-            if bound.remote_started() || (bound.unresolved() && self.unsubmitted.is_none()) {
+            if journal.point.stage != ProposalVerified
+                || bound.remote_started()
+                || (bound.unresolved() && self.unsubmitted.is_none())
+            {
                 return Ok(false);
             }
         }
@@ -159,7 +185,7 @@ impl Node {
         }
         // RC2 deletes the failed actor, so there is no signing status to query.
         // Never mix evidence from a live actor with a pending-only record.
-        if matches!(check, AbortCheck::BeforeSigning)
+        if matches!(check, AbortCheck::BeforeFunding)
             && (self.signing.is_some()
                 || self.tower.is_some()
                 || self.online.is_some()
@@ -510,9 +536,9 @@ impl Journal {
         let stage = self.point.stage;
         let binding = self.binding()?;
         let depth = self.policy.confirmations;
-        if stage < FundingDispatchRecorded {
-            let live = chain.inputs_live(&self.inputs);
-            if let (ProposalVerified, Some(node)) = (stage, node) {
+        let live = chain.inputs_live(&self.inputs);
+        if stage < FundingDispatchRecorded || (self.funding_held && live) {
+            if let Some(node) = node {
                 let conflict = match &chain.observation {
                     Observation::Conflict { spender } if spender.confirmations >= depth => {
                         Some((spender, self.conflicting_input(spender)?))
@@ -520,7 +546,7 @@ impl Journal {
                     _ => None,
                 };
                 if (live || conflict.is_some())
-                    && node.aborted(self, state, AbortCheck::BeforeSigning)?
+                    && node.aborted(self, state, AbortCheck::BeforeFunding)?
                 {
                     let mut evidence =
                         json!({"rejection":"FUNDING_ABORTED","channel":binding.channel_id});
@@ -531,12 +557,23 @@ impl Journal {
                     if let Some(record) = &node.unsubmitted {
                         evidence["watch_only"] = json!(record.operation);
                     }
+                    if let Some(stopped) = &node.stopped {
+                        evidence["stopped"] = json!(stopped);
+                    }
+                    // An unused wallet return must never revive a stopped proposal.
+                    self.continuation = None;
                     self.evidence = Some(evidence);
-                    self.point
-                        .advance(stage, Some(Problem::Failed(Failure::OpeningRejected)))?;
+                    let failure = if self.funding_held {
+                        Failure::FundingAborted
+                    } else {
+                        Failure::OpeningRejected
+                    };
+                    self.point.advance(stage, Some(Problem::Failed(failure)))?;
                     return Ok(Value::Null);
                 }
             }
+        }
+        if stage < FundingDispatchRecorded {
             if !live {
                 self.point.problem(Reason::ChainConflict)?;
             } else if let Some(node) = node {
@@ -573,6 +610,11 @@ impl Journal {
                     self.check_exit(state, session, node).await?;
                     if !node.protected(self, now) {
                         return Err("Protection unavailable");
+                    }
+                    // The vault commits this transition before returning the bytes.
+                    if self.funding_held {
+                        self.funding_held = false;
+                        self.point.bump()?;
                     }
                     return Ok(
                         json!({"channel_id":binding.channel_id,"signed_funding_tx":self.signed}),

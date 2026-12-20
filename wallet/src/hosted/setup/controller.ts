@@ -21,6 +21,10 @@ export interface WalletAccount {
 }
 
 const approvalWindow = 10 * 60_000;
+// RC2's shorter external funding window is a hint to read status only.
+const fundingWindow = 5 * 60_000;
+const beforeFunding = (point: Checkpoint) =>
+  point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature";
 const joyIdProfile = "fibernuts.joyid-return-profile";
 
 function options(lock: HostedProfile["wallet"]) {
@@ -212,6 +216,17 @@ export class ChannelSetup {
       await this.#advance(action, view, ticket, amount);
     } catch (error) {
       this.#ticket = undefined;
+      const client = this.#client;
+      const saved = client?.channel.checkpoint;
+      // The actor can expire between the last review and the wallet click.
+      // Reconcile the original opening without repeating the wallet prompt.
+      if (client && saved && saved.operation === view.point?.operation && beforeFunding(saved) &&
+          generation === this.#generation && !this.#switchPending && ["review", "wallet", "redirect"].includes(action) &&
+          ["RecoveryRequired", "SignerConflict"].includes(fault(error))) {
+        try {
+          if (terminal(await this.#checkProposal(client, saved))) return;
+        } catch (observed) { error = observed; }
+      }
       const reason = fault(error);
       if (reason === "ProviderDisconnected" && !this.#switchPending) this.#disconnect();
       if (action === "load" && !["Busy", "Unavailable", "SlowDown"].includes(reason) && !this.#state.pendingReturn) {
@@ -277,7 +292,7 @@ export class ChannelSetup {
     const point = channel.checkpoint;
     if (point?.binding && !terminal(point)) {
       this.#publish({ review: await channel.reviewFunding(point) });
-      if (point.stage === "ProposalVerified" && !needsAccess(this.#state, Date.now())) {
+      if (beforeFunding(point) && !this.#return && !needsAccess(this.#state, Date.now())) {
         await this.#checkProposal(client, point);
       }
     }
@@ -292,16 +307,19 @@ export class ChannelSetup {
 
   async #finishReturn() {
     const finish = this.#return;
-    check(finish && this.#client, "SignerConflict");
+    const client = this.#client;
+    check(finish && client, "SignerConflict");
     try {
-      await finish(this.#client.channel);
-      this.#publish({ checked: true });
+      await finish(client.channel);
     } catch (error) {
       if (["Unavailable", "SlowDown"].includes(fault(error))) this.#publish({ pendingReturn: true });
       throw error;
     } finally {
       if (!this.#state.pendingReturn) this.#return = null;
     }
+    // Consume the one-use return before doing any further network work.
+    // A late redirect can arrive after Fiber has already cancelled.
+    await this.#observe(client, client.channel.checkpoint!, false);
   }
 
   async #advance(action: Exclude<Action, "connect">, view: Progress, ticket?: string, amount?: string) {
@@ -315,7 +333,7 @@ export class ChannelSetup {
     const point = channel.checkpoint;
     if (action === "another") {
       check(terminal(point));
-      return this.#publish({ another: true, review: undefined });
+      return this.#publish({ another: true, review: undefined, stopped: false, fundingCheckAt: undefined });
     }
     if (action === "signIn" || action === "register") {
       if (action === "signIn") {
@@ -332,9 +350,13 @@ export class ChannelSetup {
         if (!client.status.expires || !point?.binding) throw error;
         const reason = fault(error);
         // Normal inventory validation requires a live actor. Only the bound
-        // signer can establish an unsigned rejection after actor cleanup.
-        if (point.stage === "ProposalVerified" && (reason === "SignerConflict" || reason === "RecoveryRequired")) {
-          if (terminal(await this.#checkProposal(client, channel.checkpoint!))) return;
+        // signer can establish a rejection after actor cleanup.
+        if (reason === "SignerConflict" || reason === "RecoveryRequired") {
+          if (beforeFunding(point) && terminal(await this.#checkProposal(client, channel.checkpoint!))) return;
+          if (point.stage === "FundingDispatchRecorded") {
+            await this.#observe(client, channel.checkpoint!, false);
+            if (terminal(channel.checkpoint)) return;
+          }
         }
         if (reason !== "RecoveryRequired") throw error;
       }
@@ -376,7 +398,8 @@ export class ChannelSetup {
           await channel.open(saved);
         }
       }
-      this.#publish({ review: await channel.reviewFunding(channel.checkpoint!) });
+      this.#publish({ review: await channel.reviewFunding(channel.checkpoint!),
+        fundingCheckAt: action === "propose" ? Date.now() + fundingWindow : undefined });
       return;
     }
     check(point && !terminal(point), "SignerConflict");
@@ -396,7 +419,7 @@ export class ChannelSetup {
       }
       case "decline": await channel.decline(point); return;
       case "renew": case "sync": {
-        const current = point.stage === "ProposalVerified" ? await this.#checkProposal(client, point) : point;
+        const current = beforeFunding(point) ? await this.#checkProposal(client, point) : point;
         if (terminal(current)) return;
         await channel.renewOpening(current, action === "sync" ? channel.intent!.expires : Date.now() + approvalWindow);
         if (current.binding) this.#publish({ review: await channel.reviewFunding(channel.checkpoint!) });
@@ -422,17 +445,26 @@ export class ChannelSetup {
           generation === this.#generation && this.#wallet === wallet, "SignerConflict");
         return this.#observe(client, signed, true);
       }
-      case "check": case "submit": return this.#observe(client, point, action === "submit");
+      case "check":
+        if (beforeFunding(point)) {
+          await this.#checkProposal(client, point);
+          return;
+        }
+        return this.#observe(client, point, false);
+      case "submit": return this.#observe(client, point, true);
     }
   }
 
   async #checkProposal(client: HostedSigner, point: Checkpoint) {
-    const { checkpoint: current, nodeObserved, nodeError } = await client.channel.observe(point);
-    if (terminal(current)) this.#publish({ review: undefined, approval: undefined });
+    const { checkpoint: current, nodeObserved, nodeError, openedAt } = await client.channel.observe(point);
+    if (terminal(current)) this.#publish({ review: undefined, approval: undefined, fundingCheckAt: undefined });
     else {
-      check(current.stage === "ProposalVerified" && current.binding, "RecoveryRequired");
+      check(beforeFunding(current) && current.binding, "RecoveryRequired");
       check(current.problem?.reason !== "ChainConflict", "ChainConflict");
       if (!nodeObserved) throw nodeError ?? new SignerError("Unavailable", "lsp");
+      const now = Date.now();
+      this.#publish({ fundingCheckAt: openedAt && openedAt <= now && openedAt + fundingWindow > now
+        ? openedAt + fundingWindow : undefined });
     }
     return current;
   }
@@ -449,6 +481,11 @@ export class ChannelSetup {
         channel.checkpoint.binding.funding_tx_hash === reviewed.binding.funding_tx_hash, "SignerConflict");
     };
     let point = channel.checkpoint!;
+    if (point.stage === "AwaitingWalletSignature") {
+      point = await this.#checkProposal(client, point);
+      if (terminal(point)) return;
+      current();
+    }
     // One user decision covers the two device commitments for this exact
     // proposal. Never sign a different opening or auto-retry a lost reply.
     const lanes = new Set<string>();
@@ -499,8 +536,8 @@ export class ChannelSetup {
       if (lease) readyUntil = Math.min(Date.now() + 30_000, lease.protected_until);
       return lease;
     };
-    const { checkpoint: current, canSubmit, needsCloseSignature } = submit
-      ? { checkpoint: await channel.submitFunding(point, monitor), canSubmit: false, needsCloseSignature: false }
+    const { checkpoint: current, canSubmit, needsCloseSignature, stopped } = submit
+      ? { checkpoint: await channel.submitFunding(point, monitor), canSubmit: false, needsCloseSignature: false, stopped: false }
       : await channel.observe(point, monitor);
     // After a reload only the signer's persisted, exact close approval
     // can answer a waiting peer. Never send a second shutdown here.
@@ -508,6 +545,7 @@ export class ChannelSetup {
     if (!terminal(current) && !this.#state.review) {
       this.#publish({ review: await channel.reviewFunding(current) });
     }
-    this.#publish({ checked: canSubmit, readyUntil });
+    this.#publish({ checked: canSubmit, readyUntil, stopped, fundingCheckAt: undefined,
+      ...(terminal(current) && current.stage === "FundingDispatchRecorded" ? { review: undefined } : {}) });
   }
 }

@@ -78,7 +78,9 @@ It checks for zero open and pending channels and removes the disposable installa
    If the connection drops, continue with the same proposal. The browser checks
    where Fiber stopped before asking for another signature. It submits only
    the verified transaction to Fiber for broadcast.
-   The same-tab JoyID return requires an explicit submission.
+   The same-tab JoyID return requires an explicit submission. Fiber can cancel
+   after five minutes. If the wallet confirms **Funding stopped**, choose
+   **Start another setup** to review a new proposal.
 5. Wait for confirmation, peer connectivity and the protection check. Keep the tab
    open while signing. **Add cash from channel** and **Cash out to channel** use
    the custodial RUSD mint. Your RUSD ecash and on-chain wallet are separate.
@@ -107,7 +109,8 @@ browser entry into `dist/index.html`. The build checks both signer artifacts aga
 [their SHA-256 pins](../scripts/prepare-signer.mjs), fetching missing files from the
 provider at build time. The browser loads the signer from its own origin. When the
 signer changes, rebuild it, verify and publish both artifacts, then update the pins.
-Deploy the gateway with `get_opening_status` support before updating the wallet.
+Deploy the gateway with `get_opening_status` and `confirm_unfunded_opening`
+support before updating the wallet.
 The separate `build:hosted` target produces `hosted.html` for integration tests.
 Only the configured wallet origin is allowed to use the deployed service.
 
@@ -234,20 +237,26 @@ identify a spend. An incomplete indexer search leaves the operation unresolved.
    when needed, both signing queues. A lost status reply allows one repeat after
    reconciling the saved cursor. Signature submissions require a fresh review on retry.
    RC2 can remove a failed actor while retaining a matching `FUNDING_ABORTED`
-   record in the pending list. Before wallet handoff, verify the rejection and
-   independently confirm either the unchanged live inputs or a different transaction
-   spending a frozen input at the required depth. If the first commitment review
-   started, also require a removed actor and a matching gateway ledger showing only
-   a watch, with no signing or funding dispatch. A second commitment review blocks
-   this path. Keep the bound signer. A new setup uses fresh keys and references the
-   rejected channel. A missing record or elapsed deadline alone cannot release it.
+   record in the pending list. Verify the rejection and independently confirm
+   unchanged live inputs or a different transaction spending a frozen input at
+   the required depth. After commitment review starts, require a removed actor
+   and matching gateway evidence. A watch-only ledger can resolve an interrupted
+   first review. After either commitment is sent, `confirm_unfunded_opening`
+   checks the operation, channel, funding hash and both inventories. It records
+   a rejection that prevents late dispatch only if no funding attempt exists.
+   Keep the bound signer. A new setup uses fresh keys and references the rejected
+   channel. A missing record or elapsed deadline alone cannot release it.
    For a live proposal install the public watch data with `channel.watch`. Review each opening lane with
    `reviewOpening` and submit only its current ticket with `submitOpening`.
 3. `channel.walletRequest` requires both lanes and a verified local exit. It rechecks
    every frozen input against the independent RPC before each wallet handoff. Its
    continuation can accept one sign-only return through `channel.recordFunding`.
-   This operation stores the signed bytes. `channel.submitFunding` rechecks the
-   independent chain, current tenant request and protection before sending those
+   This operation stores the signed bytes. Until their first release, the
+   signer can still record `FundingAborted` with the gateway rejection above
+   and all inputs live. It durably clears this permission before returning the
+   bytes. Older signed records without this marker remain potentially submitted.
+   `channel.submitFunding` rechecks the independent chain, current tenant
+   request and protection before sending those
    bytes to Fiber for broadcast. On timeout, restore and call `channel.reconcile`
    before considering a retry. Never sign a replacement to resolve uncertainty.
 4. Inspect both stage and problem. A past `ChannelReady` checkpoint cannot authorize

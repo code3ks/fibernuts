@@ -60,9 +60,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
     let opens = 0, signatures = 0, submissions = 0, closes = 0, closingPolls = 0;
     let row, online = false, submitted, opening;
     const aborted = [];
-    let watches = 0;
+    let watches = 0, lane = 0;
+    const nearDeadline = () => {
+      const created = "0x" + (Date.now() - 295_000).toString(16);
+      for (const { row } of vectors) row.created_at = created;
+      complete.created_at = created;
+    };
     const abortOpening = () => {
       aborted.push({ ...row, state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" },
+        latest_commitment_transaction_hash: null, remote_balance: "0x0",
+        tlc_expiry_delta: "0x0", tlc_fee_proportional_millionths: "0x0",
         channel_outpoint: null, funding_udt_type_script: null, enabled: false, failure_detail: "Funding aborted" });
       row = undefined;
     };
@@ -76,6 +83,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           return { channels: args.only_pending ? [...aborted, ...(row && !submissions ? [row] : [])] : row ? [row] : [] };
         case "open_channel_with_external_funding":
           opens++;
+          lane = 0;
           if (enrollDevice) {
             opening = args.external_channel_signer;
             if (payments) payments.opening = opening;
@@ -90,16 +98,17 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           return null;
         case "get_channel_signing_status":
           if (closes) closingPolls++;
-          return vectors[signatures]?.status ?? idle;
+          return vectors[lane]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
           if (enrollDevice) {
             const checked = await syntheticChannel(wallet, opening, {
-              index: signatures, status: vectors[signatures].status, response: args,
+              index: lane, status: vectors[lane].status, response: args,
             });
             if (checked !== true) throw new Error("Unverified signature");
-          } else if (args.partial_signature !== vectors[signatures]?.partial) throw new Error("Wrong signature");
-          row = vectors[++signatures]?.row ?? complete;
+          } else if (args.partial_signature !== vectors[lane]?.partial) throw new Error("Wrong signature");
+          signatures++;
+          row = vectors[++lane]?.row ?? complete;
           return { type: "Applied" };
         case "submit_signed_funding_tx":
           submissions++;
@@ -125,7 +134,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       await page.evaluate(tx => { window.spent = true; window.payout = tx; }, { ...tx, hash });
     };
     await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
-      abortOpening, watchCount: () => watches,
+      abortOpening, nearDeadline, watchCount: () => watches,
       counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
@@ -204,6 +213,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           throw new Error("Synthetic interruption after local signature");
         }
         if (method === window.losePayment && !params.request?.dry_run && response.ok) {
+          if (window.skipBeforeLoss > 0) { window.skipBeforeLoss--; return response; }
           window.losePayment = null;
           throw new Error("Synthetic response loss");
         }
@@ -236,13 +246,21 @@ test("a closed channel keeps its original cash-out change recoverable after relo
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
 });
 
-test("Review recovers pending-only unsigned aborts on Continue and reload", async ({ baseURL }) => {
+test("Review recovers aborts before approval and with a locally held signature", async ({ baseURL }) => {
   await exerciseSetup(baseURL, await simulatedExtension("rei"), withChannel, "aborted");
 });
 
 test("JoyID Continue recovers an interrupted commitment and never resends an accepted signature", async ({ baseURL }) => {
   test.setTimeout(90_000);
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "interrupted");
+});
+
+test("the peer deadline rechecks the saved proposal without prompting or opening another channel", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "deadline");
+});
+
+test("a late JoyID redirect is consumed once without offering funding for a stopped peer", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "late");
 });
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {

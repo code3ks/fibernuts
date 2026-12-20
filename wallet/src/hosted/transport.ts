@@ -1,7 +1,8 @@
 import { check, type Approval, type HostedProfile, randomId, sha256, SignerError, utf8 } from "./profile";
 import type { Vault } from "./vault";
+import type { Binding } from "./channel";
 
-type Method = "register" | "head" | "list_channels" | "get_opening_status" | "get_channel_signing_status"
+type Method = "register" | "head" | "list_channels" | "get_opening_status" | "confirm_unfunded_opening" | "get_channel_signing_status"
   | "send_payment" | "get_payment" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
   | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
@@ -14,6 +15,7 @@ export interface OpeningStatus {
   signing?: string;
   tower?: string;
   unsubmitted?: { operation: string; channel_id: string };
+  stopped?: { operation: string; binding: Binding };
 }
 
 function base64url(data: Uint8Array) {
@@ -93,6 +95,18 @@ export class Transport {
     }
     check(Object.keys(data).length === 2, "UnknownData");
     return result;
+  }
+
+  async confirmUnfunded(operation: string, binding: Binding, signal: AbortSignal): Promise<OpeningStatus | null> {
+    const raw = await this.send("confirm_unfunded_opening", { operation, ...binding }, signal);
+    const data = JSON.parse(raw);
+    if (data === null) return null;
+    const { all, pending, stopped } = data;
+    check(Array.isArray(all?.channels) && Array.isArray(pending?.channels) && Object.keys(data).length === 3 &&
+      stopped?.operation === operation && Object.keys(stopped).length === 2 &&
+      stopped.binding?.channel_id === binding.channel_id && stopped.binding.funding_tx_hash === binding.funding_tx_hash &&
+      Object.keys(stopped.binding).length === 2, "UnknownData");
+    return { all: JSON.stringify(all), pending: JSON.stringify(pending), stopped };
   }
 
   async send(method: Method, params: unknown, signal: AbortSignal, protectedUntil?: number): Promise<string> {

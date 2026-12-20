@@ -260,20 +260,27 @@ export class HostedChannel {
     });
   }
 
-  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, beforeWatch = false): Promise<NodeStatus> {
+  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, observing = false): Promise<NodeStatus> {
     const { rpc } = this.#owner;
     const point = this.checkpoint!;
     check(point?.binding, "SignerConflict");
     const { channel_id } = point.binding;
-    if (point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature") {
-      return rpc.openingStatus(point.operation, channel_id, !beforeWatch, signal);
-    }
-    const all = await rpc.send("list_channels", { include_closed: true }, signal);
-    const pending = await rpc.send("list_channels", { only_pending: true }, signal);
+    const beforeWatch = observing && point.stage === "ProposalVerified";
+    const opening = point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature" ||
+      point.stage === "FundingDispatchRecorded"
+      ? await rpc.openingStatus(point.operation, channel_id, !beforeWatch, signal) : undefined;
+    const all = opening?.all ?? await rpc.send("list_channels", { include_closed: true }, signal);
+    const pending = opening?.pending ?? await rpc.send("list_channels", { only_pending: true }, signal);
     const row = JSON.parse(all)?.channels?.find((c: { channel_id: string }) => c.channel_id === channel_id);
+    if (observing && opening && !row && !opening.unsubmitted && JSON.parse(pending).channels.some(
+      (c: { channel_id: string; state?: { state_flags?: string } }) =>
+        c.channel_id === channel_id && c.state?.state_flags === "FUNDING_ABORTED")) {
+      return await rpc.confirmUnfunded(point.operation, point.binding, signal) ?? opening;
+    }
+    if (opening && point.stage !== "FundingDispatchRecorded") return opening;
     if (!row || row.state?.state_name === "Closed") return { all, pending };
-    const signing = await rpc.send("get_channel_signing_status", { channel_id }, signal);
-    const tower = await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
+    const signing = opening?.signing ?? await rpc.send("get_channel_signing_status", { channel_id }, signal);
+    const tower = opening?.tower ?? await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
     const online = row.state?.state_name === "ChannelReady" &&
       await rpc.send("channel_online", { channel_id }, signal) === "true";
     const protection = monitor ? await monitor(point, signal) : null;
@@ -426,7 +433,7 @@ export class HostedChannel {
     if (identity.expires && !identity.registering) {
       try {
         await this.#owner.rpc.recover(signal);
-        node = await this.#node(signal, monitor, this.checkpoint?.stage === "ProposalVerified");
+        node = await this.#node(signal, monitor, true);
       } catch (error) { failure = error; }
     }
     signal.throwIfAborted();
@@ -446,7 +453,11 @@ export class HostedChannel {
       const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
         ? JSON.parse(node.signing)?.status : undefined;
       const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
-      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node, nodeError };
+      const opening = node && (expected.stage === "ProposalVerified" || expected.stage === "AwaitingWalletSignature")
+        ? JSON.parse(node.all).channels.find((row: { channel_id: string }) => row.channel_id === expected.binding?.channel_id)
+        : undefined;
+      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node, nodeError,
+        openedAt: opening ? Number(opening.created_at) : undefined, stopped: !!node?.stopped };
     }, true);
   }
 

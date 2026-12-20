@@ -5,6 +5,7 @@ import { script } from "../chain";
 import type { Checkpoint, FundingReview } from "../channel";
 import { PUDGE, RUSD } from "../profile";
 import { protectionMonitor, supportsSetup } from "./config";
+import { guidance, problemMessage } from "./guidance";
 import { exact, nextAction, parsePrincipal, permitted, ready, type Progress } from "./progress";
 
 const binding = { funding_tx_hash: "funding", channel_id: "channel" };
@@ -83,6 +84,22 @@ describe("hosted setup", () => {
     for (const stage of ["FundingSubmitted", "ChannelPending", "Closing"] as const) {
       expect(nextAction({ ...retry, point: { ...point, stage } }, 100)).toBe("check");
     }
+  });
+
+  it("separates a peer cancellation from proof that the signer never released funding", () => {
+    const saved: Progress = { ...view, stopped: true, point: { ...point, stage: "FundingDispatchRecorded" } };
+    expect(nextAction(saved, 100)).toBe("check");
+    expect(guidance(saved, "check", false)[1]).toMatch(/earlier submission/);
+    for (const stage of ["ProposalVerified", "AwaitingWalletSignature", "FundingDispatchRecorded"] as const) {
+      const problem: Checkpoint["problem"] = { status: "Failed",
+        reason: stage === "FundingDispatchRecorded" ? "FundingAborted" : "OpeningRejected" };
+      const stopped = { ...view, point: { ...point, stage, problem } };
+      expect(nextAction(stopped, 100)).toBe("another");
+      expect(guidance(stopped, "another", false)[0]).toBe("Funding stopped");
+      expect(permitted(stopped, "check", 100)).toBe(false);
+      expect(permitted(stopped, "submit", 100)).toBe(false);
+    }
+    expect(problemMessage("RecoveryRequired", view)).toMatch(/same proposal/);
   });
 
   it("requires a live, unexpired, problem-free observation for readiness", () => {
