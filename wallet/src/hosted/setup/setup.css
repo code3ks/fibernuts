@@ -32,6 +32,55 @@
 .channel-steps .complete { border-color: var(--primary); color: var(--primary); }
 .channel-steps [aria-current]:not(.complete) { border-color: var(--accent); color: var(--accent-hover); font-weight: 700; }
 
+.funding-wallets {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  display: grid;
+  gap: 8px;
+}
+
+.funding-wallets legend { margin-bottom: 10px; padding: 0; }
+.funding-wallets label {
+  display: grid;
+  grid-template-columns: 44px 1fr auto;
+  align-items: center;
+  min-height: 52px;
+  padding-right: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-medium);
+  font-size: 15px;
+  cursor: pointer;
+}
+.funding-wallets span { color: var(--ink-muted); font-size: 13px; }
+.funding-wallets label:has(:checked) {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+.funding-wallets label:has(:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }
+.funding-wallets input {
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  appearance: none;
+  display: grid;
+  place-items: center;
+  cursor: inherit;
+}
+.funding-wallets input::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--ink-muted);
+  background: var(--surface);
+}
+.funding-wallets input:checked::before { border: 5px solid var(--primary); }
+.funding-wallets:disabled label { cursor: not-allowed; }
+
 .channel-terms p, .channel-saved, .channel-trust {
   font-size: 13px;
   color: var(--ink-muted);

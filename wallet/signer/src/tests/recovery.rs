@@ -196,7 +196,11 @@ pub(super) async fn bind(private: &[u8], proposal: &Value) -> Transition {
         ),
         (
             "/unsigned_funding_tx/cell_deps/0/dep_type",
-            json!("dep_group"),
+            match proposal["unsigned_funding_tx"]["cell_deps"][0]["dep_type"].as_str() {
+                Some("code") => json!("dep_group"),
+                Some("dep_group") => json!("code"),
+                _ => panic!("unexpected dependency type in funding fixture"),
+            },
         ),
         ("/unsigned_funding_tx/outputs/0/type", Value::Null),
         (

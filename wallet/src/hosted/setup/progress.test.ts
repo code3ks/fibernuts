@@ -14,7 +14,7 @@ const profile = { mint: PUBLIC_RUSD_MINT, unit: "rusd" as const, asset: RUSD, or
 const intent = { operation: point.operation, expires: 200, counterparty: profile.node, asset: RUSD,
   amount: "1000000", tenant: point.tenant, chain: PUDGE };
 const view: Progress = { point, intent, connected: true, phase: "SignerReady", expiry: 300,
-  config: { address: "address", profile, preview: true } };
+  config: { address: "address", profile, preview: true, provider: "joyid" } };
 
 describe("hosted setup", () => {
   it("keeps testnet RUSD and CKB values exact, including the smallest fee and the u128 limit", () => {
@@ -54,6 +54,17 @@ describe("hosted setup", () => {
     expect(permitted(attempted, "resume", 200)).toBe(true);
     expect(nextAction(attempted, 199)).toBe("resume");
     expect(nextAction({ ...view, pendingReturn: true }, 100)).toBe("retryReturn");
+  });
+
+  it("offers same-tab signing only for an approved JoyID review", () => {
+    const signing = { ...view, approval: "wallet" as const, point: { ...point, stage: "AwaitingWalletSignature" as const } };
+    expect(permitted(signing, "redirect", 100)).toBe(true);
+    for (const provider of ["rei", "utxoGlobal"] as const) {
+      const native = { ...signing, config: { ...view.config!, provider } };
+      expect(permitted(native, "wallet", 100)).toBe(true);
+      expect(permitted(native, "redirect", 100)).toBe(false);
+      expect(permitted({ ...native, connected: false }, "wallet", 100)).toBe(false);
+    }
   });
 
   it("never offers a fresh signature for signed bytes, including through reload and recovery", () => {

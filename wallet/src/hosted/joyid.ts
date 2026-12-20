@@ -3,87 +3,40 @@ import {
   DappRequestType, PopupTimeoutError, RedirectErrorWithState, signMessageCallback, signMessageWithRedirect,
   type SignMessageResponseData,
 } from "@joyid/common";
-import { ChainReader, matches, script, type Cell } from "./chain";
-import type { ChannelConfig, Checkpoint, HostedChannel } from "./channel";
-import { account, checkProfile, JOYID, joyIdDependencies, signedFunding, signingRequest, testnet, walletResult,
-  type Account } from "./joyid-transaction";
-import { check, hex, randomId, RUSD, sha256, type HostedProfile } from "./profile";
-
-export class JoyIdError extends Error {
-  constructor(readonly reason: "ProviderDisconnected" | "SignatureRejected" | "WalletTimeout" | "InvalidWalletResponse") {
-    super(reason);
-  }
-}
-
-function returnPage() {
-  const url = new URL(location.href);
-  check(window.isSecureContext && !url.search && !url.hash && !url.username && !url.password);
-  return location.href;
-}
-
-// RC2's SDK pads shutdown args to 58 bytes. Each script consumes its code
-// hash, hash type and args. The capacity field is 8 bytes and RUSD uses 16.
-export function fundingPlan(cells: Cell[], amount: string,
-  policy: Pick<ChannelConfig["policy"], "minimum_shutdown_fee" | "max_fee" | "max_reserve">) {
-  check(typeof amount === "string" && /^[1-9][0-9]{0,38}$/.test(amount) && BigInt(amount) < 1n << 128n);
-  const target = BigInt(amount);
-  const occupied = (args: number) => BigInt(8 + 33 + args + 33 + 32 + 16) * 100_000_000n;
-  const plainCell = BigInt(8 + 33 + 22) * 100_000_000n;
-  const cap = BigInt(policy.max_fee);
-  const reserve = occupied(58) + BigInt(policy.minimum_shutdown_fee);
-  check(reserve <= BigInt(policy.max_reserve));
-  const selected: Cell[] = [];
-  let rusd = 0n, capacity = 0n;
-  for (const cell of cells) {
-    if (!matches(cell.output.type, script(RUSD))) continue;
-    check(/^0x[0-9a-f]{32}$/.test(cell.data), "UnknownData");
-    check(BigInt(cell.output.capacity) >= occupied(22), "InsufficientCapacity");
-    rusd += ccc.numLeFromBytes(cell.data);
-    capacity += BigInt(cell.output.capacity);
-    selected.push(cell);
-    if (rusd >= target) break;
-  }
-  check(rusd >= target && rusd < 1n << 128n, "InsufficientRUSD");
-  const changeCapacity = rusd > target ? occupied(22) : 0n;
-  const minimum = reserve + changeCapacity;
-  // RC2's CapacityBalancer does not donate small change to fees. Allow
-  // an exact fee match, otherwise budget for a separate plain CKB cell.
-  for (const cell of cells) {
-    if (capacity >= minimum + plainCell + cap) break;
-    if (cell.output.type !== null || cell.data !== "0x") continue;
-    check(BigInt(cell.output.capacity) >= plainCell, "InsufficientCapacity");
-    capacity += BigInt(cell.output.capacity);
-    selected.push(cell);
-  }
-  const plainChangeMinimum = capacity > minimum + cap ? plainCell : 0n;
-  const available = capacity - minimum - plainChangeMinimum;
-  check(available > 0n && capacity < 1n << 64n && selected.length <= 64, "InsufficientCapacity");
-  return { selected, amount, reserve, changeCapacity, plainChangeMinimum, changeRusd: rusd - target,
-    capacity, feeBudget: available < cap ? available : cap };
-}
+import { ChainReader } from "./chain";
+import type { Checkpoint, HostedChannel } from "./channel";
+import { testnet } from "./funding-transaction";
+import { FundingWallet, returnPage, WalletError } from "./funding-wallet";
+import { account, checkProfile, JOYID, joyIdDependencies, signedFunding, signingRequest, type Account } from "./joyid-transaction";
+import { check, hex, sha256 } from "./profile";
 
 function redirectState(point: Checkpoint, continuation: string, address: string, challenge: string) {
   return sha256(JSON.stringify(["joyid-funding-v1", returnPage(), point.profile, point.tenant, point.operation,
     point.binding!.channel_id, point.binding!.funding_tx_hash, continuation, address, challenge]));
 }
 
-interface Review {
-  channel: HostedChannel;
-  session: symbol;
-  point: Checkpoint;
-  expires: number;
-  ticket: string;
-}
-
-export class JoyIdWallet {
-  readonly #signer: ccc.JoyId.CkbSigner;
-  readonly #owner: Account;
-  #review?: Review;
-  #busy = false;
+export class JoyIdWallet extends FundingWallet {
+  static readonly dependencies = joyIdDependencies;
 
   private constructor(signer: ccc.JoyId.CkbSigner, owner: Account) {
-    this.#signer = signer;
-    this.#owner = owner;
+    super({
+      signer, address: owner.address, wallet: owner.wallet, witnessSize: 129,
+      async connected() {
+        if (!await signer.isConnected()) throw new WalletError("ProviderDisconnected");
+        const address = await signer.getInternalAddress();
+        check(address === owner.address && address.startsWith("ckt1"));
+        const identity = JSON.parse(await signer.getIdentity());
+        check(identity.keyType === "main_key" && "0x" + identity.publicKey === owner.publicKey);
+      },
+      verifyProfile: (profile, signal) => checkProfile(owner, profile, signal),
+      signedFunding: (request, lock) => signedFunding(owner, request, lock),
+      timeout: error => error instanceof PopupTimeoutError,
+      async redirect(point, continuation, challenge, redirectURL) {
+        const state = await redirectState(point, continuation, owner.address, challenge);
+        return () => signMessageWithRedirect({ address: owner.address, challenge, state, redirectURL,
+          joyidAppURL: JOYID, requestNetwork: "nervos", name: "FiberNuts", logo: location.origin + "/icon-192.png" });
+      },
+    });
   }
 
   static async connect() {
@@ -91,109 +44,12 @@ export class JoyIdWallet {
     // Never restore an unverified account from CCC's default localStorage repo.
     const signer = new ccc.JoyId.CkbSigner(testnet, "FiberNuts", location.origin + "/icon-192.png", JOYID,
       undefined, { async get() { return undefined; }, async set() {} });
-    try { await signer.connect(); } catch { throw new JoyIdError("ProviderDisconnected"); }
+    try { await signer.connect(); } catch { throw new WalletError("ProviderDisconnected"); }
     const identity = JSON.parse(await signer.getIdentity());
     check(identity.keyType === "main_key");
     const wallet = new JoyIdWallet(signer, await account("0x" + identity.publicKey));
-    await wallet.#connected();
+    await wallet.checkConnection();
     return wallet;
-  }
-
-  get address() { return this.#owner.address; }
-  get lock() { return { ...this.#owner.wallet }; }
-  static readonly dependencies = joyIdDependencies;
-
-  async disconnect() {
-    this.#review = undefined;
-    await this.#signer.disconnect();
-  }
-
-  async #connected() {
-    if (!await this.#signer.isConnected()) throw new JoyIdError("ProviderDisconnected");
-    const address = await this.#signer.getInternalAddress();
-    check(address === this.address && address.startsWith("ckt1"));
-    const identity = JSON.parse(await this.#signer.getIdentity());
-    check(identity.keyType === "main_key" && "0x" + identity.publicKey === this.#owner.publicKey);
-  }
-
-  async verifyProfile(profile: HostedProfile, signal?: AbortSignal) {
-    await this.#connected();
-    return checkProfile(this.#owner, profile, signal);
-  }
-
-  async discover(channel: HostedChannel, amount: string, signal = new AbortController().signal) {
-    const config = await this.verifyProfile(channel.profile, signal);
-    const cells = await new ChainReader(config, signal).fundingCells(script(this.lock));
-    return fundingPlan(cells, amount, config.policy);
-  }
-
-  // RC2 selects its own inputs. The estimate cannot authorize a proposal.
-  async open(channel: HostedChannel, expected: Checkpoint) {
-    const intent = channel.intent;
-    check(intent && expected.operation === intent.operation && expected.stage === "FundingReview", "SignerConflict");
-    await this.discover(channel, intent.amount);
-    await this.#connected();
-    return channel.open(expected);
-  }
-
-  async review(channel: HostedChannel, expected: Checkpoint) {
-    check(!this.#busy, "Busy");
-    this.#review = undefined;
-    const point = structuredClone(expected);
-    const session = channel.session;
-    check(point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature", "SignerConflict");
-    const profile = channel.profile;
-    await this.verifyProfile(profile);
-    const review = await channel.reviewFunding(point);
-    check(review.intent.expires > Date.now(), "ReapprovalRequired");
-    const ticket = randomId();
-    check(session === channel.session, "SignerConflict");
-    this.#review = { ticket, channel, session, point, expires: review.intent.expires };
-    return { ...review, ticket, address: this.address, profile,
-      outpoint: { tx_hash: review.binding.funding_tx_hash, index: "0x0" },
-      recovery: "Keep this device and its channel signer. JoyID alone cannot recover the channel." };
-  }
-
-  async sign(ticket: string, method: "popup" | "redirect" = "popup") {
-    check(!this.#busy, "Busy");
-    const review = this.#review;
-    check(review && review.ticket === ticket && (method === "popup" || method === "redirect"), "SignerConflict");
-    this.#review = undefined;
-    this.#busy = true;
-    try {
-      const { channel, expires, session } = review;
-      const current = () => {
-        check(session === channel.session, "SignerConflict");
-        check(expires > Date.now(), "ReapprovalRequired");
-      };
-      current();
-      await this.verifyProfile(channel.profile);
-      current();
-      const { proposal, inputs, continuation } = await channel.walletRequest(review.point, true);
-      const point = channel.checkpoint!;
-      check(point.binding?.channel_id === proposal.channel_id && point.stage === "AwaitingWalletSignature", "SignerConflict");
-      const request = await signingRequest(this.#owner, point.binding, proposal.unsigned_funding_tx, inputs);
-      await this.#connected();
-      const redirectURL = returnPage();
-      if (method === "redirect") {
-        const state = await redirectState(point, continuation, this.address, request.challenge);
-        current();
-        signMessageWithRedirect({ address: this.address, challenge: request.challenge, state, redirectURL,
-          joyidAppURL: JOYID, requestNetwork: "nervos", name: "FiberNuts", logo: location.origin + "/icon-192.png" });
-        return point;
-      }
-      let returned: ccc.Transaction;
-      current();
-      try { returned = await this.#signer.signOnlyTransaction(request.tx); }
-      catch (error) {
-        await this.#connected();
-        if (error instanceof PopupTimeoutError) throw new JoyIdError("WalletTimeout");
-        throw new JoyIdError("SignatureRejected");
-      }
-      const signed = await signedFunding(this.#owner, request, walletResult(request, returned));
-      await this.#connected();
-      return await channel.recordFunding(point, continuation, signed);
-    } finally { this.#busy = false; }
   }
 }
 
@@ -240,7 +96,7 @@ export function takeJoyIdReturn() {
   let data: SignMessageResponseData;
   try { data = signMessageCallback(url.href); }
   catch (error) {
-    throw new JoyIdError(error instanceof RedirectErrorWithState ? "SignatureRejected" : "InvalidWalletResponse");
+    throw new WalletError(error instanceof RedirectErrorWithState ? "SignatureRejected" : "InvalidWalletResponse");
   }
   check(data?.keyType === "main_key" && data.alg === -7 &&
     (data.requestNetwork === undefined || data.requestNetwork === "nervos") &&
@@ -252,7 +108,7 @@ export function takeJoyIdReturn() {
     try {
       owner = await account("0x" + hex(bytes(data.pubkey)));
       lock = "0x01" + owner.publicKey.slice(2) + hex(compact(bytes(data.signature))) + hex(bytes(data.message));
-    } catch { throw new JoyIdError("InvalidWalletResponse"); }
+    } catch { throw new WalletError("InvalidWalletResponse"); }
     check(!("address" in data) || data.address === owner.address);
     const config = await checkProfile(owner, channel.profile);
     const { continuation, inputs, proposal } = await channel.pendingWallet(point);

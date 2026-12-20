@@ -117,8 +117,12 @@ export class Vault {
   // The private wallet has one approved device. A changed profile or an
   // ambiguous store must never send a returning user through new enrollment.
   static async profileId(profile: HostedProfile): Promise<string | null> {
+    return (await this.matchProfile([profile]))?.id ?? null;
+  }
+
+  static async matchProfile(profiles: HostedProfile[]) {
     check(window.isSecureContext && navigator.locks && window.indexedDB && crypto.subtle, "StorageFailure");
-    const context = await sha256(JSON.stringify(profile));
+    const contexts = await Promise.all(profiles.map(p => sha256(JSON.stringify(p))));
     const db = await database();
     try {
       const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
@@ -127,10 +131,11 @@ export class Vault {
         request.onerror = () => reject(new SignerError("StorageFailure"));
       });
       if (!keys.length) return null;
-      check(keys.length === 1 && keys[0] === context, "SignerConflict");
+      const context = keys[0];
+      check(keys.length === 1 && typeof context === "string" && contexts.includes(context), "SignerConflict");
       const stored = await access(db, context);
       check(stored && digest(stored.device?.id), "SignerConflict");
-      return stored.device.id;
+      return { id: stored.device.id, profile: profiles[contexts.indexOf(context)] };
     } finally { db.close(); }
   }
 

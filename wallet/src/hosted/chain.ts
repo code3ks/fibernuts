@@ -140,6 +140,15 @@ export class ChainReader {
     return deps;
   }
 
+  // The standard CKB lock uses a fixed Pudge genesis dep group.
+  async requireDepGroup(point: OutPoint) {
+    await this.anchorTip();
+    const live = await this.rpc<{ status: string; cell?: { output: Cell["output"] } }>(
+      "get_live_cell", point, false, true);
+    check(live?.status === "live" && live.cell?.output?.type === null, "ChainConflict");
+    await this.verifyAnchors();
+  }
+
   async fundingCells(wallet: Script) {
     await this.anchorTip();
     const search = { script: wallet, script_type: "lock", script_search_mode: "exact", with_data: true };

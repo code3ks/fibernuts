@@ -1,13 +1,14 @@
 import type { Checkpoint, FundingReview, PaymentView } from "../channel";
 import type { Phase } from "../client";
-import type { JoyIdError, fundingPlan } from "../joyid";
+import type { WalletError, fundingPlan } from "../funding-wallet";
 import type { OpeningIntent, SignerFault } from "../profile";
-import type { SetupConfig } from "./config";
+import type { SetupConfig, WalletId } from "./config";
 
-export type SetupFault = SignerFault | JoyIdError["reason"] | "WalletMismatch" | "InvalidAmount";
+export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" | "InvalidAmount";
 
 export interface Progress {
   config?: Omit<SetupConfig, "monitor">;
+  choices?: WalletId[];
   phase?: Phase;
   connected: boolean;
   expiry?: number | null;
@@ -103,7 +104,7 @@ export function permitted(s: Progress, action: Action, now: number) {
   switch (action) {
     case "disconnect": return s.connected;
     case "edit": return next === "propose";
-    case "redirect": return next === "wallet";
+    case "redirect": return next === "wallet" && s.config?.provider === "joyid";
     case "resume": return next === "resume" || (next === "renew" && !!s.attempted);
     case "decline": return s.point?.stage === "FundingReview" && !s.attempted && !terminal(s.point);
     case "check": return !!s.point?.binding && !terminal(s.point);

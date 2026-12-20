@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SUSD_TESTNET_SCRIPT } from "../lib/mint-profiles";
 import { script, type Cell } from "./chain";
-import { fundingPlan } from "./joyid";
+import { fundingPlan } from "./funding-wallet";
 import { RUSD } from "./profile";
 
 const policy = { minimum_shutdown_fee: 100_000_000, max_reserve: 19_000_000_000, max_fee: 10_000 };

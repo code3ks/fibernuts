@@ -5,6 +5,7 @@ import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
 import { simulatedJoyId } from "./joyid.mjs";
+import { simulatedExtension } from "./native-wallet.mjs";
 import { exerciseSetup } from "./setup.mjs";
 
 const schema = new URL("../../../docs/hosted-channel-checkpoint.schema.json", import.meta.url);
@@ -135,6 +136,10 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       window.fetch = async (url, init) => {
         if (url === "https://chain.invalid") {
           const { id, method, params } = JSON.parse(init.body);
+          if (method === "get_cells" && window.changeDuringEstimate) {
+            window.changeDuringEstimate = false;
+            window.replaceWallet("accountsChanged");
+          }
           const hash = point()?.binding?.funding_tx_hash ?? fundingHash;
           const block = "0x" + "77".repeat(32);
           let result;
@@ -196,6 +201,13 @@ for (const method of ["popup", "redirect"]) {
   test("hosted setup with JoyID " + method + " " + outcome, async ({ baseURL }) => {
     test.setTimeout(90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
+  });
+}
+
+for (const provider of ["rei", "utxoGlobal"]) {
+  test("CCC wallet selector binds " + provider + " through a lost funding reply", async ({ baseURL }) => {
+    test.setTimeout(90_000);
+    await exerciseSetup(baseURL, await simulatedExtension(provider), withChannel, "extension");
   });
 }
 

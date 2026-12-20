@@ -5,11 +5,11 @@ import type { HostedUI } from "../../App";
 import { AmountInput, Button, Notice } from "../../components/Primitives";
 import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
 import { mountWallet } from "../../mount";
-import { supportsSetup } from "./config";
+import { supportsSetup, walletNames } from "./config";
 import { ChannelSetup } from "./controller";
 import { FundingDetails } from "./FundingDetails";
 import { Payments } from "./Payments";
-import { guidance, labels, problems } from "./guidance";
+import { actionLabel, guidance, problemMessage, problems } from "./guidance";
 import { afterSigning, exact, nextAction, permitted, ready, type Action, type Progress } from "./progress";
 import "./setup.css";
 
@@ -82,6 +82,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const compatible = supportsSetup(PUBLIC_RUSD_MINT, context);
   const now = Date.now();
   const action = nextAction(view, now);
+  const choices = action === "connect" && view.choices && view.choices.length > 1 ? view.choices : undefined;
   const done = online && ready(view, now);
   const [title, detail] = guidance(view, action, done);
   const busy = view.busy;
@@ -110,7 +111,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     <Button key={command} variant={primary ? "primary" : "secondary"} busy={busy === command}
       disabled={!permitted(view, command, now) || (!online && command !== "disconnect") ||
         (!canStart && !["load", "disconnect", "edit"].includes(command))}
-      onClick={event => { if (event.detail <= 1) void setup.run(view, command, amount); }}>{labels[command]}</Button>
+      onClick={event => { if (event.detail <= 1) void setup.run(view, command, amount); }}>{actionLabel(command, view)}</Button>
   );
 
   if (!compatible) return (
@@ -134,12 +135,26 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         </Notice>}
       {issue && (!activePayment || view.fault || action === "register") &&
         <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
-        {issue === "Unavailable" && !view.config ? "Ask the operator to check the private setup profile, then retry." : problems[issue]}
+        {issue === "Unavailable" && !view.config ? "Ask the operator to check the private setup profile, then retry." : problemMessage(issue, view)}
       </Notice>}
       {keyChanged && payments &&
         <Notice tone="recoverable" title="Channel payments paused">
           Ask the operator to restore the original RUSD mint node in the private profile. Keep your browser data.
         </Notice>}
+      {choices && <>
+        <fieldset className="funding-wallets" disabled={!!busy || !online}>
+          <legend className="eyebrow">Funding wallet</legend>
+          {choices.map(id => (
+            <label key={id}>
+              <input type="radio" name="funding-wallet" value={id} checked={view.config?.provider === id}
+                onChange={() => setup.choose(view, id)} />
+              <strong>{walletNames[id]}</strong>
+              <span>{id === "joyid" ? "Passkey" : "CKB extension"}</span>
+            </label>
+          ))}
+        </fieldset>
+        {button("connect", true)}
+      </>}
       {payments && view.config?.mintNode && !keyChanged &&
         <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
@@ -151,7 +166,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {view.config && <div className="channel-trust">
         <p><strong>You supply the RUSD and CKB.</strong> Your ecash balance stays separate.
           The mint controls redemption. An online LSP proves neither liquidity nor solvency.</p>
-        <p>JoyID signs for your wallet. This browser holds your channel key. The LSP cannot restore it.</p>
+        <p>Your wallet signs the funding transaction. This browser holds your channel key. The LSP cannot restore it.</p>
       </div>}
       {busy ? <Notice tone="processing" title="In progress">Keep this tab open until the step finishes.</Notice>
         : view.point && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
@@ -161,10 +176,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         {action === "register" && view.enrollment &&
           <Button variant="secondary" icon={Download} onClick={downloadEnrollment} disabled={!!busy}>Download public enrollment</Button>}
         {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {(!activePayment || action === "register" || action === "load" || canObserve) &&
+        {!choices && (!activePayment || action === "register" || action === "load" || canObserve) &&
           button(action, !done && !activePayment)}
         {action === "propose" && button("edit")}
-        {action === "wallet" && button("redirect")}
+        {action === "wallet" && view.config?.provider === "joyid" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}
         {permitted(view, "decline", now) && button("decline")}
         {view.connected && (!afterSigning(view.point) || view.another) && button("disconnect")}

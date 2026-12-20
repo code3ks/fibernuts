@@ -1,10 +1,12 @@
 import { matches, script } from "../chain";
+import { walletNames } from "./config";
 import { exact, type Progress } from "./progress";
 
 export function FundingDetails({ view }: { view: Progress }) {
   const { config, estimate, review } = view;
   if (!config) return null;
   const { profile, address } = config;
+  const wallet = view.connected ? walletNames[config.provider] : "Wallet";
   const { policy, rpc, monitor } = profile.funding!;
   const intent = view.another ? null : view.intent;
   const costs = review?.costs;
@@ -19,13 +21,14 @@ export function FundingDetails({ view }: { view: Progress }) {
         <div><dt>Hosted by (LSP)</dt><dd>{profile.origin}</dd></div>
         <div><dt>RUSD mint</dt><dd>{profile.mint}</dd></div>
         <div><dt>Network</dt><dd>CKB testnet · Pudge</dd></div>
-        <div><dt>JoyID account</dt><dd>{address.slice(0, 9)}…{address.slice(-9)}</dd></div>
+        <div aria-live="polite" aria-atomic="true"><dt>{view.connected ? wallet + " account" : "Funding account"}</dt>
+          <dd>{address.slice(0, 9)}…{address.slice(-9)}</dd></div>
         {costs ? <>
           <div><dt>CKB reserved</dt><dd>{exact(costs.reserve)} CKB</dd></div>
           <div><dt>Your opening fee</dt><dd>{exact(costs.wallet_fee)} CKB</dd></div>
           <div><dt>LSP fee</dt><dd>{exact(costs.service_fee)} CKB</dd></div>
-          <div className="detail-list__total"><dt>CKB from JoyID</dt><dd>{exact(costs.debit)} CKB</dd></div>
-          <div><dt>Change to JoyID</dt><dd>{exact(costs.change_rusd)} RUSD<br />{exact(costs.change)} CKB</dd></div>
+          <div className="detail-list__total"><dt>CKB from wallet</dt><dd>{exact(costs.debit)} CKB</dd></div>
+          <div><dt>Wallet change</dt><dd>{exact(costs.change_rusd)} RUSD<br />{exact(costs.change)} CKB</dd></div>
           <div><dt>Network fee for both sides</dt><dd>{exact(costs.funding_fee)} CKB</dd></div>
         </> : <>
           {estimate && <>
@@ -42,7 +45,7 @@ export function FundingDetails({ view }: { view: Progress }) {
       <details>
         <summary>Wallet, RUSD type script and network</summary>
         <dl className="channel-identifiers">
-          <dt>JoyID funding and return address</dt><dd>{address}</dd>
+          <dt>Funding and return address</dt><dd>{address}</dd>
           <dt>RUSD code hash</dt><dd>{profile.asset.codeHash}</dd>
           <dt>Hash type</dt><dd>{profile.asset.hashType}</dd>
           <dt>RUSD args</dt><dd>{profile.asset.args}</dd>
@@ -62,7 +65,7 @@ export function FundingDetails({ view }: { view: Progress }) {
           <dd>{review.binding.funding_tx_hash}:0</dd>
           {review.inputs.map((input, i) => (
             <div key={i}>
-              <dt>Input {i + 1} · {matches(input.output.lock, script(profile.wallet)) ? "JoyID" : "Peer"} · {exact(input.output.capacity)} CKB</dt>
+              <dt>Input {i + 1} · {matches(input.output.lock, script(profile.wallet)) ? wallet : "Peer"} · {exact(input.output.capacity)} CKB</dt>
               <dd>{input.out_point.tx_hash}:{Number(input.out_point.index)}</dd>
             </div>
           ))}

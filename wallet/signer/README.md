@@ -32,16 +32,18 @@ IndexedDB, Web Locks, the WASM signer and the provider cursor. They compare both
 with native Rust after interruptions on either side of the durable write. The channel
 tests also drop opening and funding replies, restart the private gateway, abort a
 wallet-return write and check the resulting checkpoints against the published schema.
-Chrome runs the pinned CCC signer against a simulated JoyID origin and an ephemeral
-P-256 key. The payment test checks 16 more partial signatures, interrupts both
-payment directions and restores issued ecash and cash-out change after lost replies.
+Chrome runs the pinned CCC signers against a simulated JoyID origin and simulated
+Rei Wallet and UTXO Global extensions. The payment test checks 16 more partial
+signatures, interrupts both payment directions and restores issued ecash and
+cash-out change after lost replies.
 The peer, mint, CKB responses, protection monitor and wallet accounts are synthetic.
 
-To check the JoyID witness with `ckb-debugger` 1.1.1 installed, run
-`(cd wallet && FIBERNUTS_JOYID_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
-This opt-in check fetches public JoyID contract cells from two Pudge nodes. It runs
-only the JoyID input lock locally on a synthetic RUSD opening and a corrupted signature.
-It never sends the transaction, contacts the mint or validates the other scripts.
+To check the wallet witnesses with `ckb-debugger` 1.1.1 installed, run
+`(cd wallet && FIBERNUTS_JOYID_VM=1 FIBERNUTS_NATIVE_VM=1 npx vitest run signer/joyid-lock.test.mjs)`.
+Each flag enables one input lock. These opt-in tests fetch public contract cells
+from two Pudge nodes and run the locks locally on synthetic RUSD openings with
+valid and corrupted signatures. They never broadcast, contact the mint or validate
+the other scripts.
 
 For the opt-in test, start Docker with Compose and run `deploy/lsp/verify-signer.sh` after
 building. It provisions a disposable RC2 node, connects to Pudge and tests registration,
@@ -56,8 +58,8 @@ It checks for zero open and pending channels and removes the disposable installa
 The separate `hosted.html` entry adds **Fiber channel setup** to the RUSD home
 screen. SUSD keeps its existing invoice path. Use the same device and browser
 profile to return to a saved opening or payment. Clearing site data can lose the
-channel signer and ecash even if JoyID still works. Funding a channel alone never
-credits a Cashu balance.
+channel signer and ecash even if the funding wallet still works. Funding a
+channel alone never credits a Cashu balance.
 
 After building the signer, use the reviewed RUSD values in
 [`.env.example`](../.env.example) and set `VITE_SUSD_MINT_URL=https://susd.fibernuts.xyz`
@@ -67,18 +69,28 @@ query logging for the JoyID return and use no third-party resources. Keep this
 origin stable and separate from the public wallet.
 
 Supply `/channel-profile.json` privately, outside the checkout and build output,
-as compact `application/json` with no trailing whitespace. For channel setup, use two fields,
-`profile` matching [HostedProfile](../src/hosted/profile.ts) and `preview` set to
-`false`. Include the reviewed [funding policy](../src/hosted/channel.ts), Pudge RPC
-and separate HTTPS `profile.funding.monitor` origin. Use the same native JoyID
-main-key lock for funding and shutdown. These settings are part of the enrolled
-device identity. Never put provider credentials or private keys in this file.
+as compact `application/json` with no trailing whitespace. Set `preview` to `false`
+and choose one of the following configuration formats.
 
-The tester connects JoyID, creates the device signer and shares the downloaded
-public enrollment file privately with the operator. Verify it before installing
+- `profile` contains one [HostedProfile](../src/hosted/profile.ts). A JoyID
+  main-key lock offers JoyID alone. A standard CKB secp256k1 lock offers Rei
+  Wallet and UTXO Global for the same address.
+- `wallets` maps one or more of `joyid`, `rei` and `utxoGlobal` to a complete
+  HostedProfile for each approved account. JoyID appears first when approved.
+  Set each extension to CKB testnet before connecting.
+
+Use the same LSP origin, node, Pudge RPC and independent HTTPS `funding.monitor`
+origin across profiles. Each profile must use the same lock for funding and
+shutdown and include its reviewed [funding policy](../src/hosted/channel.ts).
+Keep the enrolled profile available and unchanged. After enrollment, only
+wallets matching that exact profile can resume setup. Never include credentials
+or private keys in this file.
+
+The tester connects the approved wallet, creates the device signer and shares
+the public enrollment file privately with the operator. Verify it before installing
 it as `approval.json` and enabling [channel access](#private-channel-recovery).
 The tester registers, checks funds, requests a proposal and approves each
-commitment separately. JoyID signs only. The separate submit action asks Fiber
+commitment separately. The wallet signs only. The separate submit action asks Fiber
 to broadcast. After an interruption, check the original transaction on this device.
 
 An independent monitor must accept a credentialless JSON POST to `/v1/protection`
@@ -90,8 +102,8 @@ does not supply a live monitor. Missing or stale evidence blocks dispatch and
 readiness. The UI requires a new check after navigation, reload, disconnection,
 credential expiry or at most 30 seconds. Payments require a separate opt-in.
 
-The browser suite runs both JoyID paths from an empty wallet with simulated
-funding and protection, including a lost reply and an issuer change. Run
+The browser suite runs both JoyID paths and both extensions from an empty wallet
+with simulated funding and protection, including a lost reply and an issuer change. Run
 `make signer-ci` to reproduce it without an account, operator or funded node.
 
 ## Enrollment and access
@@ -323,9 +335,24 @@ Subkeys need additional transaction data and are rejected.
    A fresh approval retires the old continuation. Once recorded, reconcile the
    same outpoint without asking JoyID to sign again.
 
+## Native CKB extensions
+
+For Rei Wallet and UTXO Global, use the CKB signer with the standard Pudge
+`Secp256k1Blake160` lock and 20-byte args. Call `nativeDependencies(rpc)` from
+[`native-wallet.ts`](../src/hosted/native-wallet.ts) to check the genesis dep group.
+Pin it in `wallet_deps` and include it exactly once in `funding_deps`, even if
+the peer uses the same dep group. A plain change cell needs 61 CKB and an RUSD
+change cell needs 142 CKB. The RC2 opening reserve still uses padded shutdown args.
+
+`NativeWallet.connect("rei")` and `NativeWallet.connect("utxoGlobal")` use the
+same discovery, review and submission steps as JoyID. They have no redirect step.
+An account or network change invalidates the current approval. Reconnect the
+original testnet account to review again. Once funding is saved, check the
+existing submission even if the extension is unavailable.
+
 Public hosted onboarding remains disabled. The supervised test path still needs
-long-lived independent protection, recovery coverage and funded JoyID verification
-before public use.
+long-lived independent protection, recovery coverage and funded verification
+with the actual wallets before public use.
 
 ## Dependency review
 
@@ -333,7 +360,8 @@ The private adapter uses the [pinned CCC release](../../docs/compatibility.md#br
 and its matching JoyID redirect helpers. The wallet lockfile overrides the nested
 `ethers` WebSocket dependency to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 The CKB utilities still pull in [elliptic](https://github.com/advisories/GHSA-848j-6mx2-7j84).
-JoyID holds the signing key. The adapter verifies assertions using Web Crypto.
+The wallet holds the funding key. The adapter uses Web Crypto for JoyID
+assertions and CCC for native CKB signatures.
 Check `npm --prefix wallet audit --omit=dev` before upgrading.
 
 Run `cargo audit --file Cargo.lock` and inspect the target graph with

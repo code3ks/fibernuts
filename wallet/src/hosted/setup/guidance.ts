@@ -1,27 +1,41 @@
+import { walletNames } from "./config";
 import type { Action, Progress, SetupFault } from "./progress";
 import { terminal } from "./progress";
 
-export const labels: Record<Action, string> = {
-  load: "Retry setup", connect: "Connect JoyID", create: "Create device signer", register: "Register device",
+const labels: Record<Exclude<Action, "connect" | "disconnect" | "wallet">, string> = {
+  load: "Retry setup", create: "Create device signer", register: "Register device",
   estimate: "Check funds", edit: "Edit amount", propose: "Request proposal", resume: "Resume proposal",
   renew: "Renew for 10 minutes", sync: "Retry saved approval", review: "Check proposal",
   exit: "Approve my commitment", peer: "Approve peer commitment", replay: "Resend saved signature",
-  wallet: "Sign with JoyID", redirect: "Sign in the same tab", submit: "Submit saved funding to Fiber",
-  check: "Check status", disconnect: "Disconnect JoyID", decline: "Cancel opening",
+  redirect: "Sign in the same tab", submit: "Submit saved funding to Fiber",
+  check: "Check status", decline: "Cancel opening",
   retryReturn: "Check JoyID return again", another: "Start another setup",
 };
 
-export const problems: Record<SetupFault | "SignerUnavailable" | "UnknownOutcome", string> = {
-  ProviderDisconnected: "JoyID did not connect. Allow pop-ups, open JoyID testnet and try again.",
-  SignatureRejected: "JoyID declined the signature. Review this proposal again if you want to continue.",
-  WalletTimeout: "JoyID timed out. Check the saved status before trying the same proposal again.",
-  InvalidWalletResponse: "The wallet reply could not be verified. Return to the original JoyID testnet account.",
-  WalletMismatch: "This account does not match the funding address. Choose the approved JoyID testnet account.",
+function provider(view: Progress) {
+  return view.config ? walletNames[view.config.provider] : "your wallet";
+}
+
+export function actionLabel(action: Action, view: Progress) {
+  switch (action) {
+    case "connect": return "Connect " + provider(view);
+    case "wallet": return "Sign with " + provider(view);
+    case "disconnect": return "Disconnect " + provider(view);
+    default: return labels[action];
+  }
+}
+
+type Problem = SetupFault | "SignerUnavailable" | "UnknownOutcome";
+export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "SignatureRejected">, string> = {
+  ProviderMissing: "Enable the selected CKB wallet in this browser and try again.",
+  WalletTimeout: "The wallet timed out. Check the saved status before trying the same proposal again.",
+  InvalidWalletResponse: "The wallet reply could not be verified. Return to the original testnet account.",
+  WalletMismatch: "This account does not match the funding address. Choose the approved testnet account.",
   InvalidAmount: "Enter a positive RUSD amount with up to eight decimal places.",
-  InsufficientRUSD: "Insufficient on-chain RUSD. Fund this JoyID testnet address or reduce the amount.",
+  InsufficientRUSD: "Insufficient on-chain RUSD. Fund this testnet address or reduce the amount.",
   InsufficientCapacity: "Insufficient CKB. Add testnet CKB for the reserve, change and funding fee, then check again.",
   Unavailable: "The LSP or chain service is unreachable. Check your connection and retry here. A timeout can leave work pending.",
-  ScopeMismatch: "Check the approved Pudge network, RUSD type script, JoyID main account and operator profile.",
+  ScopeMismatch: "Check the approved Pudge network, RUSD type script, wallet account and operator profile.",
   SignerConflict: "The device or channel records disagree. Keep browser data intact and check with the operator before retrying.",
   SignerUnavailable: "Return to the browser that holds your channel signer and check again.",
   StorageFailure: "Browser storage is unavailable. Use the original browser with storage enabled. Keep its data intact.",
@@ -36,6 +50,14 @@ export const problems: Record<SetupFault | "SignerUnavailable" | "UnknownOutcome
   ProtectionUnavailable: "Independent protection is unavailable. Contact the monitor operator and check again before proceeding.",
 };
 
+export function problemMessage(issue: Problem, view: Progress) {
+  if (issue === "ProviderDisconnected") return view.config?.provider === "joyid"
+    ? "JoyID did not connect. Allow pop-ups, open JoyID testnet and try again."
+    : "Check that " + provider(view) + " is unlocked on CKB testnet. Reconnect the approved account.";
+  if (issue === "SignatureRejected") return provider(view) + " declined the signature. Review this proposal again to continue.";
+  return problems[issue];
+}
+
 export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
   const stage = view.point?.stage;
   if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
@@ -45,7 +67,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
   if (terminal(view.point) && !view.another && action !== "register") {
     if (stage === "Closed") return ["Channel closed", "The signer confirmed the closing payout. Your ecash balance is separate."];
     switch (view.point?.problem?.reason) {
-      case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your JoyID balance."];
+      case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your funding wallet."];
       case "OpeningRejected": return ["Opening rejected", "The peer stopped the opening before funding. You can start a new proposal."];
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
@@ -63,8 +85,10 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
   switch (action) {
     case "load": return view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
       : ["Checking setup", "Checking the private profile and looking for a saved device signer."];
-    case "connect": return ["Connect your wallet", "Use the approved JoyID testnet account. Connecting does not move funds."];
-    case "create": return ["Keep this device", "Create a channel signer in this browser. JoyID alone cannot restore it. Clearing browser data can make funds inaccessible."];
+    case "connect": return ["Connect your wallet", (view.choices?.length ?? 0) > 1
+      ? "Choose a wallet for your RUSD and CKB on testnet. Connecting does not move funds."
+      : "Use the approved " + provider(view) + " testnet account. Connecting does not move funds."];
+    case "create": return ["Keep this device", "Create a channel signer in this browser. Your funding wallet alone cannot restore it. Clearing browser data can make funds inaccessible."];
     case "register": return view.enrollment
       ? ["Register this device", "Send the public enrollment file privately to your LSP operator. Once approved, register here with the same browser."]
       : ["Restore device access", "Register the same signer again with your LSP. Your saved funding stays linked to this device."];
@@ -77,7 +101,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     case "exit": return ["Approve your commitment", "Your device signs the recovery transaction for your side of this channel."];
     case "peer": return ["Approve the peer commitment", "Your device signs the peer’s opening commitment for these same terms."];
     case "replay": return ["Signature still requested", "The peer still requests this exact commitment. Resend the stored signature without signing again."];
-    case "wallet": return ["Approve in JoyID", "Both channel commitments are in place. JoyID signs the funding transaction. You’ll submit it separately."];
+    case "wallet": return ["Approve in " + provider(view), "Both channel commitments are in place. Your wallet signs the funding transaction. You’ll submit it separately."];
     case "retryReturn": return ["Check the wallet reply", "Keep this tab open while we verify the JoyID response against the saved proposal."];
     case "submit": return ["Funding signed", "Send the saved transaction to Fiber for broadcast. This can lock your RUSD and CKB. Only submit if the amounts match."];
     case "check":
