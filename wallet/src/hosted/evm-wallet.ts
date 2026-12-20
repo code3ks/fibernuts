@@ -2,7 +2,6 @@ import { ccc } from "@ckb-ccc/ccc";
 import { script } from "./chain";
 import { checkFundingProfile, dependencyReader, testnet, withWalletLock, type SigningRequest } from "./funding-transaction";
 import { FundingWallet, returnPage, WalletError } from "./funding-wallet";
-import { nativeDependencies } from "./native-wallet";
 import { check, type HostedProfile } from "./profile";
 
 export async function omniDependencies(rpc: string, signal = new AbortController().signal) {
@@ -10,10 +9,10 @@ export async function omniDependencies(rpc: string, signal = new AbortController
   const code = known.cellDeps[1];
   check(known.cellDeps.length === 2 && known.cellDeps[0].cellDep.depType === "depGroup" &&
     code?.cellDep.depType === "code" && code.type);
-  const [secp, omni] = await Promise.all([
-    nativeDependencies(rpc, signal), dependencyReader(rpc, signal).codeDependencies([script(code.type)]),
-  ]);
-  return [...secp, ...omni];
+  const { outPoint } = known.cellDeps[0].cellDep;
+  return dependencyReader(rpc, signal).walletDependencies([script(code.type)], {
+    tx_hash: outPoint.txHash, index: ccc.numToHex(outPoint.index),
+  });
 }
 
 // CCC's current OmniLock EVM identity (0x12) signs a labelled message.

@@ -58,6 +58,14 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
 };
 
 export function problemMessage(issue: Problem, view: Progress) {
+  if (issue === "ChainConflict" && view.point?.stage === "Closing") {
+    return "The closing payout is unverified. It may need more confirmations or the chain data may have changed. Keep this browser data and check again.";
+  }
+  if (issue === "Unavailable" && view.point?.stage === "FundingReview" && view.attempted) {
+    return view.unavailableService === "chain"
+      ? "The CKB testnet check was interrupted. Resume to verify the inputs for your saved proposal."
+      : "Fiber hasn’t returned your proposal yet. Resume to check the same request. You haven’t signed the funding transaction.";
+  }
   const opening = view.point?.stage === "ProposalVerified" || view.point?.stage === "AwaitingWalletSignature";
   if (issue === "RecoveryRequired" && opening) {
     return "Fiber hasn’t confirmed this opening yet. Continue to recheck the same proposal. Keep this browser data.";
@@ -124,7 +132,9 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     case "resume": return ["Resume the opening", "Continue the saved channel request with the LSP. The amount and signer stay the same."];
     case "renew": return ["Opening approval expired", "Renew your approval for the same amount and proposal. This does not extend Fiber’s own deadline."];
     case "sync": return ["Confirm the saved approval", "The LSP has not confirmed the new deadline. Retry with the same expiry."];
-    case "review": return ["Review channel funding", "Continue to sign both channel commitments in this browser. Confirm funding in your wallet within 5 minutes of the proposal."];
+    case "review": return view.busy === "review"
+      ? ["Preparing wallet approval", "Checking the funding inputs and both channel commitments. Your wallet will ask you to sign separately."]
+      : ["Review channel funding", "Continue to sign both channel commitments in this browser. Confirm funding in your wallet within 5 minutes of the proposal."];
     case "wallet": {
       const deadline = view.fundingCheckAt
         ? "Fiber can cancel this proposal around " + new Date(view.fundingCheckAt).toLocaleTimeString() + "."

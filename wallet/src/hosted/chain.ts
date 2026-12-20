@@ -139,10 +139,13 @@ export class ChainReader {
     return cells;
   }
 
-  async codeDependencies(types: Script[]) {
-    check(types.length > 0 && types.length <= 64);
+  // The fixed secp group and upgradeable code must be live at the same
+  // anchored tip. Check the group first in the returned dependency order.
+  async walletDependencies(types: Script[], group?: OutPoint) {
+    const count = types.length + (group ? 1 : 0);
+    check(count > 0 && count <= 64);
     await this.anchorTip();
-    const deps = await Promise.all(types.map(async type => {
+    const checks = types.map(async type => {
       const search = { script: type, script_type: "type", script_search_mode: "exact", with_data: false };
       const result = await this.rpc<{ objects: IndexedCell[] }>("get_cells", search, "asc", "0x2");
       check(Array.isArray(result?.objects) && result.objects.length === 1, "ChainConflict");
@@ -156,18 +159,18 @@ export class ChainReader {
         "get_live_cell", out_point, false, true);
       check(live?.status === "live" && matches(live.cell?.output?.type ?? null, type), "ChainConflict");
       return { out_point, dep_type: "code" };
-    }));
+    });
+    if (group) checks.unshift(this.depGroup(group));
+    const deps = await Promise.all(checks);
     await this.verifyAnchors();
     return deps;
   }
 
-  // The standard CKB lock uses a fixed Pudge genesis dep group.
-  async requireDepGroup(point: OutPoint) {
-    await this.anchorTip();
+  private async depGroup(point: OutPoint) {
     const live = await this.rpc<{ status: string; cell?: { output: Cell["output"] } }>(
       "get_live_cell", point, false, true);
     check(live?.status === "live" && live.cell?.output?.type === null, "ChainConflict");
-    await this.verifyAnchors();
+    return { out_point: point, dep_type: "dep_group" };
   }
 
   async fundingCells(wallet: Script) {

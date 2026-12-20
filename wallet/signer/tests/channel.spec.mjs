@@ -61,6 +61,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
     let row, online = false, submitted, opening;
     const aborted = [];
     let watches = 0, lane = 0;
+    const delayed = new Set();
     const nearDeadline = () => {
       const created = "0x" + (Date.now() - 295_000).toString(16);
       for (const { row } of vectors) row.created_at = created;
@@ -80,6 +81,10 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       if (payments?.started && payments.handles(method)) return payments.rpc(method, args, row, idle);
       switch (method) {
         case "list_channels":
+          if (lane === 2 && delayed.has(lane)) {
+            if (args.only_pending) delayed.delete(lane);
+            return { channels: [...(args.only_pending ? aborted : []), vectors[1].row] };
+          }
           return { channels: args.only_pending ? [...aborted, ...(row && !submissions ? [row] : [])] : row ? [row] : [] };
         case "open_channel_with_external_funding":
           opens++;
@@ -98,6 +103,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           return null;
         case "get_channel_signing_status":
           if (closes) closingPolls++;
+          if (delayed.delete(lane)) return idle;
           return vectors[lane]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
@@ -135,6 +141,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
     };
     await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
       abortOpening, nearDeadline, watchCount: () => watches,
+      delayCommitments: () => { for (const turn of [0, 1, 2]) delayed.add(turn); },
       counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
@@ -208,6 +215,18 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           throw new Error("Synthetic disconnect before dispatch");
         }
         const response = await send(url, init);
+        if (method === "open_channel_with_external_funding" && response.ok && window.proposalOutages > 0) {
+          window.proposalOutages--;
+          return Response.json({}, { status: 503 });
+        }
+        if (method === "get_opening_status" && !params.signing && response.ok && window.statusOutages > 0) {
+          window.statusOutages--;
+          return Response.json({}, { status: 503 });
+        }
+        if (method === "create_watch_channel" && response.ok && window.watchOutages > 0) {
+          window.watchOutages--;
+          return Response.json({}, { status: 503 });
+        }
         if (method === "get_opening_status" && params.signing && window.loseStatusAfter > 0 &&
             --window.loseStatusAfter === 0 && response.ok) {
           throw new Error("Synthetic interruption after local signature");

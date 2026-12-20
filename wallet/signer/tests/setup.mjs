@@ -198,7 +198,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
   };
 
   await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose,
-    abortOpening, nearDeadline, watchCount }) => {
+    abortOpening, nearDeadline, watchCount, delayCommitments }) => {
     // A second saved signer with no channel. It must never receive the first
     // account's JoyID reply, funding transaction or unfinished payment.
     let alternate;
@@ -251,9 +251,21 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     }
     await press(page, "Check funds");
     await title(page, "Review the estimate");
-    await page.evaluate(() => { window.losePayment = "open_channel_with_external_funding"; });
+    await page.evaluate(outages => {
+      if (outages) window.proposalOutages = outages;
+      else window.losePayment = "open_channel_with_external_funding";
+    }, method === "aborted" ? 5 : method === "interrupted" ? 2 : 0);
     await press(page, "Request proposal");
+    if (method === "aborted") {
+      await expect(page.getByText(/Resume to check the same request/)).toBeVisible({ timeout: 15_000 });
+      expect(await page.evaluate(() => window.proposalOutages)).toBe(1);
+      expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });
+      await press(page, "Resume proposal");
+    }
     await title(page, "Review channel funding");
+    if (method === "interrupted" || method === "aborted") {
+      expect(await page.evaluate(() => window.proposalOutages)).toBe(0);
+    }
     expect(counts().opens).toBe(1);
     await expect(page.getByText("181.00004 CKB")).toBeVisible();
     await expect(page.getByText("0.00004 CKB")).toHaveCount(2);
@@ -329,9 +341,10 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
         expect(provider.prompts).toBe(0);
         return;
       }
-      await page.evaluate(() => { window.losePayment = "create_watch_channel"; });
+      await page.evaluate(() => { window.watchOutages = 2; });
       await press(page, "Continue to wallet");
       await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+      expect(await page.evaluate(() => window.watchOutages)).toBe(0);
       expect(watchCount()).toBe(1);
       abortOpening();
       await page.evaluate(() => { window.altered = true; });
@@ -356,8 +369,14 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       expect(counts()).toMatchObject({ opens: 4, signatures: 0, submissions: 0 });
       expect(watchCount()).toBe(1);
       expect(provider.prompts).toBe(0);
+      // An idle queue before each commitment and a delayed final snapshot
+      // must not force a second click or release an extra signature.
+      delayCommitments();
+      await page.evaluate(() => { window.statusOutages = 2; window.watchOutages = 1; });
       await press(page, "Continue to wallet");
       await title(page, "Approve in " + name);
+      expect(await page.evaluate(() => window.statusOutages)).toBe(0);
+      expect(await page.evaluate(() => window.watchOutages)).toBe(0);
       expect(counts()).toMatchObject({ opens: 4, signatures: 2, submissions: 0 });
       expect(watchCount()).toBe(2);
       // A saved signature that never left the signer can be retired only

@@ -125,7 +125,29 @@ describe("wallet cell discovery", () => {
       if (method === "get_live_cell") return failure === "spent" ? { status: "dead", cell: null } :
         { status: "live", cell: { output: failure === "substituted" ? indexed.output : contract.output } };
     });
-    await expect(chain.codeDependencies([lock])).rejects.toMatchObject({ reason: "ChainConflict" });
+    await expect(chain.walletDependencies([lock])).rejects.toMatchObject({ reason: "ChainConflict" });
+  });
+  it.each(["live", "spent group", "reorg"])("checks both OmniLock dependencies against one tip (%s)", async state => {
+    const group = point(id("5"));
+    const code = { ...indexed, output: { ...indexed.output, type: lock } };
+    let tips = 0, genesis = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x0") genesis++;
+      if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+      if (method === "get_cells") return { objects: [code] };
+      if (method === "get_live_cell") {
+        if ((param as OutPoint).tx_hash === group.tx_hash) return state === "spent group"
+          ? { status: "dead", cell: null } : { status: "live", cell: { output: coin.output } };
+        return { status: "live", cell: { output: code.output } };
+      }
+    });
+    const deps = chain.walletDependencies([lock], group);
+    if (state === "live") {
+      await expect(deps).resolves.toEqual([
+        { out_point: group, dep_type: "dep_group" }, { out_point: code.out_point, dep_type: "code" },
+      ]);
+      expect({ genesis, tips }).toEqual({ genesis: 1, tips: 2 });
+    } else await expect(deps).rejects.toMatchObject({ reason: "ChainConflict" });
   });
   it("paginates by the exact lock, skips SUSD, unrelated data and cellbase, and confirms live cells", async () => {
     let page = 0;
