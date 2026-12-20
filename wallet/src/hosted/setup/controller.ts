@@ -5,7 +5,7 @@ import { WalletError, type FundingWallet } from "../funding-wallet";
 import { takeJoyIdReturn } from "../joyid";
 import { routeLiquidity } from "../liquidity";
 import { closeDeps, payoutDeps, provider, publicProfile } from "../provider";
-import { check, SignerError } from "../profile";
+import { check, sha256, SignerError, type HostedProfile } from "../profile";
 import { Settlement } from "../settlement";
 import { Vault } from "../vault";
 import { walletOptions, type SetupConfig, type WalletId } from "./config";
@@ -21,15 +21,24 @@ export interface WalletAccount {
 }
 
 const approvalWindow = 10 * 60_000;
+const joyIdProfile = "fibernuts.joyid-return-profile";
+
+function options(lock: HostedProfile["wallet"]) {
+  return walletOptions({ profile: publicProfile(lock), mintNode: provider.mintNode, preview: false });
+}
 
 function fault(error: unknown): SetupFault {
   return error instanceof WalletError || error instanceof SignerError ? error.reason : "UnknownData";
 }
 
-/** One browser signer. Only the signer owns durable channel state.
- * Approval tickets and protection checks do not survive navigation. */
+/** One active signer. Switching releases its writer lock and all transient
+ * reviews, never its durable channel state or registration. */
 export class ChannelSetup {
   #client?: HostedSigner;
+  #closing?: Promise<void>;
+  #requested?: string;
+  #choose = false;
+  #switchPending = false;
   #challenge?: Awaited<ReturnType<typeof prepareSignIn>>;
   #account?: WalletAccount;
   #handledSelection?: symbol;
@@ -45,6 +54,15 @@ export class ChannelSetup {
   constructor() {
     try { this.#return = takeJoyIdReturn(); }
     catch (error) { this.#returnError = fault(error); }
+    if (this.returning) {
+      try {
+        this.#requested = sessionStorage.getItem(joyIdProfile) ?? undefined;
+        sessionStorage.removeItem(joyIdProfile);
+      } catch {
+        this.#return = null;
+        this.#returnError = "StorageFailure";
+      }
+    }
   }
 
   get returning() { return !!(this.#return || this.#returnError); }
@@ -63,6 +81,11 @@ export class ChannelSetup {
 
   #publish(change: Partial<Progress>) {
     const client = this.#client;
+    if (this.#switchPending) {
+      this.#state = { busy: this.#state.busy, paying: this.#state.paying, connected: false };
+      this.#listeners.forEach(listener => listener());
+      return;
+    }
     this.#state = {
       ...this.#state, ...change, connected: !!this.#wallet, phase: client?.status.phase,
       signInOnConnect: !!this.#wallet && this.#account?.selection !== this.#handledSelection,
@@ -92,30 +115,54 @@ export class ChannelSetup {
 
   setAccount = (account?: WalletAccount) => {
     if (this.#account === account) return;
+    this.#generation++;
     this.#ticket = undefined;
     this.#account?.wallet?.invalidate();
     this.#account = account;
-    const matching = this.#approvedAccount();
-    if (this.#client?.provisional && !matching && !this.#state.busy) {
-      this.#releaseDraft();
-      this.#publish({ config: undefined, selecting: !account?.wallet, fault: undefined });
-    } else if (this.#config && matching && !this.#state.busy) this.#select(matching);
-    else this.#publish({ approval: undefined, estimate: undefined });
+    if (this.#state.busy || this.#state.paying) {
+      // A provider can change accounts while a network reply is in flight.
+      // Let the original signer finish recording the result before releasing it.
+      this.#switchPending = true;
+      return this.#publish({ approval: undefined, estimate: undefined, exit: undefined });
+    }
+    this.#applyAccount();
   };
+
+  #applyAccount() {
+    const interrupted = this.#switchPending;
+    this.#switchPending = false;
+    this.#requested = undefined;
+    this.#choose = !this.#account;
+    const matching = this.#approvedAccount();
+    if (!interrupted && this.#config && matching) return this.#select(matching);
+    this.#release();
+    this.#publish({ selecting: !!this.#account && !this.#account.wallet });
+  }
+
+  openSaved(profile?: string) {
+    if (this.#state.busy || this.#state.paying || this.returning) return;
+    if (profile && this.#client && "0x" + this.#client.approval.profile === profile) return;
+    if (this.#account) this.#disconnect();
+    this.#requested = profile;
+    this.#choose = !profile;
+    this.#release();
+    this.#publish({});
+  }
 
   #approvedAccount() {
     const account = this.#account;
-    return account && this.#choices.find(c => c.provider === account.provider && c.address === account.address);
+    if (!account?.wallet || account.address !== account.wallet.address) return;
+    return this.#choices.find(c => c.provider === account.provider && c.address === account.address);
   }
 
-  #releaseDraft() {
-    const client = this.#client;
-    if (!client?.provisional) return;
+  #release() {
+    if (this.#client) this.#closing = this.#client.close();
     this.#client = undefined;
+    this.#ticket = undefined;
     this.#config = undefined;
     this.#choices = [];
     this.#challenge = undefined;
-    void client.close().catch(() => {});
+    this.#state = { connected: false };
   }
 
   #select(config: SetupConfig) {
@@ -148,7 +195,8 @@ export class ChannelSetup {
       return await run(new Settlement(channel, config.mintNode, config.monitor, () => this.#publish({}),
         () => routeLiquidity(config.profile.funding!.monitor!)));
     } finally {
-      this.#publish({ paying: false });
+      if (this.#switchPending) this.#applyAccount();
+      else this.#publish({ paying: false });
     }
   }
 
@@ -165,36 +213,57 @@ export class ChannelSetup {
     } catch (error) {
       this.#ticket = undefined;
       const reason = fault(error);
-      if (reason === "ProviderDisconnected") this.#disconnect();
+      if (reason === "ProviderDisconnected" && !this.#switchPending) this.#disconnect();
+      if (action === "load" && reason !== "Busy" && reason !== "Unavailable" && !this.#state.pendingReturn) {
+        this.#return = null;
+        this.#returnError = undefined;
+      }
       this.#publish({ fault: reason, approval: undefined });
     } finally {
-      if (this.#client?.provisional && !this.#wallet) {
-        this.#releaseDraft();
-        this.#publish({ config: undefined, selecting: !this.#account?.wallet, busy: undefined });
-      } else this.#publish({ busy: undefined });
-      if (generation !== this.#generation) this.leave();
+      if (this.#switchPending) this.#applyAccount();
+      else {
+        this.#publish({ busy: undefined });
+        if (generation !== this.#generation) this.leave();
+      }
     }
   }
 
-  async #load() {
-    if (this.#client) await this.#client.close();
-    this.#client = undefined;
-    this.#config = undefined;
-    this.#choices = [];
-    this.#state = { busy: "load", connected: false };
-    this.#challenge = undefined;
-    check(window.isSecureContext && window.top === window && !location.search && !location.hash);
-    try {
-      const lock = await Vault.savedWallet() ?? this.#account?.wallet?.lock;
-      if (lock) this.#choices = await walletOptions({ profile: publicProfile(lock), mintNode: provider.mintNode, preview: false });
-    } catch (error) { throw error instanceof SignerError ? error : new SignerError("SignerConflict"); }
-    const existing = await HostedSigner.existing(this.#choices.map(c => c.profile));
-    if (!this.#choices.length) {
-      check(!this.returning, "SignerConflict");
-      return this.#publish({ selecting: true });
+  async #savedAccount() {
+    const devices = await Vault.savedWallets();
+    const selected = this.#requested
+      ? devices.find(d => "0x" + d.id === this.#requested)
+      : !this.#choose && devices.length === 1 ? devices[0] : undefined;
+    if (selected) {
+      this.#choices = await options(selected.wallet);
+      return HostedSigner.restore(this.#choices[0].profile, selected.id);
     }
-    const client = existing ?? await HostedSigner.prepare(this.#choices[0].profile);
+    check(!this.#requested && !this.returning, "SignerConflict");
+    const saved = await Promise.all(devices.map(async device => {
+      const [choice] = await options(device.wallet);
+      check(await sha256(JSON.stringify(choice.profile)) === device.context, "SignerConflict");
+      return { profile: "0x" + device.id, address: choice.address };
+    }));
+    this.#publish({ selecting: true, saved });
+  }
+
+  async #load() {
+    this.#release();
+    this.#publish({ busy: "load" });
+    await this.#closing;
+    if (this.#switchPending) return;
+    check(window.isSecureContext && window.top === window && !location.search && !location.hash);
+    let client: HostedSigner | undefined;
+    if (this.#account?.wallet) {
+      this.#choices = await options(this.#account.wallet.lock);
+      check(this.#approvedAccount(), "ScopeMismatch");
+      client = await HostedSigner.existing(this.#choices.map(c => c.profile))
+        ?? await HostedSigner.prepare(this.#choices[0].profile);
+    } else if (!this.#account) {
+      client = await this.#savedAccount();
+      if (!client) return;
+    } else return this.#publish({ selecting: true });
     this.#bindDevice(client);
+    if (this.#switchPending) return;
     this.#select(this.#approvedAccount() ?? this.#choices[0]);
     if (!client.status.invoice && client.status.phase !== "RegistrationPending" && !this.returning) {
       this.#challenge = await prepareSignIn(client);
@@ -203,13 +272,13 @@ export class ChannelSetup {
       this.#publish({ fault: this.#returnError });
       this.#returnError = undefined;
     }
-    const channel = existing?.channel;
-    const point = channel?.checkpoint;
-    if (channel && point?.binding && !terminal(point)) {
+    const channel = client.channel;
+    const point = channel.checkpoint;
+    if (point?.binding && !terminal(point)) {
       this.#publish({ review: await channel.reviewFunding(point) });
     }
     if (this.#return) {
-      if (this.#choices[0].provider !== "joyid" || !channel || point?.stage !== "AwaitingWalletSignature") {
+      if (this.#choices[0].provider !== "joyid" || point?.stage !== "AwaitingWalletSignature") {
         this.#return = null;
         throw new SignerError("SignerConflict");
       }
@@ -329,8 +398,16 @@ export class ChannelSetup {
         const wallet = this.#wallet;
         const generation = this.#generation;
         check(wallet && ticket, "SignerConflict");
-        await wallet.sign(ticket, action === "redirect" ? "redirect" : "popup");
-        if (action === "redirect") return;
+        // The return URL never chooses a device. Restore the initiating tab's
+        // profile, then verify the signed continuation against its own channel.
+        if (action === "redirect") {
+          try { sessionStorage.setItem(joyIdProfile, point.profile); }
+          catch { throw new SignerError("StorageFailure"); }
+          try { await wallet.sign(ticket, "redirect"); }
+          catch (error) { sessionStorage.removeItem(joyIdProfile); throw error; }
+          return;
+        }
+        await wallet.sign(ticket);
         const signed = channel.checkpoint;
         check(signed?.stage === "FundingDispatchRecorded" && signed.operation === point.operation &&
           generation === this.#generation && this.#wallet === wallet, "SignerConflict");

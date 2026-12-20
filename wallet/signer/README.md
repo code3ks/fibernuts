@@ -1,7 +1,7 @@
 # Browser channel signer
 
-The [testnet wallet](https://fibernuts.xyz) pairs one device signer with a connected
-CKB account for RUSD at `https://mint.fibernuts.xyz`. The [provider](../../deploy/lsp/README.md)
+The [testnet wallet](https://fibernuts.xyz) keeps a separate device signer for each
+CKB funding address for RUSD at `https://mint.fibernuts.xyz`. The [provider](../../deploy/lsp/README.md)
 checks a fresh wallet signature and proofs from this browser before registering the
 device. There is no address submission, enrollment file or operator review for the
 hosted testnet wallet. The separate SUSD mint has no hosted channel flow.
@@ -84,6 +84,14 @@ It checks for zero open and pending channels and removes the disposable installa
    confirming. Keep this browser available until the payout is confirmed. A peer
    closure may instead require a delayed settlement and a separate payout signature.
 
+Use **Switch wallet** to choose another account. The first sign-in for a new
+address runs automatically. Choosing the same address again, even through a
+different supported connector, reopens its saved signer. After a reload with
+multiple accounts, open **Fiber channel setup** and choose a saved address.
+Switching leaves each channel and its payout address in place. RUSD ecash stays
+with the browser and issuing mint. Select a pending transfer in **Activity** to
+reopen its original channel.
+
 **Keep your original browser data.** Disconnecting a wallet ends that connection.
 The channel signer and ecash live in this browser. Reconnecting the same wallet in
 a different browser does not restore them. After an interruption, open **Fiber
@@ -154,9 +162,10 @@ root, device or untrusted snapshot requires separate recovery. Keep the hold in 
   after the signed deadline or a suspension. Fiber receives only its declared parameters.
   The tenant Biscuit travels in the authorization header. Registration uses the SDK's
   separate secp256k1 proof and can run without an existing token.
-- A Web Lock allows one writer per profile. Enrollment checks that the origin's signer
-  store is empty in the same transaction that saves the device. Two tabs with different
-  operator settings cannot create competing profiles. Subsequent IndexedDB writes compare
+- A Web Lock allows one writer per profile. Self-service registration checks the
+  funding lock and device ID for uniqueness in the same transaction that saves the
+  signer. Changed provider settings for a known lock block enrollment. The private
+  single-device drill still requires an empty store. Subsequent IndexedDB writes compare
   the previous revision and random tag, then commit the entire AES-GCM snapshot, including opaque SDK
   records, registration attempt, nonce pool, authorization and replay cursor. Only then
   may the vault release output. Restore validates the cursor and proves that the device

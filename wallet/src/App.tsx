@@ -136,6 +136,7 @@ export interface HostedUI {
   returning: boolean;
   busy: boolean;
   leave(): void;
+  openTransfer(profile: string): void;
 }
 
 export default function App({ hosted }: { hosted?: HostedUI }) {
@@ -987,7 +988,8 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   };
 
   const openOperation = (operation: WalletOperation) => {
-    if (hosted && "hosted" in operation && operationNeedsAttention(operation)) {
+    if (hosted && "hosted" in operation && operation.hosted && operationNeedsAttention(operation)) {
+      hosted.openTransfer(operation.hosted.profile);
       navigate("setup");
       return;
     }

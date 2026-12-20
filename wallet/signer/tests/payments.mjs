@@ -65,7 +65,7 @@ export function simulatedPayments(wallet) {
         }
       }
     },
-    async run({ page, press, layouts, install, submitted, restart, coverage, close }) {
+    async run({ page, press, layouts, install, submitted, restart, coverage, close, saveOther }) {
       protect = coverage;
       await vectors();
       peer.started = true;
@@ -117,10 +117,13 @@ export function simulatedPayments(wallet) {
         return route.fallback();
       });
       const check = text => expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
-      const reload = async () => {
+      const reload = async (activity = false) => {
         await restart();
         await page.reload();
-        await press(page, /Fiber channel setup/);
+        if (activity) {
+          await press(page, "Activity");
+          await press(page, /Change pending/);
+        } else await press(page, /Fiber channel setup/);
         await install();
         await page.evaluate(tx => {
           window.signed = tx;
@@ -219,9 +222,20 @@ export function simulatedPayments(wallet) {
         await check("Channel closed");
         await expect(page.getByRole("button", { name: "Start another setup" })).toHaveCount(0);
         await layouts(page, "closed with missing change");
+        const pending = await read();
+        const other = await saveOther();
+        await press(page, "Saved accounts");
+        await press(page, new RegExp(other.slice(-12)));
+        await check("Connect your wallet");
+        await expect(page.getByRole("button", { name: "Check transfer" })).toHaveCount(0);
+        await press(page, "Activity");
+        await press(page, /Change pending/);
+        await check("Channel closed");
+        await check("Paid · checking change");
+        expect(await read()).toEqual(pending);
       }
       restore = true;
-      await reload();
+      await reload(!!close);
       if (close) await check("Channel closed");
       await press(page, "Check transfer");
       await check("Cash out complete");

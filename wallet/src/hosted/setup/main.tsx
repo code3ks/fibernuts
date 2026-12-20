@@ -82,7 +82,8 @@ function Steps({ view, done }: { view: Progress; done: boolean }) {
 
 const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const view = useProgress();
-  const [amount, setAmount] = useState(() => view.estimate ? exact(view.estimate.amount) : "");
+  const [draft, setDraft] = useState(() => ({ address: view.config?.address, amount: view.estimate ? exact(view.estimate.amount) : "" }));
+  const amount = draft.address === view.config?.address ? draft.amount : "";
   const heading = useRef<HTMLHeadingElement>(null);
   const online = useAvailability(view);
   const compatible = supportsSetup(PUBLIC_RUSD_MINT, context);
@@ -94,6 +95,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const problem = view.point?.problem;
   const issue = view.fault ?? (problem?.status === "Recoverable" && problem.reason !== "UnknownOutcome" ? problem.reason : null);
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
+  const choosing = action === "connect" || action === "signIn" || action === "load";
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
   const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault;
@@ -164,7 +166,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         <Notice tone="recoverable" title="Channel payments paused">
           The RUSD mint node has changed. Keep your browser data and retry when the original route is available.
         </Notice>}
-      {(action === "connect" || action === "signIn" || (action === "load" && view.account)) && <>
+      {choosing && (action !== "load" || view.account || view.fault) && <>
         {view.account && !view.account.supportsFunding
           ? <Notice tone="recoverable" title={view.account.provider === "joyid" ? "Use your JoyID main key" : "Choose a funding wallet"}>
             This account can connect. To sign for an RUSD channel, choose a JoyID main passkey, a native CKB wallet or an EVM wallet such as MetaMask.
@@ -172,14 +174,27 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
           : view.account && view.config && !view.connected && <Notice tone="failed" title="Check your wallet">{problems.WalletMismatch}</Notice>}
         <ConnectWallet view={view} online={online} />
       </>}
+      {action === "connect" && !view.account && !!view.saved?.length &&
+        <section className="channel-saved-accounts" aria-label="Saved accounts">
+          <h3>Saved accounts</h3>
+          <p>Each account has its own channel. Switching accounts keeps your RUSD ecash in this browser.</p>
+          {view.saved.map(({ profile, address }) => (
+            <Button key={profile} variant="secondary" icon={Waypoints} disabled={!!busy || !online}
+              onClick={() => setup.openSaved(profile)}>{address.slice(0, 12)}…{address.slice(-12)}</Button>
+          ))}
+        </section>}
+      {view.config && (pending || (action === "connect" && !view.account)) && <p className="channel-saved">
+        Channel account · {view.config.address.slice(0, 12)}…{view.config.address.slice(-12)}
+      </p>}
       {view.exit && <ExitDetails view={view} />}
       {payments && !view.exit && view.config?.mintNode && !keyChanged &&
-        <Payments setup={setup} view={view} account={account} ready={done} online={online} />}
+        <Payments key={view.config.address} setup={setup} view={view} account={account} ready={done} online={online} />}
       {online && view.account && ["estimate", "connect"].includes(action) && <OnChainBalance address={view.account.address} />}
       {online && view.config?.mintNode && !activePayment && !view.exit && (action === "estimate" || view.point?.stage === "ChannelReady") &&
         <RouteCapacity origin={view.config.profile.funding!.monitor!} revision={view.point?.revision} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
-        value={amount} onChange={setAmount} disabled={!!busy} hint="Use up to eight decimal places." />}
+        value={amount} onChange={amount => setDraft({ address: view.config?.address, amount })} disabled={!!busy}
+        hint="Use up to eight decimal places." />}
       {pending ? <details className="channel-receipt">
         <summary>View funding details{view.intent && " · " + exact(view.intent.amount) + " RUSD"}</summary>
         <FundingDetails view={view} />
@@ -208,6 +223,9 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         {action === "wallet" && view.config?.provider === "joyid" && button("redirect")}
         {action === "renew" && view.attempted && button("resume")}
         {permitted(view, "decline", now) && button("decline")}
+        {!choosing && !view.pendingReturn && !view.exit && <ConnectWallet view={view} online={online} compact />}
+        {!view.account && (view.config || view.fault === "Busy") && !setup.returning && !view.exit &&
+          <Button variant="secondary" disabled={!!busy || view.paying || !online} onClick={() => setup.openSaved()}>Saved accounts</Button>}
         {view.connected && action !== "signIn" && action !== "load" && (!afterSigning(view.point) || view.another) && button("disconnect")}
       </div>
     </div>
@@ -218,5 +236,6 @@ mountWallet({
   Entry, Screen,
   get returning() { return setup.returning; },
   get busy() { return !!setup.snapshot.busy || !!setup.snapshot.paying; },
+  openTransfer: profile => setup.openSaved(profile),
   leave: () => setup.leave(),
 }, ({ children }) => <WalletProvider onAccount={setup.setAccount}>{children}</WalletProvider>);

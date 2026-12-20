@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { deriveKeysetId, getPubKeyFromPrivKey } from "@cashu/cashu-ts";
 import { expect } from "@playwright/test";
+import { simulatedJoyId } from "./joyid.mjs";
 import { simulatedPayments } from "./payments.mjs";
 
 // Public mint identities only. No Cashu operation should be attempted during setup.
@@ -191,12 +192,32 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await mint(other, "mint.fibernuts.xyz", "rusd");
     await other.goto(baseURL + "/hosted.html");
     await press(other, /Fiber channel setup/);
-    await expect(other.getByText(/Close the other tab/)).toBeVisible();
+    await expect(other.getByText(/open in another tab/)).toBeVisible();
     await other.close();
     return approval;
   };
 
   await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose }) => {
+    // A second saved signer with no channel. It must never receive the first
+    // account's JoyID reply, funding transaction or unfinished payment.
+    let alternate;
+    const saveOther = async () => {
+      const { address, wallet } = await simulatedJoyId();
+      await page.evaluate(async lock => {
+        const { publicProfile } = await import("/src/hosted/provider.ts");
+        const { bindProfile } = await import("/src/hosted/profile.ts");
+        const { Vault } = await import("/src/hosted/vault.ts");
+        const profile = bindProfile(publicProfile({ codeHash: lock.code_hash, hashType: lock.hash_type, args: lock.args }));
+        const { vault } = await Vault.open(profile, undefined, true);
+        try { await vault.persist(); } finally { vault.close(); }
+      }, wallet.lock);
+      alternate = address;
+      return address;
+    };
+    const reopen = async () => {
+      await press(page, /Fiber channel setup/);
+      if (alternate) await press(page, new RegExp(provider.address.slice(-12)));
+    };
     await layouts(page, "unavailable");
     await page.evaluate(() => { window.unreachable = false; });
     await press(page, "Reconnect channel");
@@ -265,6 +286,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       await press(page, "Continue to wallet");
     }
     if (method === "redirect") {
+      await saveOther();
       await press(page, "Sign in the same tab");
       await title(page, "Check the wallet reply");
       expect(page.url()).toBe(baseURL + "/hosted.html");
@@ -291,7 +313,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(page.getByText("SUSD ecash - stored in this browser")).toBeVisible();
     await page.reload();
     await press(page, /^RUSD/);
-    await press(page, /Fiber channel setup/);
+    await reopen();
     await title(page, "Signed funding saved");
     await install();
     await press(page, "Check status");
@@ -316,7 +338,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await press(page, "Check status");
     await title(page, "Channel ready");
     await layouts(page, "ready");
-    if (payments) await payments.run({ page, press, layouts, install, submitted, restart,
+    if (payments) await payments.run({ page, press, layouts, install, submitted, restart, saveOther,
       close: closeWhileRecovering ? observeClose : undefined,
       coverage: value => { covered = value; } });
     await page.context().setOffline(true);
@@ -326,7 +348,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await layouts(page, "offline");
     await page.context().setOffline(false);
     await page.reload();
-    await press(page, /Fiber channel setup/);
+    await reopen();
     await title(page, closeWhileRecovering ? "Channel closed" : "Check channel readiness");
     expect(provider.requests).toBe(requests);
     invalidProfile = "missing";

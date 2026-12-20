@@ -36,7 +36,7 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   PopupBlocked: "Your browser blocked JoyID. Allow pop-ups for this site and retry sign-in.",
   WalletTimeout: "The wallet timed out. Check the saved status before trying the same proposal again.",
   InvalidWalletResponse: "The wallet reply could not be verified. Return to the original testnet account.",
-  WalletMismatch: "This account does not match the funding address. Reconnect the account you used to set up this browser.",
+  WalletMismatch: "The wallet returned a different address. Check the selected account and reconnect.",
   InvalidAmount: "Enter a positive RUSD amount with up to eight decimal places.",
   InsufficientRUSD: "Insufficient on-chain RUSD. Fund this testnet address or reduce the amount.",
   InsufficientCapacity: "Insufficient CKB. Add testnet CKB for the reserve, change and funding fee, then check again.",
@@ -46,7 +46,7 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   SignerConflict: "The device or channel records disagree. Keep browser data intact and check with the operator before retrying.",
   SignerUnavailable: "Return to the browser that holds your channel signer and check again.",
   StorageFailure: "Browser storage is unavailable. Use the original browser with storage enabled. Keep its data intact.",
-  Busy: "Close the other tab using this device signer, then retry here.",
+  Busy: "This account is open in another tab. Close that tab and retry, or choose a different wallet.",
   SignedOut: "Register this same device again to resume.",
   AuthExpired: "Access expired. Register the original device again to continue.",
   ReapprovalRequired: "This session is no longer authorized. Reconnect the original device to retry.",
@@ -99,7 +99,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
       : view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
       : ["Checking setup", "Looking for your channel in this browser."];
     case "connect": return ["Connect your wallet", view.config
-      ? "Reconnect the original testnet account for this browser. Connecting does not move funds."
+      ? "Connect this account to continue, or choose another wallet to open its own channel."
       : "Choose a wallet to sign in for an RUSD channel on CKB testnet. Signing in is free."];
     case "signIn": return view.fault || (!view.signInOnConnect && !view.busy)
       ? ["Sign-in paused", "Retry with this account or disconnect to choose another wallet."]

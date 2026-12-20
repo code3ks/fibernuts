@@ -75,7 +75,7 @@ export function check(value: unknown, reason: SignerFault = "ScopeMismatch"): as
   if (!value) throw new SignerError(reason);
 }
 
-function script(input: FiberAssetIdentity) {
+export function bindLock(input: FiberAssetIdentity) {
   fields(input, ["codeHash", "hashType", "args"]);
   check([input.codeHash, input.hashType, input.args].every(x => typeof x === "string"));
   const parsed = parseFiberAssetIdentity(input);
@@ -137,7 +137,7 @@ export function bindProfile(input: HostedProfile): Readonly<HostedProfile> {
   }
   return Object.freeze({
     origin: p.origin, node: p.node, chain: PUDGE, mint: p.mint, unit: p.unit,
-    asset: asset(p.asset), wallet: script(p.wallet), shutdown: script(p.shutdown),
+    asset: asset(p.asset), wallet: bindLock(p.wallet), shutdown: bindLock(p.shutdown),
     ...(p.funding && { funding: p.funding }),
   });
 }

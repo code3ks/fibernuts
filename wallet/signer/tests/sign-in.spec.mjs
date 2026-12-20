@@ -78,12 +78,13 @@ async function exercise(browser, baseURL, run) {
     server.close();
     server = selfService({ dir, site: baseURL, rpc });
   };
-  async function open(account, { loseReply = false, expired = false } = {}) {
+  async function open(account, { loseReply = false, expired = false, others = [] } = {}) {
     const context = await browser.newContext({ viewport: { width: 375, height: 850 } });
     contexts.push(context);
     const page = await context.newPage();
     await page.goto(baseURL + "/signer/tests/browser.html");
     await account.install(page);
+    for (const other of others) await other.install(page);
     await mint(page, "mint.fibernuts.xyz", "rusd");
     await page.route("https://testnet.ckb.dev/**", route => route.abort());
     let failures = 0;
@@ -122,11 +123,11 @@ async function exercise(browser, baseURL, run) {
       }
     });
     await page.goto(baseURL + "/hosted.html");
-    const name = account.name ?? "JoyID";
-    const choose = async () => {
-      await button(page, "Connect wallet").click();
+    const choose = async (selected = account, action = "Connect wallet") => {
+      const name = selected.name ?? "JoyID";
+      await button(page, action).click();
       const dialog = page.getByRole("dialog", { name: "Connect wallet" });
-      const choice = name === "JoyID" ? "JoyID Passkey" : account.id === "utxoGlobal" ? "UTXO Global Wallet" : name;
+      const choice = name === "JoyID" ? "JoyID Passkey" : selected.id === "utxoGlobal" ? "UTXO Global Wallet" : name;
       const connect = dialog.getByRole("button", { name: new RegExp(choice) });
       await expect(connect).toHaveCount(1);
       if (choice === "MetaMask") await expect(dialog.getByRole("link", { name: choice })).toBeHidden();
@@ -142,6 +143,130 @@ async function exercise(browser, baseURL, run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("switching wallets in one browser restores each account without another sign-in", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
+    const first = await simulatedJoyId(), second = await simulatedExtension("rei"), third = await evmAccount();
+    const { page, choose, failures } = await open(first, { others: [second, third] });
+    const amount = page.getByLabel("Channel amount");
+    const terms = page.getByRole("region", { name: "Channel terms" });
+    const saved = () => page.evaluate(async () => (await import("/src/hosted/vault.ts")).Vault.savedWallets());
+    const expectAccount = async account => {
+      await expect(amount).toBeEditable();
+      await expect(terms.getByText(account.address, { exact: true })).toHaveCount(1);
+      await expect(page.getByText("Check your wallet", { exact: true })).toHaveCount(0);
+    };
+    await expectAccount(first);
+    const original = await saved();
+    await amount.fill("1.25");
+    await choose(second, "Switch wallet");
+    await expectAccount(second);
+    await expect(amount).toHaveValue("");
+    await expect(terms.getByText(first.address)).toHaveCount(0);
+    await button(page, "Home").click();
+    await choose(third, "Switch wallet");
+    await expect(amount).toBeEditable();
+    await expect(terms.getByText("MetaMask account")).toBeVisible();
+    expect(devices.size).toBe(3);
+    const records = await saved();
+    expect(records).toHaveLength(3);
+    expect(records).toEqual(expect.arrayContaining(original));
+    await page.reload();
+    await button(page, /Fiber channel setup/).click();
+    const accounts = page.getByRole("region", { name: "Saved accounts" });
+    await expect(accounts.getByRole("button")).toHaveCount(3);
+    await layouts(page, "saved wallets");
+    await accounts.getByRole("button", { name: new RegExp(second.address.slice(-12)) }).press("Enter");
+    await expect(page.getByText(new RegExp(second.address.slice(-12)))).toBeVisible();
+    await choose(first);
+    await expectAccount(first);
+    await button(page, "Disconnect JoyID").click();
+    await choose(second);
+    await expectAccount(second);
+    expect(await saved()).toEqual(records);
+    expect([first.signIns, second.signIns, third.signIns]).toEqual([1, 1, 1]);
+    expect([first.prompts, second.prompts]).toEqual([0, 0]);
+    expect(dispatches()).toBe(3);
+    expect(failures()).toBe(0);
+  });
+});
+
+test("two JoyID addresses in the same picker use different signers", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
+    const first = await simulatedJoyId(), second = await simulatedJoyId();
+    const { page, choose } = await open(first);
+    const terms = page.getByRole("region", { name: "Channel terms" });
+    await expect(terms.getByText(first.address)).toHaveCount(1);
+    for (const wallet of [second, first]) {
+      await wallet.install(page);
+      await choose(wallet, "Switch wallet");
+      await expect(terms.getByText(wallet.address)).toHaveCount(1);
+      await expect(page.getByLabel("Channel amount")).toBeEditable();
+    }
+    expect(devices.size).toBe(2);
+    expect(dispatches()).toBe(2);
+    expect([first.signIns, second.signIns]).toEqual([1, 1]);
+  });
+});
+
+test("Rei and UTXO Global reuse one signer for the same funding address", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
+    const rei = await simulatedExtension("rei");
+    const same = { id: "utxoGlobal", name: "UTXO Global", install: page => page.addInitScript(() => {
+      window.utxoGlobal = { ckbSigner: {
+        on() {}, removeListener() {}, connect: async () => {}, isConnected: async () => true,
+        getNetwork: async () => "nervos_testnet", getAccount: async () => [await window.readSyntheticAccount()],
+        signMessage: message => window.signSyntheticLogin(message),
+      } };
+    }) };
+    const { page, choose } = await open(rei, { others: [same] });
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    await choose(same, "Switch wallet");
+    await expect(button(page, "Disconnect UTXO Global")).toBeEnabled();
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    expect(rei.signIns).toBe(1);
+    expect(devices.size).toBe(1);
+    expect(dispatches()).toBe(1);
+  });
+});
+
+test("a busy saved account leaves the other account available in a second tab", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open }) => {
+    const a = await simulatedJoyId(), b = await simulatedExtension("rei");
+    const { page, choose } = await open(a, { others: [b] });
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    await choose(b, "Switch wallet");
+    await expect(page.getByText(b.address, { exact: true })).toHaveCount(1);
+    const tab = await page.context().newPage();
+    await mint(tab, "mint.fibernuts.xyz", "rusd");
+    await tab.route(origin + "/**", route => route.abort());
+    await tab.goto(baseURL + "/hosted.html");
+    await button(tab, /Fiber channel setup/).click();
+    await button(tab, new RegExp(b.address.slice(-12))).click();
+    await expect(tab.getByText(/open in another tab/)).toBeVisible();
+    await button(tab, "Saved accounts").click();
+    await button(tab, new RegExp(a.address.slice(-12))).click();
+    await expect(tab.getByText(new RegExp("Channel account.*" + a.address.slice(-12)))).toBeVisible();
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+  });
+});
+
+test("a cancelled wallet switch keeps the original signer and creates no new account", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
+    const first = await simulatedExtension("rei"), second = await simulatedJoyId();
+    second.mode = "reject";
+    const { page, choose } = await open(first, { others: [second] });
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    await choose(second, "Switch wallet");
+    await expect(page.getByText(/Sign-in cancelled/)).toBeVisible();
+    await choose(first, "Switch wallet");
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    expect(devices.size).toBe(1);
+    expect(dispatches()).toBe(1);
+    expect(first.signIns).toBe(1);
+    expect(second.signIns).toBe(1);
+  });
+});
 
 test("different CCC wallets sign into independent accounts without an operator", async ({ browser, baseURL }) => {
   test.setTimeout(60_000);
@@ -274,7 +399,7 @@ test("cancelled sign-in leaves no durable account, a lost reply survives reload"
     await choose();
     await expect(page.getByText(/wallet reply could not be verified/)).toBeVisible();
     expect(devices.size).toBe(0);
-    expect(await page.evaluate(async () => (await import("/src/hosted/vault.ts")).Vault.savedWallet())).toBeNull();
+    expect(await page.evaluate(async () => (await import("/src/hosted/vault.ts")).Vault.savedWallets())).toEqual([]);
     account.mode = "approve";
     await button(page, "Retry sign-in with JoyID").click();
     await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
