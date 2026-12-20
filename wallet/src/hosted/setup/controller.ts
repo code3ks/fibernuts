@@ -9,7 +9,7 @@ import { check, sha256, SignerError, type HostedProfile } from "../profile";
 import { Settlement } from "../settlement";
 import { Vault } from "../vault";
 import { walletOptions, type SetupConfig, type WalletId } from "./config";
-import { parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
+import { needsAccess, parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
 
 export interface WalletAccount {
   selection: symbol;
@@ -276,6 +276,9 @@ export class ChannelSetup {
     const point = channel.checkpoint;
     if (point?.binding && !terminal(point)) {
       this.#publish({ review: await channel.reviewFunding(point) });
+      if (point.stage === "ProposalVerified" && !needsAccess(this.#state, Date.now())) {
+        await this.#checkProposal(client, point);
+      }
     }
     if (this.#return) {
       if (this.#choices[0].provider !== "joyid" || point?.stage !== "AwaitingWalletSignature") {
@@ -328,9 +331,14 @@ export class ChannelSetup {
       }
       try { await client.register(); }
       catch (error) {
-        // Normal resume reports a pending channel as requiring attention.
-        // Only the bound opening flow may handle its outstanding signatures.
-        if (fault(error) !== "RecoveryRequired" || !client.status.expires || !point?.binding) throw error;
+        if (!client.status.expires || !point?.binding) throw error;
+        const reason = fault(error);
+        // Normal inventory validation requires a live actor. Only the bound
+        // signer can establish an unsigned rejection after actor cleanup.
+        if (point.stage === "ProposalVerified" && (reason === "SignerConflict" || reason === "RecoveryRequired")) {
+          if (terminal(await this.#checkProposal(client, channel.checkpoint!))) return;
+        }
+        if (reason !== "RecoveryRequired") throw error;
       }
       return;
     }
@@ -389,10 +397,13 @@ export class ChannelSetup {
         return;
       }
       case "decline": await channel.decline(point); return;
-      case "renew": case "sync":
-        await channel.renewOpening(point, action === "sync" ? channel.intent!.expires : Date.now() + approvalWindow);
-        if (point.binding) this.#publish({ review: await channel.reviewFunding(channel.checkpoint!) });
+      case "renew": case "sync": {
+        const current = point.stage === "ProposalVerified" ? await this.#checkProposal(client, point) : point;
+        if (terminal(current)) return;
+        await channel.renewOpening(current, action === "sync" ? channel.intent!.expires : Date.now() + approvalWindow);
+        if (current.binding) this.#publish({ review: await channel.reviewFunding(channel.checkpoint!) });
         return;
+      }
       case "review": return this.#prepareReview(client, view);
       case "wallet": case "redirect": {
         const wallet = this.#wallet;
@@ -417,6 +428,17 @@ export class ChannelSetup {
     }
   }
 
+  async #checkProposal(client: HostedSigner, point: Checkpoint) {
+    const { checkpoint: current, nodeObserved } = await client.channel.observe(point);
+    if (terminal(current)) this.#publish({ review: undefined, approval: undefined });
+    else {
+      check(current.stage === "ProposalVerified" && current.binding, "RecoveryRequired");
+      check(current.problem?.reason !== "ChainConflict", "ChainConflict");
+      check(nodeObserved, "Unavailable");
+    }
+    return current;
+  }
+
   async #prepareReview(client: HostedSigner, view: Progress) {
     const channel = client.channel;
     const wallet = this.#wallet;
@@ -438,12 +460,12 @@ export class ChannelSetup {
       check(JSON.stringify(review.costs) === JSON.stringify(reviewed.costs) &&
         JSON.stringify(review.intent) === JSON.stringify(reviewed.intent), "SignerConflict");
       this.#publish({ review });
-      if (!review.review_started) await channel.watch(point);
-      point = await channel.reconcile(point);
-      check(point.stage === "ProposalVerified" && !terminal(point) && point.binding, "RecoveryRequired");
-      check(point.problem?.reason !== "ChainConflict", "ChainConflict");
+      point = await this.#checkProposal(client, point);
+      if (terminal(point)) return;
       current();
-      const lane = await client.reviewOpening(point.binding.channel_id).catch(error => {
+      if (!review.review_started) await channel.watch(point);
+      current();
+      const lane = await client.reviewOpening(reviewed.binding.channel_id).catch(error => {
         if (!review.commitments_signed || fault(error) !== "RecoveryRequired") throw error;
         return null;
       });

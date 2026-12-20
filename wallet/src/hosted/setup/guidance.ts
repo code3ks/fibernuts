@@ -77,7 +77,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
     if (stage === "Closed") return ["Channel closed", "The signer confirmed the closing payout. Your ecash balance is separate."];
     switch (view.point?.problem?.reason) {
       case "FundingAborted": return ["Funding stopped", "A different confirmed transaction spent a funding input. Check your funding wallet."];
-      case "OpeningRejected": return ["Opening rejected", "The peer stopped the opening before funding. You can start a new proposal."];
+      case "OpeningRejected": return ["Funding stopped", "Fiber cancelled this proposal before signing. No funds moved. Start another setup to get a fresh proposal."];
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
   }
@@ -106,11 +106,11 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
       : ["Check " + provider(view), "Approve the sign-in message in your wallet. It links this browser to your account and moves no funds."];
     case "register": return ["Restore device access", "Reconnect this browser to your saved channel. Your funds stay linked to the original account."];
     case "estimate": return ["Choose channel funds", "How much on-chain RUSD do you want to put into your private Fiber channel?"];
-    case "propose": return ["Review the estimate", "Request a proposal for this amount. Approval lasts 10 minutes. You’ll review the final inputs and costs before signing."];
+    case "propose": return ["Review the estimate", "Request a proposal when you’re ready to sign. Fiber can cancel an unsigned proposal after 5 minutes."];
     case "resume": return ["Resume the opening", "Continue the saved channel request with the LSP. The amount and signer stay the same."];
-    case "renew": return ["Opening approval expired", "Allow another 10 minutes for the same opening. This keeps the amount and existing signatures unchanged."];
+    case "renew": return ["Opening approval expired", "Renew your approval for the same amount and proposal. This does not extend Fiber’s own deadline."];
     case "sync": return ["Confirm the saved approval", "The LSP has not confirmed the new deadline. Retry with the same expiry."];
-    case "review": return ["Review channel funding", "Continue to sign both channel commitments in this browser. You’ll confirm the funding transaction in your wallet."];
+    case "review": return ["Review channel funding", "Continue to sign both channel commitments in this browser. Confirm funding in your wallet within 5 minutes of the proposal."];
     case "wallet": return ["Approve in " + provider(view), "Your wallet signs the transaction below. Fiber will broadcast it and lock the displayed RUSD and CKB in your channel."];
     case "retryReturn": return ["Check the wallet reply", "Keep this tab open while we verify the JoyID response against the saved proposal."];
     case "submit": return ["Funding signed", "Send the saved transaction to Fiber for broadcast. This can lock your RUSD and CKB. Only submit if the amounts match."];

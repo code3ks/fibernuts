@@ -197,7 +197,8 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     return approval;
   };
 
-  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose }) => {
+  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose,
+    abortOpening, watchCount }) => {
     // A second saved signer with no channel. It must never receive the first
     // account's JoyID reply, funding transaction or unfinished payment.
     let alternate;
@@ -260,6 +261,57 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(page.getByText("RUSD code hash")).toBeVisible();
     await layouts(page, "terms");
     await page.locator("summary").first().click();
+    if (method === "aborted") {
+      const retry = async () => {
+        await title(page, "Funding stopped");
+        await expect(btn(page, "Continue to wallet")).toHaveCount(0);
+        await expect(page.getByText("Funding transaction and inputs")).toHaveCount(0);
+        await expect(page.getByText(/work pending|records disagree/)).toHaveCount(0);
+        await layouts(page, "unsigned rejection");
+        await press(page, "Start another setup");
+        if (await btn(page, connect).isVisible()) await chooseWallet(page);
+        await title(page, "Choose channel funds");
+        await expect(btn(page, "Switch wallet")).toBeEnabled();
+        await expect(btn(page, "Check funds")).toBeEnabled();
+        await input.fill("0.01");
+        await expect(input).toHaveValue("0.01");
+        await btn(page, "Check funds").press("Enter");
+        await press(page, "Request proposal");
+        await title(page, "Review channel funding");
+      };
+      await page.evaluate(() => { window.losePayment = "create_watch_channel"; });
+      await press(page, "Continue to wallet");
+      await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+      expect(watchCount()).toBe(1);
+      abortOpening();
+      await page.evaluate(() => { window.altered = true; });
+      await press(page, "Continue to wallet");
+      await expect(page.getByText(/chain data has changed/)).toBeVisible();
+      await expect(btn(page, "Start another setup")).toHaveCount(0);
+      await page.evaluate(() => { window.altered = false; });
+      await press(page, "Continue to wallet");
+      await retry();
+      abortOpening();
+      await restart();
+      await page.reload();
+      await install();
+      await reopen();
+      await retry();
+      abortOpening();
+      // Expired access is rejected before the gateway advances its cursor.
+      await page.route("**/v1/tenant", route => route.fulfill({ status: 401 }), { times: 1 });
+      await press(page, "Continue to wallet");
+      await press(page, "Reconnect channel");
+      await retry();
+      expect(counts()).toMatchObject({ opens: 4, signatures: 0, submissions: 0 });
+      expect(watchCount()).toBe(1);
+      expect(provider.prompts).toBe(0);
+      await press(page, "Continue to wallet");
+      await title(page, "Approve in " + name);
+      expect(counts()).toMatchObject({ opens: 4, signatures: 2, submissions: 0 });
+      expect(watchCount()).toBe(2);
+      return;
+    }
     await press(page, "Continue to wallet");
     await title(page, "Approve in " + name);
     if (provider.id) {

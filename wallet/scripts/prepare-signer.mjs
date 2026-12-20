@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 // outputs of signer/build.sh may be bundled. Browsers load both same-origin.
 const pins = {
   "fibernuts_signer.js": "96b7429c3a53fceeaf8e083e6c4484e20e3540718404860999a7c50ee10936b0",
-  "fibernuts_signer_bg.wasm": "c3d0bc5bc2c902cc9c4140480211d98d58f58eb763dc206de94473e063f4326b",
+  "fibernuts_signer_bg.wasm": "76104f784dad2818bd29b23b3a7b1724456df15bb16279d82ab000b4840e23d9",
 };
 const dir = new URL("../signer/target/browser/", import.meta.url);
 await mkdir(dir, { recursive: true });
