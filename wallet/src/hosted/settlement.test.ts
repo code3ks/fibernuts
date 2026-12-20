@@ -7,12 +7,16 @@ import { emptyWalletSnapshot } from "../lib/storage";
 import { sumProofs, type FibernutsWallet } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView } from "./channel";
 import { PUDGE, RUSD } from "./profile";
-import { Settlement, type Account } from "./settlement";
+import { addCashPlan, Settlement, type Account } from "./settlement";
 
 const mint = PUBLIC_RUSD_MINT;
 const proof = (amount: number, secret: string): Proof => ({
   amount: Amount.from(amount), secret, C: "synthetic", id: "synthetic",
 });
+
+function start(inbound: boolean) {
+  return inbound ? { inbound, amount: 2 } as const : { inbound, budget: 2_010_000n } as const;
+}
 
 function fixture(inbound = true) {
   const expires = Math.floor(Date.now() / 1000) * 1000 + 60_000;
@@ -71,7 +75,7 @@ function fixture(inbound = true) {
     finishPayment: vi.fn(async () => { payment.finished = true; }),
   };
   const service = () => new Settlement(channel as unknown as HostedChannel, payment.mintKey, async () => null);
-  const review = () => service().review(account, { inbound, amount: 2 });
+  const review = () => service().review(account, start(inbound));
   const interrupt = async () => {
     const terms = await review();
     await expect(service().confirm(account, terms)).rejects.toThrow("synthetic interruption");
@@ -80,7 +84,75 @@ function fixture(inbound = true) {
   return { account, wallet, service, channel, review, payment, interrupt, melt };
 }
 
+describe("channel budgets include routing fees", () => {
+  it("leaves sub-cent change in the channel and never rounds up", () => {
+    expect(addCashPlan(100_000_000n)).toEqual({ amount: 99, maxFee: 495_000n, maxDebit: 99_495_000n });
+    expect(addCashPlan(100_499_999n)?.amount).toBe(99);
+    expect(addCashPlan(100_500_000n)?.amount).toBe(100);
+    expect(addCashPlan(1_005_000n)).toEqual({ amount: 1, maxFee: 5_000n, maxDebit: 1_005_000n });
+    for (const invalid of [-1n, 0n, 1_004_999n, 1n << 128n]) expect(addCashPlan(invalid)).toBeNull();
+  });
+
+  it("requests only the net mint amount and uses the lower actual fee", async () => {
+    const { service, channel, wallet, account } = fixture(false);
+    channel.balances.local = "3000000";
+    const { operation } = await service().review(account, { inbound: false, budget: 3_000_000n });
+    expect(wallet.requestMint).toHaveBeenCalledWith(2);
+    expect(operation).toMatchObject({ kind: "add", amount: 2, hosted: { routeFee: "47" } });
+    expect(account.snapshot().operations).toHaveLength(0);
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+  });
+
+  it("rejects under-minimum or over-balance budgets before requesting an invoice", async () => {
+    const { service, channel, wallet, account } = fixture(false);
+    for (const budget of [1_004_999n, 3_000_001n]) {
+      await expect(service().review(account, { inbound: false, budget })).rejects.toThrow("InsufficientRUSD");
+    }
+    expect(wallet.requestMint).not.toHaveBeenCalled();
+    expect(channel.preparePayment).not.toHaveBeenCalled();
+  });
+
+  it.each(["10001", "-1", "1.1"])("refuses an out-of-range fee of %s before preparing ecash", async fee => {
+    const { review, payment, channel, wallet } = fixture(false);
+    payment.fee = fee;
+    await expect(review()).rejects.toThrow("SignerConflict");
+    expect(wallet.prepareMint).not.toHaveBeenCalled();
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+  });
+
+  it("prevents a changed fee after review from spending any of the remaining budget", async () => {
+    const { review, account, service, payment, channel } = fixture(false);
+    const terms = await review();
+    payment.fee = "48";
+    await expect(service().confirm(account, terms)).rejects.toThrow("ScopeMismatch");
+    expect(account.snapshot().operations).toHaveLength(0);
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+  });
+});
+
 describe("hosted settlement", () => {
+  it.each([true, false])("rechecks the mint route before quote and confirmation (inbound=%s)", async inbound => {
+    const { channel, wallet, payment, account } = fixture(inbound);
+    const route = { inbound: 10_000_000n, outbound: 10_000_000n };
+    const side = inbound ? "inbound" : "outbound";
+    const service = new Settlement(channel as unknown as HostedChannel, payment.mintKey, async () => null,
+      undefined, async () => route);
+    const review = () => service.review(account, start(inbound));
+    route[side] = 1_999_999n;
+    await expect(review()).rejects.toThrow("RouteCapacity");
+    expect(wallet.requestMint).not.toHaveBeenCalled();
+    expect(wallet.requestMelt).not.toHaveBeenCalled();
+    expect(channel.preparePayment).not.toHaveBeenCalled();
+    route[side] = 2_000_000n;
+    const terms = await review();
+    const before = account.snapshot();
+    route[side] = 0n;
+    await expect(service.confirm(account, terms)).rejects.toThrow("RouteCapacity");
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+    expect(wallet.executeMelt).not.toHaveBeenCalled();
+    expect(account.snapshot()).toBe(before);
+  });
+
   it.each([true, false])("checks readiness and directional capacity before any new quote (inbound=%s)", async inbound => {
     const { review, channel, account, wallet } = fixture(inbound);
     const before = account.snapshot();

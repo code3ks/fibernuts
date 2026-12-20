@@ -1,0 +1,15 @@
+@observation {
+	method OPTIONS POST
+	path /v1/protection /v1/liquidity
+	expression {http.request.uri.query} == ""
+}
+handle @observation {
+	request_body {
+		max_size 2KB
+	}
+	reverse_proxy pudge-gateway:8095 {
+		header_up -Authorization
+		header_up -Cookie
+		header_up X-Real-IP {remote_host}
+	}
+}

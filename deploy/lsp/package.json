@@ -3,12 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test status.test.mjs tenant-registry.test.mjs verify-payout.test.mjs"
+    "test": "node --test status.test.mjs tenant-registry.test.mjs public-gateway.test.mjs verify-payout.test.mjs"
   },
   "dependencies": {
-    "@biscuit-auth/biscuit-wasm": "0.7.0"
-  },
-  "devDependencies": {
+    "@biscuit-auth/biscuit-wasm": "0.7.0",
+    "@ckb-ccc/core": "1.23.0",
     "@noble/curves": "2.5.0",
     "@noble/hashes": "2.5.0"
   }

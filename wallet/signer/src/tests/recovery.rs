@@ -196,7 +196,11 @@ pub(super) async fn bind(private: &[u8], proposal: &Value) -> Transition {
         ),
         (
             "/unsigned_funding_tx/cell_deps/0/dep_type",
-            json!("dep_group"),
+            match proposal["unsigned_funding_tx"]["cell_deps"][0]["dep_type"].as_str() {
+                Some("code") => json!("dep_group"),
+                Some("dep_group") => json!("code"),
+                _ => panic!("unexpected dependency type in funding fixture"),
+            },
         ),
         ("/unsigned_funding_tx/outputs/0/type", Value::Null),
         (
@@ -294,6 +298,145 @@ pub(super) async fn rejected(private: &[u8], row: &Value, proposal: &Value) {
         "OpeningRejected"
     );
     reopen(&result.private, &view).await;
+
+    let pending = pending_abort(&rejected);
+    let mut spent = proposal["unsigned_funding_tx"].clone();
+    spent["outputs"][0]["lock"] = policy()["wallet"].clone();
+    let conflict = json!({"type":"conflict","spender":mined(&spent)});
+    let mut shallow = conflict.clone();
+    shallow["spender"]["confirmations"] = json!(3);
+    for (chain, node) in [(&shallow, &pending), (&conflict, &Value::Null)] {
+        let blocked = next(private, reconcile(chain, node, false), "ProposalVerified").await;
+        assert_eq!(
+            checkpoint(&blocked.private)["problem"]["reason"],
+            "ChainConflict"
+        );
+        assert!(act(&blocked.private, start()).await.is_err());
+    }
+    let original = json!({"type":"conflict","spender":mined(&proposal["unsigned_funding_tx"])});
+    let mut forged = conflict.clone();
+    forged["spender"]["hash"] = original["spender"]["hash"].clone();
+    spent["inputs"] = json!([]);
+    let unrelated = json!({"type":"conflict","spender":mined(&spent)});
+    for bad in [original, forged, unrelated] {
+        assert!(act(private, reconcile(&bad, &pending, false))
+            .await
+            .is_err());
+    }
+    let stopped = next(
+        private,
+        reconcile(&conflict, &pending, false),
+        "ProposalVerified",
+    )
+    .await;
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"]["reason"],
+        "OpeningRejected"
+    );
+    reopen(&stopped.private, &pending).await;
+
+    for field in ["all", "signing", "tower", "online", "protection"] {
+        let mut mixed = pending.clone();
+        mixed[field] = view[field].clone();
+        assert!(
+            act(private, reconcile(&observation, &mixed, false))
+                .await
+                .is_err(),
+            "{field}"
+        );
+    }
+    let failed = serde_json::from_str::<Value>(pending["pending"].as_str().unwrap()).unwrap();
+    let hash = json!(format!("0x{}", "55".repeat(32)));
+    for (field, value) in [
+        ("state", row["state"].clone()),
+        ("channel_id", hash.clone()),
+        ("pubkey", json!(Privkey::from(&[3; 32]).pubkey())),
+        ("local_balance", json!("0x1")),
+        ("offered_tlc_balance", json!("0x1")),
+        ("latest_commitment_transaction_hash", hash.clone()),
+        ("shutdown_transaction_hash", hash),
+        ("enabled", json!(true)),
+    ] {
+        let mut wrong = failed.clone();
+        wrong["channels"][0][field] = value;
+        let mut node = pending.clone();
+        node["pending"] = json!(wrong.to_string());
+        assert!(
+            act(private, reconcile(&observation, &node, false))
+                .await
+                .is_err(),
+            "{field}"
+        );
+    }
+    let empty = json!({"all":pending["all"],"pending":pending["all"]});
+    assert!(act(private, reconcile(&observation, &empty, false))
+        .await
+        .is_err());
+    let stopped = next(
+        &unknown.private,
+        reconcile(&observation, &pending, false),
+        "ProposalVerified",
+    )
+    .await;
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"],
+        json!({"status":"Failed","reason":"OpeningRejected"})
+    );
+    reopen(&stopped.private, &pending).await;
+}
+
+pub(super) async fn interrupted_review(
+    private: &[u8],
+    row: &Value,
+    proposal: &Value,
+    remote: bool,
+) {
+    let observation = json!({"type":"absent","inputs":inputs(proposal)});
+    let mut pending = pending_abort(row);
+    assert!(act(private, reconcile(&observation, &pending, false))
+        .await
+        .is_err());
+    assert!(act(private, start()).await.is_err());
+    let point = checkpoint(private);
+    pending["unsubmitted"] = json!({"operation":point["operation"],"channel_id":row["channel_id"]});
+    for field in ["operation", "channel_id"] {
+        let mut wrong = pending.clone();
+        wrong["unsubmitted"][field] = json!("ab".repeat(32));
+        assert!(act(private, reconcile(&observation, &wrong, false))
+            .await
+            .is_err());
+    }
+    let action = reconcile(&observation, &pending, false);
+    if remote {
+        assert!(act(private, action).await.is_err());
+        return;
+    }
+    let stopped = next(private, action, "ProposalVerified").await;
+    let info = apply(&stopped.private, json!({"type":"inspect"}))
+        .await
+        .unwrap();
+    assert_eq!(output(&info)["unresolved"], false);
+    assert_eq!(
+        checkpoint(&stopped.private)["problem"]["reason"],
+        "OpeningRejected"
+    );
+    assert!(act(&stopped.private, json!({"kind":"watch"}))
+        .await
+        .is_err());
+    reopen(&stopped.private, &pending).await;
+}
+
+fn pending_abort(row: &Value) -> Value {
+    let mut failed = row.clone();
+    failed["state"] = json!(ChannelState::Closed(CloseFlags(
+        CloseFlags::FUNDING_ABORTED
+    )));
+    failed["enabled"] = json!(false);
+    failed["channel_outpoint"] = Value::Null;
+    failed["funding_udt_type_script"] = Value::Null;
+    failed["latest_commitment_transaction_hash"] = Value::Null;
+    json!({"all":json!({"channels":[]}).to_string(),
+        "pending":json!({"channels":[failed]}).to_string()})
 }
 
 async fn reopen(private: &[u8], view: &Value) {
@@ -342,6 +485,62 @@ fn mined(tx: &Value) -> Value {
 
 fn reconcile(observation: &Value, node: &Value, dispatch: bool) -> Value {
     json!({"kind":"reconcile","chain":{"genesis":PUDGE,"observation":observation},"node":node,"dispatch":dispatch})
+}
+
+async fn stopped_before_funding(
+    stages: [&[u8]; 3],
+    row: &Value,
+    absent: &Value,
+    late_return: &Value,
+) {
+    let mut node = pending_abort(row);
+    let point = checkpoint(stages[0]);
+    node["stopped"] = json!({"operation":point["operation"],"binding":point["binding"]});
+    for private in stages {
+        for path in [
+            "/operation",
+            "/binding/channel_id",
+            "/binding/funding_tx_hash",
+        ] {
+            let mut wrong = node.clone();
+            *wrong["stopped"].pointer_mut(path).unwrap() = json!(format!("0x{}", "98".repeat(32)));
+            assert!(act(private, reconcile(absent, &wrong, false))
+                .await
+                .is_err());
+        }
+        let mut mixed = node.clone();
+        mixed["tower"] = node_view(private, row, true)["tower"].clone();
+        assert!(act(private, reconcile(absent, &mixed, false))
+            .await
+            .is_err());
+        let mut altered = absent.clone();
+        altered["inputs"][0]["data"] = json!("0x");
+        let stale = act(private, reconcile(&altered, &node, false))
+            .await
+            .unwrap();
+        assert!(act(&stale.private, start()).await.is_err());
+        let stopped = act(private, reconcile(absent, &node, false)).await.unwrap();
+        let stage = &checkpoint(private)["stage"];
+        let reason = if stage == "FundingDispatchRecorded" {
+            "FundingAborted"
+        } else {
+            "OpeningRejected"
+        };
+        let final_point = checkpoint(&stopped.private);
+        assert_eq!(final_point["stage"], *stage);
+        assert_eq!(
+            final_point["problem"],
+            json!({"status":"Failed","reason":reason})
+        );
+        assert!(act(&stopped.private, late_return.clone()).await.is_err());
+        assert!(act(&stopped.private, json!({"kind":"pending_wallet"}))
+            .await
+            .is_err());
+        assert!(act(&stopped.private, reconcile(absent, &node, true))
+            .await
+            .is_err());
+        reopen(&stopped.private, &node).await;
+    }
 }
 
 pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commitment: &Value) {
@@ -401,9 +600,16 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     }
     let dispatch = next(&approved.private, record.clone(), "FundingDispatchRecorded").await;
     assert!(act(&dispatch.private, pending).await.is_err());
-    assert!(act(&dispatch.private, record).await.is_err());
+    assert!(act(&dispatch.private, record.clone()).await.is_err());
     let view = node_view(&dispatch.private, &row, true);
     let absent = json!({"type":"absent","inputs":inputs(proposal)});
+    Box::pin(stopped_before_funding(
+        [private, &approved.private, &dispatch.private],
+        &row,
+        &absent,
+        &record,
+    ))
+    .await;
     let poll = |node| reconcile(&absent, node, false);
     let held = act(&dispatch.private, poll(&Value::Null)).await.unwrap();
     assert!(output(&held)["value"].is_null());
@@ -419,6 +625,16 @@ pub(super) async fn settle(private: &[u8], row: &Value, proposal: &Value, commit
     );
     let send = reconcile(&absent, &view, true);
     let first = next(&dispatch.private, send.clone(), "FundingDispatchRecorded").await;
+    // The first release deliberately serializes like a legacy signed journal.
+    // Neither a removed actor nor a contradictory gateway can retire it.
+    let mut aborted = pending_abort(&row);
+    let point = checkpoint(private);
+    aborted["stopped"] = json!({"operation":point["operation"],"binding":point["binding"]});
+    let blocked = act(&first.private, poll(&aborted)).await.unwrap();
+    assert!(act(&blocked.private, start()).await.is_err());
+    assert!(act(&blocked.private, reconcile(&absent, &aborted, true))
+        .await
+        .is_err());
     let retry = next(&first.private, send, "FundingDispatchRecorded").await;
     assert!(output(&first)["value"] == output(&retry)["value"]);
     let binding = checkpoint(private)["binding"].clone();
@@ -809,13 +1025,7 @@ async fn close_and_abort(
             "Recoverable"
         );
     }
-    let mut tombstone = row.clone();
-    tombstone["enabled"] = json!(false);
-    tombstone["channel_outpoint"] = Value::Null;
-    tombstone["funding_udt_type_script"] = Value::Null;
-    tombstone["latest_commitment_transaction_hash"] = Value::Null;
-    let mut only_pending = node_view(dispatch, &tombstone, true);
-    only_pending["all"] = json!(json!({"channels":[]}).to_string());
+    let only_pending = pending_abort(&row);
     let retired = next(
         dispatch,
         reconcile(&conflict, &only_pending, false),

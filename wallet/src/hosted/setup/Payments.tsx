@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { AmountInput, Button, Notice } from "../../components/Primitives";
-import { isChangePending, type WalletOperation } from "../../domain/operations";
+import { isChangePending, operationNeedsAttention, type WalletOperation } from "../../domain/operations";
 import { fmt, parseAmount, sumProofs } from "../../lib/wallet";
 import { WalletChanged } from "../../lib/storage";
 import type { PaymentView } from "../channel";
 import { SignerError } from "../profile";
-import type { Account, PaymentReview, Settlement } from "../settlement";
+import { addCashPlan, MIN_ADD_BUDGET, type Account, type PaymentReview, type Settlement } from "../settlement";
 import type { ChannelSetup } from "./controller";
 import { problems } from "./guidance";
-import { exact, needsAccess, type Progress } from "./progress";
+import { exact, needsAccess, parsePrincipal, type Progress } from "./progress";
 
 function fiberProgress(p: PaymentView) {
   switch (p.status) {
@@ -37,6 +37,37 @@ function mintProgress(op?: WalletOperation) {
   return "Checking quote";
 }
 
+function AddCashAmount({ local, busy, disabled, review }: {
+  local: string; busy: boolean; disabled: boolean; review: (budget: bigint) => void;
+}) {
+  const [input, setInput] = useState("");
+  const balance = BigInt(local);
+  const budget = BigInt(parsePrincipal(input) ?? 0);
+  const plan = budget <= balance ? addCashPlan(budget) : null;
+  const minimum = `Adding 0.01 RUSD needs at least ${exact(MIN_ADD_BUDGET)} RUSD including routing.`;
+  const error = balance < MIN_ADD_BUDGET ? minimum : !input.trim() ? undefined :
+    !budget ? "Enter a positive amount with up to eight decimal places." :
+    budget > balance ? "Enter an amount within your channel balance." :
+    budget < MIN_ADD_BUDGET ? minimum : !plan ? "Enter a smaller amount." : undefined;
+  return <>
+    <AmountInput id="transfer-amount" unit="RUSD" label="Amount to spend" value={input} onChange={setInput}
+      hint="The routing fee comes out of this amount. Ecash comes in whole cents. Any remainder stays in your channel."
+      error={error} disabled={busy || balance < MIN_ADD_BUDGET} />
+    {balance >= MIN_ADD_BUDGET && <Button variant="ghost" disabled={busy} onClick={() => setInput(exact(balance))}>
+      Use full balance
+    </Button>}
+    <div aria-live="polite" aria-atomic="true">
+      {plan && <dl className="detail-list">
+        <div><dt>Routing fee (max)</dt><dd>{exact(plan.maxFee)} RUSD</dd></div>
+        <div><dt>Maximum debit</dt><dd>{exact(plan.maxDebit)} RUSD</dd></div>
+        <div><dt>Left in channel</dt><dd>At least {exact(balance - plan.maxDebit)} RUSD</dd></div>
+        <div className="detail-list__total"><dt>You receive</dt><dd><strong>{fmt(plan.amount)} RUSD</strong></dd></div>
+      </dl>}
+    </div>
+    <Button disabled={disabled || !plan} onClick={() => review(budget)}>Review transfer</Button>
+  </>;
+}
+
 function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] }) {
   const { profile } = view.config!;
   const cashout = op.kind === "cashout";
@@ -47,8 +78,9 @@ function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] })
     return <Notice tone="recoverable">{problems.SignerConflict}</Notice>;
   }
   const route = cashout ? fmt(op.hosted.settledFee ?? op.quote.feeReserve) : exact(op.hosted.routeFee);
+  const channelDebit = BigInt(op.amount) * 1_000_000n + BigInt(op.hosted.routeFee);
   const debit = cashout ? fmt(op.amount + (op.cashuFee ?? 0) + (op.hosted.settledFee ?? op.quote.feeReserve)) :
-    exact(BigInt(op.amount) * 1_000_000n + BigInt(op.hosted.routeFee));
+    exact(channelDebit);
   return (
     <dl className="detail-list">
       <div><dt>RUSD mint</dt><dd>{profile.mint}</dd></div>
@@ -61,6 +93,8 @@ function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] })
       {view.review && <div><dt>Opening fee paid</dt><dd>{exact(view.review.costs.wallet_fee)} CKB</dd></div>}
       <div className="detail-list__total"><dt>{cashout ? op.hosted.settledFee === undefined ? "Maximum ecash debit" :
         "Ecash debit" : "Channel debit"}</dt><dd>{debit} RUSD</dd></div>
+      {!cashout && !p.prepared && !p.finished && view.balances && BigInt(view.balances.local) >= channelDebit &&
+        <div><dt>Left in channel</dt><dd>{exact(BigInt(view.balances.local) - channelDebit)} RUSD</dd></div>}
     </dl>
   );
 }
@@ -72,15 +106,20 @@ export function Payments({ setup, view, account, ready, online }: {
   const [amount, setAmount] = useState("");
   const [review, setReview] = useState<PaymentReview>();
   const [, refresh] = useState(0);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | SignerError>("");
   const [watching, watch] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const p = view.payment;
   const active = p && !p.finished;
   const submitted = active && p.prepared;
+  const interruptedProbe = active && !submitted && !p.inbound && p.status === "Preparing";
+  const shortOnFees = interruptedProbe && view.balances && BigInt(view.balances.local) < BigInt(p.amount) * MIN_ADD_BUDGET;
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
   const unresolved = closing && submitted && !p.balanced;
-  const op = account.snapshot().operations.find(o => o.id === p?.id);
+  const { operations } = account.snapshot();
+  const op = operations.find(o => o.id === p?.id && "hosted" in o && o.hosted?.profile === view.point?.profile);
+  const otherPending = !active && !closing && operations.some(o =>
+    "hosted" in o && o.hosted && o.hosted.profile !== view.point?.profile && operationNeedsAttention(o));
   const completed = p?.finished && p.balanced;
   const busy = view.paying || !!view.busy;
   const disabled = busy || !online || needsAccess(view, Date.now());
@@ -88,8 +127,10 @@ export function Payments({ setup, view, account, ready, online }: {
   const mode = active ? p.inbound : inbound;
   const label = mode ? "Cash out" : "Add cash";
   const problem = view.point?.problem;
-  const warning = error || (active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable"
-    ? problems[problem.reason] : "");
+  const reason = error instanceof SignerError ? error.reason :
+    active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable" ? problem.reason : undefined;
+  const warning = typeof error === "string" && error || (reason === "InsufficientRUSD"
+    ? "Check your available ecash and both sides of the channel." : reason && problems[reason]);
   const idleTitle = mode === null ? "Your balances" : label;
   const reviewTitle = closing ? "Cancel review" : review ? "Review transfer" : label;
   const title = submitted ? "Check settlement" : active ? reviewTitle : closing ? "Last transfer" : idleTitle;
@@ -107,8 +148,7 @@ export function Payments({ setup, view, account, ready, online }: {
     } catch (e) {
       watch(false);
       setReview(undefined);
-      setError(e instanceof WalletChanged ? e.message : e instanceof SignerError ? e.reason === "InsufficientRUSD"
-        ? "Check your available ecash and both sides of the channel. Leave room for fees." : problems[e.reason]
+      setError(e instanceof WalletChanged ? e.message : e instanceof SignerError ? e
         : "The mint could not confirm this step. Check the amount and connection, then check the saved transfer.");
     }
   }
@@ -146,7 +186,7 @@ export function Payments({ setup, view, account, ready, online }: {
         <div><dt>Browser ecash</dt><dd>{fmt(sumProofs(account.snapshot().proofs))} RUSD</dd></div>
       </dl>}
       {active && <div className="review-receipt__amount">
-        <strong>{fmt(p.amount)}</strong><span>RUSD · {label}</span>
+        <strong>{fmt(p.amount)}</strong><span>RUSD · {!mode && review && !submitted ? "You receive" : label}</span>
       </div>}
       {review && !submitted && !closing && <Terms view={view} op={review.operation} />}
       {submitted && <>
@@ -169,17 +209,24 @@ export function Payments({ setup, view, account, ready, online }: {
       {op && "hosted" in op && op.hosted && (submitted || (completed && mode === null)) &&
         <details><summary>Transfer costs</summary><Terms view={view} op={op as PaymentReview["operation"]} /></details>}
       {!account.wallet && <p>Waiting for the RUSD mint. Saved channel requests can still be checked.</p>}
-      {warning && <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
+      {warning && !(shortOnFees && reason === "ScopeMismatch") &&
+        <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
       {view.paying && <Notice tone="processing">Checking the saved terms and current status. Keep this tab open.</Notice>}
-      {(!closing || active) && <div className="channel-actions">
+      {otherPending ? <Notice tone="recoverable" title="A transfer on another channel needs attention">
+        Open Activity and select that transfer to finish it before starting another.
+      </Notice> : (!closing || active) && <div className="channel-actions">
         {submitted ? !unresolved && <Button disabled={disabled} onClick={() => void resume()}>Check transfer</Button> : active ? <>
           {closing || op?.state === "failed" ? <p>No payment was sent. Finish cancelling this review.</p>
+            : interruptedProbe ? !busy && <Notice tone="recoverable" title="No payment was sent">
+              {shortOnFees ? "The amount plus routing exceeded your balance. Cancel this review and try again with fees included."
+                : "The routing fee check was interrupted. Cancel this review to try again."}
+            </Notice>
             : expired ? <p>This payment approval expired. No new payment can be sent.</p> : review ? <>
             <p>Confirming allows this browser to sign the channel updates for this amount and fee only.</p>
             <Button disabled={disabled || !account.wallet} onClick={() => void run(s => s.confirm(account, review))}>
               {mode ? "Confirm cash out" : "Confirm add cash"}
             </Button>
-          </> : <Button disabled={disabled || !account.wallet || (p.status === "Preparing" && !p.inbound)}
+          </> : <Button disabled={disabled || !account.wallet}
             onClick={() => void run(s => s.review(account))}>Resume review</Button>}
           <Button variant="secondary" disabled={disabled || (op?.kind === "cashout" && !account.wallet)}
             onClick={() => void run(s => s.discard(account))}>
@@ -191,10 +238,15 @@ export function Payments({ setup, view, account, ready, online }: {
             Cash out to channel
           </Button>
         </> : <>
-          <AmountInput id="transfer-amount" unit="RUSD" label="Transfer amount" value={amount} onChange={setAmount}
-            hint="Use up to two decimal places." disabled={busy} />
-          <Button disabled={disabled || !account.wallet || !ready || !units}
-            onClick={() => void run(s => s.review(account, { inbound: mode, amount: units! }))}>Review transfer</Button>
+          {mode ? <>
+            <AmountInput id="transfer-amount" unit="RUSD" label="Transfer amount" value={amount} onChange={setAmount}
+              hint="Use up to two decimal places." disabled={busy} />
+            <Button disabled={disabled || !account.wallet || !ready || !units}
+              onClick={() => void run(s => s.review(account, { inbound: true, amount: units! }))}>Review transfer</Button>
+          </> : view.balances ? <AddCashAmount local={view.balances.local} busy={busy}
+            disabled={disabled || !account.wallet || !ready}
+            review={budget => void run(s => s.review(account, { inbound: false, budget }))} />
+            : <p>Check the channel balance before adding cash.</p>}
           <Button variant="secondary" disabled={busy} onClick={() => { choose(null); setError(""); }}>Cancel</Button>
         </>}
       </div>}

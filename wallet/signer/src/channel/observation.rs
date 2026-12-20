@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Node {
     all: String,
     pending: String,
+    unsubmitted: Option<Unsubmitted>,
+    stopped: Option<Stopped>,
     signing: Option<String>,
     tower: Option<String>,
     online: Option<bool>,
@@ -21,10 +23,29 @@ pub(crate) struct Node {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Unsubmitted {
+    operation: String,
+    channel_id: Hash256,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Stopped {
+    operation: String,
+    binding: Binding,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Protection {
     binding: Binding,
     operation: String,
     protected_until: u64,
+}
+
+enum AbortCheck {
+    BeforeFunding,
+    AfterDispatch(Hash256),
 }
 
 impl Node {
@@ -54,7 +75,9 @@ impl Node {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (mut all, mut pending) = inventory::current(state, &self.all, &self.pending)?;
         let row = all.remove(&id).ok_or(PENDING)?;
-        if !inventory::matches_binding(state, journal.bound(state)?, &row)
+        if self.stopped.is_some()
+            || self.unsubmitted.is_some()
+            || !inventory::matches_binding(state, journal.bound(state)?, &row)
             || row.state.is_pending() != pending.contains_key(&id)
             || pending
                 .remove(&id)
@@ -106,9 +129,43 @@ impl Node {
         Ok((row, status))
     }
 
-    fn aborted(&self, journal: &Journal, state: &State, exit: Option<Hash256>) -> Result<bool> {
-        let id = hex::encode(journal.binding()?.channel_id.0);
+    fn aborted(&self, journal: &Journal, state: &State, check: AbortCheck) -> Result<bool> {
+        let channel_id = journal.binding()?.channel_id;
+        let id = hex::encode(channel_id.0);
         let (all, pending) = inventory::current(state, &self.all, &self.pending)?;
+        if let Some(record) = &self.unsubmitted {
+            if !matches!(check, AbortCheck::BeforeFunding)
+                || record.operation != journal.point.operation
+                || record.channel_id != channel_id
+                || all.contains_key(&id)
+            {
+                return Err(CONFLICT);
+            }
+        }
+        if let Some(stopped) = &self.stopped {
+            if self.unsubmitted.is_some()
+                || self.signing.is_some()
+                || self.tower.is_some()
+                || self.online.is_some()
+                || self.protection.is_some()
+                || stopped.operation != journal.point.operation
+                || stopped.binding != journal.binding()?
+                || !journal.bound(state)?.local_signed()
+                || all.contains_key(&id)
+            {
+                return Err(CONFLICT);
+            }
+        } else if matches!(check, AbortCheck::BeforeFunding) {
+            let bound = journal.bound(state)?;
+            // The first local response can be durable before it reaches the
+            // gateway. Require its watch-only ledger and a removed actor.
+            if journal.point.stage != ProposalVerified
+                || bound.remote_started()
+                || (bound.unresolved() && self.unsubmitted.is_none())
+            {
+                return Ok(false);
+            }
+        }
         let Some(row) = pending.get(&id) else {
             return Ok(false);
         };
@@ -117,16 +174,25 @@ impl Node {
             || row
                 .latest_commitment_transaction_hash
                 .as_ref()
-                .is_some_and(|h| Some(h.0) != exit.map(|e| e.0))
+                .is_some_and(|h| !matches!(check, AbortCheck::AfterDispatch(exit) if exit.0 == h.0))
             || !clear(row)
         {
             return Ok(false);
         }
         if all.contains_key(&id) {
-            return self.row(journal, state).map(|_| true);
+            let actor = self.row(journal, state)?;
+            return Ok(matches!(check, AbortCheck::AfterDispatch(_)) || self.idle(actor.channel_id));
         }
-        // After actor cleanup RC2 emits a pending-only tombstone without an
-        // outpoint or asset. It can corroborate an independent spend, never prove one.
+        // RC2 deletes the failed actor, so there is no signing status to query.
+        // Never mix evidence from a live actor with a pending-only record.
+        if matches!(check, AbortCheck::BeforeFunding)
+            && (self.signing.is_some()
+                || self.tower.is_some()
+                || self.online.is_some()
+                || self.protection.is_some())
+        {
+            return Ok(false);
+        }
         Ok(pending.len() == 1 && all.is_empty() && journal.tombstone(state, row))
     }
 }
@@ -149,6 +215,8 @@ impl Journal {
             && row.channel_outpoint.is_none()
             && row.funding_udt_type_script.is_none()
             && !row.enabled
+            && row.tlc_expiry_delta == 0
+            && row.tlc_fee_proportional_millionths == 0
             && row.local_balance.to_string() == self.terms.amount
             && row.latest_commitment_transaction_hash.is_none()
             && row.remote_balance == 0
@@ -322,6 +390,18 @@ fn point(hash: Hash256, index: usize) -> Result<OutPoint> {
 }
 
 impl Journal {
+    fn conflicting_input(&self, spender: &Mined) -> Result<&OutPoint> {
+        spender.check()?;
+        if spender.hash == self.binding()?.funding_tx_hash {
+            return Err(CONFLICT);
+        }
+        self.inputs
+            .iter()
+            .map(|cell| &cell.out_point)
+            .find(|point| spender.consumes(point))
+            .ok_or(INVALID)
+    }
+
     pub(super) async fn exit(&self, session: &HostedSession<Transaction>) -> Result<Hash256> {
         self.commitment(session, false).await
     }
@@ -456,23 +536,49 @@ impl Journal {
         let stage = self.point.stage;
         let binding = self.binding()?;
         let depth = self.policy.confirmations;
+        let live = chain.inputs_live(&self.inputs);
+        if stage < FundingDispatchRecorded || (self.funding_held && live) {
+            if let Some(node) = node {
+                let conflict = match &chain.observation {
+                    Observation::Conflict { spender } if spender.confirmations >= depth => {
+                        Some((spender, self.conflicting_input(spender)?))
+                    }
+                    _ => None,
+                };
+                if (live || conflict.is_some())
+                    && node.aborted(self, state, AbortCheck::BeforeFunding)?
+                {
+                    let mut evidence =
+                        json!({"rejection":"FUNDING_ABORTED","channel":binding.channel_id});
+                    if let Some((spender, input)) = conflict {
+                        evidence["input"] = json!(input);
+                        evidence["conflict"] = spender.anchor();
+                    }
+                    if let Some(record) = &node.unsubmitted {
+                        evidence["watch_only"] = json!(record.operation);
+                    }
+                    if let Some(stopped) = &node.stopped {
+                        evidence["stopped"] = json!(stopped);
+                    }
+                    // An unused wallet return must never revive a stopped proposal.
+                    self.continuation = None;
+                    self.evidence = Some(evidence);
+                    let failure = if self.funding_held {
+                        Failure::FundingAborted
+                    } else {
+                        Failure::OpeningRejected
+                    };
+                    self.point.advance(stage, Some(Problem::Failed(failure)))?;
+                    return Ok(Value::Null);
+                }
+            }
+        }
         if stage < FundingDispatchRecorded {
-            // A pre-dispatch refusal must be definitive. Do not retire a signer
-            // with a review, signature or wallet continuation already outstanding.
-            if !chain.inputs_live(&self.inputs) {
+            if !live {
                 self.point.problem(Reason::ChainConflict)?;
             } else if let Some(node) = node {
                 let row = node.row(self, state)?;
-                if stage == ProposalVerified
-                    && !self.bound(state)?.unresolved()
-                    && node.idle(binding.channel_id)
-                    && node.aborted(self, state, None)?
-                {
-                    self.evidence =
-                        Some(json!({"rejection":"FUNDING_ABORTED","channel":row.channel_id}));
-                    self.point
-                        .advance(stage, Some(Problem::Failed(Failure::OpeningRejected)))?;
-                } else if matches!(
+                if matches!(
                     row.state,
                     ChannelState::Closed(_) | ChannelState::ShuttingDown(_)
                 ) {
@@ -505,6 +611,11 @@ impl Journal {
                     if !node.protected(self, now) {
                         return Err("Protection unavailable");
                     }
+                    // The vault commits this transition before returning the bytes.
+                    if self.funding_held {
+                        self.funding_held = false;
+                        self.point.bump()?;
+                    }
                     return Ok(
                         json!({"channel_id":binding.channel_id,"signed_funding_tx":self.signed}),
                     );
@@ -523,22 +634,15 @@ impl Journal {
                 }
             }
             Observation::Conflict { spender } => {
-                spender.check()?;
-                let input = self
-                    .inputs
-                    .iter()
-                    .find(|cell| spender.consumes(&cell.out_point))
-                    .ok_or(INVALID)?;
-                if spender.hash == binding.funding_tx_hash {
-                    return Err(CONFLICT);
-                }
+                let input = self.conflicting_input(&spender)?;
                 let exit = self.exit(session).await?;
                 if stage <= FundingSubmitted
                     && spender.confirmations >= depth
-                    && node.is_some_and(|n| n.aborted(self, state, Some(exit)) == Ok(true))
+                    && node.is_some_and(|n| {
+                        n.aborted(self, state, AbortCheck::AfterDispatch(exit)) == Ok(true)
+                    })
                 {
-                    self.evidence =
-                        Some(json!({"conflict":spender.anchor(),"input":input.out_point}));
+                    self.evidence = Some(json!({"conflict":spender.anchor(),"input":input}));
                     self.point
                         .advance(stage, Some(Problem::Failed(Failure::FundingAborted)))?;
                 } else {

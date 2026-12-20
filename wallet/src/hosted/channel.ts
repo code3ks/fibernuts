@@ -1,6 +1,6 @@
 import { ChainReader, script, type Cell, type FundingTransaction, type Script } from "./chain";
 import { check, SignerError, type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity } from "./profile";
-import type { Transport } from "./transport";
+import type { OpeningStatus, Transport } from "./transport";
 import type { Vault } from "./vault";
 
 type Stage = "Unregistered" | "CredentialIssued" | "SignerRestored" | "FundingReview" | "ProposalVerified"
@@ -108,6 +108,11 @@ export type ProtectionMonitor = (point: Checkpoint, signal: AbortSignal) => Prom
   operation: string; binding: Binding; protected_until: number;
 } | null>;
 
+interface NodeStatus extends OpeningStatus {
+  online?: boolean;
+  protection?: Awaited<ReturnType<ProtectionMonitor>>;
+}
+
 interface Owner {
   profile: HostedProfile;
   approval: Approval;
@@ -123,9 +128,9 @@ interface Owner {
 function reason(error: SignerError): Reason {
   switch (error.reason) {
     case "AuthExpired": case "ReapprovalRequired": return "AuthExpired";
-    case "InsufficientRUSD": case "InsufficientCapacity": return "ScopeMismatch";
+    case "InsufficientRUSD": case "InsufficientCapacity": case "InsufficientRecovery": case "RouteCapacity": return "ScopeMismatch";
     case "Unavailable": case "RecoveryRequired": return "UnknownOutcome";
-    case "Busy": case "SignedOut": return "SignerUnavailable";
+    case "ChallengeExpired": case "SlowDown": case "Busy": case "SignedOut": return "SignerUnavailable";
     default: return error.reason;
   }
 }
@@ -255,17 +260,27 @@ export class HostedChannel {
     });
   }
 
-  async #node(signal: AbortSignal, monitor?: ProtectionMonitor) {
+  async #node(signal: AbortSignal, monitor?: ProtectionMonitor, observing = false): Promise<NodeStatus> {
     const { rpc } = this.#owner;
     const point = this.checkpoint!;
     check(point?.binding, "SignerConflict");
     const { channel_id } = point.binding;
-    const all = await rpc.send("list_channels", { include_closed: true }, signal);
-    const pending = await rpc.send("list_channels", { only_pending: true }, signal);
+    const beforeWatch = observing && point.stage === "ProposalVerified";
+    const opening = point.stage === "ProposalVerified" || point.stage === "AwaitingWalletSignature" ||
+      point.stage === "FundingDispatchRecorded"
+      ? await rpc.openingStatus(point.operation, channel_id, !beforeWatch, signal) : undefined;
+    const all = opening?.all ?? await rpc.send("list_channels", { include_closed: true }, signal);
+    const pending = opening?.pending ?? await rpc.send("list_channels", { only_pending: true }, signal);
     const row = JSON.parse(all)?.channels?.find((c: { channel_id: string }) => c.channel_id === channel_id);
-    if (!row || (row.state?.state_name === "Closed" && point.stage !== "ProposalVerified")) return { all, pending };
-    const signing = await rpc.send("get_channel_signing_status", { channel_id }, signal);
-    const tower = await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
+    if (observing && opening && !row && !opening.unsubmitted && JSON.parse(pending).channels.some(
+      (c: { channel_id: string; state?: { state_flags?: string } }) =>
+        c.channel_id === channel_id && c.state?.state_flags === "FUNDING_ABORTED")) {
+      return await rpc.confirmUnfunded(point.operation, point.binding, signal) ?? opening;
+    }
+    if (opening && point.stage !== "FundingDispatchRecorded") return opening;
+    if (!row || row.state?.state_name === "Closed") return { all, pending };
+    const signing = opening?.signing ?? await rpc.send("get_channel_signing_status", { channel_id }, signal);
+    const tower = opening?.tower ?? await rpc.send("get_watchtower_signing_status", { channel_id }, signal);
     const online = row.state?.state_name === "ChannelReady" &&
       await rpc.send("channel_online", { channel_id }, signal) === "true";
     const protection = monitor ? await monitor(point, signal) : null;
@@ -418,7 +433,7 @@ export class HostedChannel {
     if (identity.expires && !identity.registering) {
       try {
         await this.#owner.rpc.recover(signal);
-        node = await this.#node(signal, monitor);
+        node = await this.#node(signal, monitor, true);
       } catch (error) { failure = error; }
     }
     signal.throwIfAborted();
@@ -428,13 +443,21 @@ export class HostedChannel {
     if (failure instanceof SignerError && ["ReapprovalRequired", "AuthExpired"].includes(failure.reason)) throw failure;
     const request = dispatch && node && result && "signed_funding_tx" in result ? result : null;
     const canSubmit = !dispatch && !!result && "can_submit" in result && result.can_submit === true;
-    return { request, canSubmit, node, live: chain.observation.type === "confirmed" && !!chain.observation.live };
+    const nodeError = failure instanceof SignerError ? failure : undefined;
+    return { request, canSubmit, node, nodeError, live: chain.observation.type === "confirmed" && !!chain.observation.live };
   }
 
   observe(expected: Checkpoint, monitor?: ProtectionMonitor) {
     return this.#run(expected, async signal => {
-      const { canSubmit } = await this.#observe(signal, false, monitor);
-      return { checkpoint: this.checkpoint!, canSubmit };
+      const { canSubmit, node, nodeError, live } = await this.#observe(signal, false, monitor);
+      const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
+        ? JSON.parse(node.signing)?.status : undefined;
+      const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
+      const opening = node && (expected.stage === "ProposalVerified" || expected.stage === "AwaitingWalletSignature")
+        ? JSON.parse(node.all).channels.find((row: { channel_id: string }) => row.channel_id === expected.binding?.channel_id)
+        : undefined;
+      return { checkpoint: this.checkpoint!, canSubmit, needsCloseSignature, nodeObserved: !!node, nodeError,
+        openedAt: opening ? Number(opening.created_at) : undefined, stopped: !!node?.stopped };
     }, true);
   }
 

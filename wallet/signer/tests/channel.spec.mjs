@@ -5,6 +5,7 @@ import { expect, test } from "@playwright/test";
 import { withProvider } from "./provider.mjs";
 import { seed, syntheticChannel } from "./synthetic.mjs";
 import { simulatedJoyId } from "./joyid.mjs";
+import { simulatedExtension } from "./native-wallet.mjs";
 import { exerciseSetup } from "./setup.mjs";
 
 const schema = new URL("../../../docs/hosted-channel-checkpoint.schema.json", import.meta.url);
@@ -58,6 +59,21 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
   await withProvider(baseURL, async ({ page, restore, restart, approval, control }) => {
     let opens = 0, signatures = 0, submissions = 0, closes = 0, closingPolls = 0;
     let row, online = false, submitted, opening;
+    const aborted = [];
+    let watches = 0, lane = 0;
+    const delayed = new Set();
+    const nearDeadline = () => {
+      const created = "0x" + (Date.now() - 295_000).toString(16);
+      for (const { row } of vectors) row.created_at = created;
+      complete.created_at = created;
+    };
+    const abortOpening = () => {
+      aborted.push({ ...row, state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" },
+        latest_commitment_transaction_hash: null, remote_balance: "0x0",
+        tlc_expiry_delta: "0x0", tlc_fee_proportional_millionths: "0x0",
+        channel_outpoint: null, funding_udt_type_script: null, enabled: false, failure_detail: "Funding aborted" });
+      row = undefined;
+    };
     const idle = { channel_id, status: { type: "NoSignatureRequired" } };
     control.status = () => ({ tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
       channels: [{ channel_id, funding_udt_type_script: complete.funding_udt_type_script, online }] }] });
@@ -65,11 +81,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       if (payments?.started && payments.handles(method)) return payments.rpc(method, args, row, idle);
       switch (method) {
         case "list_channels":
-          return { channels: !row || (args.only_pending && submissions) ? [] : [row] };
+          if (lane === 2 && delayed.has(lane)) {
+            if (args.only_pending) delayed.delete(lane);
+            return { channels: [...(args.only_pending ? aborted : []), vectors[1].row] };
+          }
+          return { channels: args.only_pending ? [...aborted, ...(row && !submissions ? [row] : [])] : row ? [row] : [] };
         case "open_channel_with_external_funding":
           opens++;
+          lane = 0;
           if (enrollDevice) {
-            opening = args.external_channel_signer;
+            opening = { material: args.external_channel_signer, total: Number(BigInt(args.funding_amount)) };
             if (payments) payments.opening = opening;
             ({ vectors, complete, proposal, inputs } = await syntheticChannel(wallet, opening));
             idle.channel_id = channel_id = complete.channel_id;
@@ -77,20 +98,23 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           row = vectors[0].row;
           return proposal;
         case "create_watch_channel":
+          watches++;
           if ("local_settlement_key" in args) throw new Error("Unexpected secret");
           return null;
         case "get_channel_signing_status":
           if (closes) closingPolls++;
-          return vectors[signatures]?.status ?? idle;
+          if (delayed.delete(lane)) return idle;
+          return vectors[lane]?.status ?? idle;
         case "get_watchtower_signing_status": return idle;
         case "submit_channel_signature":
           if (enrollDevice) {
             const checked = await syntheticChannel(wallet, opening, {
-              index: signatures, status: vectors[signatures].status, response: args,
+              index: lane, status: vectors[lane].status, response: args,
             });
             if (checked !== true) throw new Error("Unverified signature");
-          } else if (args.partial_signature !== vectors[signatures]?.partial) throw new Error("Wrong signature");
-          row = vectors[++signatures]?.row ?? complete;
+          } else if (args.partial_signature !== vectors[lane]?.partial) throw new Error("Wrong signature");
+          signatures++;
+          row = vectors[++lane]?.row ?? complete;
           return { type: "Applied" };
         case "submit_signed_funding_tx":
           submissions++;
@@ -116,6 +140,8 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       await page.evaluate(tx => { window.spent = true; window.payout = tx; }, { ...tx, hash });
     };
     await run({ page, approval, install: lose => installChain(page, lose), restore, restart, observeClose,
+      abortOpening, nearDeadline, watchCount: () => watches,
+      delayCommitments: () => { for (const turn of [0, 1, 2]) delayed.add(turn); },
       counts: () => ({ opens, signatures, submissions, closes, closingPolls }), goOnline: () => { online = true; },
       submitted: () => submitted });
   }, null, setup);
@@ -126,6 +152,9 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
     return page.evaluate(async ({ inputs, proposal, lose, wallet, fundingHash }) => {
       const { PUDGE, sha256 } = await import("/src/hosted/profile.ts");
       const send = window.fetch.bind(window);
+      const recovery = { out_point: { tx_hash: "0x" + "a7".repeat(32), index: "0x0" }, data: "0x",
+        output: { type: null, lock: inputs[0].output.lock, capacity: "0x" + (200n * 100_000_000n).toString(16) } };
+      const walletCells = [...inputs.slice(0, 2), recovery];
       window.point = () => window.client?.channel.checkpoint;
       window.digest = sha256;
       window.fault = fn => Promise.resolve().then(fn).then(() => "released", e => e.reason);
@@ -134,7 +163,12 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       signed.witnesses[0] = "0xaabb";
       window.fetch = async (url, init) => {
         if (url === "https://chain.invalid") {
+          if (window.chainUnavailable) throw new Error("Synthetic chain outage");
           const { id, method, params } = JSON.parse(init.body);
+          if (method === "get_cells" && window.changeDuringEstimate) {
+            window.changeDuringEstimate = false;
+            window.replaceWallet("accountsChanged");
+          }
           const hash = point()?.binding?.funding_tx_hash ?? fundingHash;
           const block = "0x" + "77".repeat(32);
           let result;
@@ -150,7 +184,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
               { status: "live", cell: { output: { type: wallet.types[i] } } };
           }
           else if (method === "get_cells") result = {
-            objects: inputs.slice(0, window.lowCapacity ? 1 : 2).map(cell =>
+            objects: walletCells.slice(0, window.lowCapacity ? 1 : window.lowRecovery ? 2 : 3).map(cell =>
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
@@ -167,7 +201,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
               ? { output: signed.outputs[0], data: signed.outputs_data[0] }
-              : inputs.find(i => i.out_point.tx_hash === params[0].tx_hash);
+              : [...inputs, recovery].find(i => i.out_point.tx_hash === params[0].tx_hash);
             const output = window.altered ? { ...cell.output, capacity: "0x1" } : cell.output;
             result = { status: "live", cell: { output, data: { content: cell.data } } };
           } else throw new Error("Unexpected chain query");
@@ -175,9 +209,34 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
         }
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
-        const response = await send(url, init);
         const { method, params } = JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+        if (method === "send_payment" && params.request?.dry_run && window.stopBeforeProbe) {
+          window.stopBeforeProbe = false;
+          throw new Error("Synthetic fee check interruption");
+        }
+        if (method === "submit_channel_signature" && window.stopBeforeSignature) {
+          window.stopBeforeSignature = false;
+          throw new Error("Synthetic disconnect before dispatch");
+        }
+        const response = await send(url, init);
+        if (method === "open_channel_with_external_funding" && response.ok && window.proposalOutages > 0) {
+          window.proposalOutages--;
+          return Response.json({}, { status: 503 });
+        }
+        if (method === "get_opening_status" && !params.signing && response.ok && window.statusOutages > 0) {
+          window.statusOutages--;
+          return Response.json({}, { status: 503 });
+        }
+        if (method === "create_watch_channel" && response.ok && window.watchOutages > 0) {
+          window.watchOutages--;
+          return Response.json({}, { status: 503 });
+        }
+        if (method === "get_opening_status" && params.signing && window.loseStatusAfter > 0 &&
+            --window.loseStatusAfter === 0 && response.ok) {
+          throw new Error("Synthetic interruption after local signature");
+        }
         if (method === window.losePayment && !params.request?.dry_run && response.ok) {
+          if (window.skipBeforeLoss > 0) { window.skipBeforeLoss--; return response; }
           window.losePayment = null;
           throw new Error("Synthetic response loss");
         }
@@ -199,8 +258,32 @@ for (const method of ["popup", "redirect"]) {
   });
 }
 
+for (const provider of ["rei", "utxoGlobal"]) {
+  test("CCC wallet selector binds " + provider + " through a lost funding reply", async ({ baseURL }) => {
+    test.setTimeout(90_000);
+    await exerciseSetup(baseURL, await simulatedExtension(provider), withChannel, "extension");
+  });
+}
+
 test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
+});
+
+test("Review recovers aborts before approval and with a locally held signature", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedExtension("rei"), withChannel, "aborted");
+});
+
+test("JoyID Continue recovers an interrupted commitment and never resends an accepted signature", async ({ baseURL }) => {
+  test.setTimeout(90_000);
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "interrupted");
+});
+
+test("the peer deadline rechecks the saved proposal without prompting or opening another channel", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "deadline");
+});
+
+test("a late JoyID redirect is consumed once without offering funding for a stopped peer", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "late");
 });
 
 test("one opening and one funding survive lost replies, provider restart and browser interruption", async ({ baseURL }) => {

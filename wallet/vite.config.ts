@@ -5,7 +5,13 @@ import react from "@vitejs/plugin-react";
 const MINT = process.env.FIBERNUTS_MINT ?? "http://127.0.0.1:8085";
 
 export default defineConfig(({ mode }) => ({
-  plugins: [react()],
+  plugins: [react(), mode === "public" && {
+    name: "hosted-wallet",
+    transformIndexHtml: {
+      order: "pre",
+      handler: html => html.replace('src="/src/main.tsx"', 'src="/src/hosted/setup/main.tsx"'),
+    },
+  }],
   build: mode === "hosted" ? {
     outDir: "signer/target/hosted",
     rolldownOptions: { input: "hosted.html" },

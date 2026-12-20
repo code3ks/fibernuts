@@ -55,7 +55,7 @@ pub(super) async fn roundtrip(
         json!({"node":node_view(private,row,false),
         "chain":{"genesis":PUDGE,"observation":observation},"median":TIME-100})
     };
-    let mut test = v2::payment::vectors(material(), None, TIME);
+    let mut test = v2::payment::vectors(material(), None, TIME, 1_000_000);
     for inbound in [false, true] {
         let quote = |test: &Value| {
             json!({"mint":"https://mint.fibernuts.xyz","unit":"rusd","amount":1,
@@ -89,6 +89,7 @@ pub(super) async fn roundtrip(
                 material(),
                 serde_json::from_value(params["payment_hash"].clone()).unwrap(),
                 TIME,
+                1_000_000,
             );
         } else {
             assert_eq!(params["dry_run"], true);

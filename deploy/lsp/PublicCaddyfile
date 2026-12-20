@@ -1,0 +1,48 @@
+lsp.fibernuts.xyz {
+	@info {
+		method GET
+		path /healthz /v1/info /signer/*
+		expression {http.request.uri.query} == ""
+	}
+	@signup {
+		method OPTIONS POST
+		path /v1/challenge /v1/sign-in
+		expression {http.request.uri.query} == ""
+	}
+	@tenant {
+		method OPTIONS POST
+		path /v1/tenant
+		expression {http.request.uri.query} == ""
+	}
+	handle @info {
+		reverse_proxy pudge-gateway:8094 {
+			header_up -Authorization
+			header_up -Cookie
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle @signup {
+		request_body {
+			max_size 16KB
+		}
+		reverse_proxy pudge-gateway:8094 {
+			header_up -Authorization
+			header_up -Cookie
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle @tenant {
+		request_body {
+			max_size 263KB
+		}
+		reverse_proxy pudge-gateway:8094 {
+			header_up -Cookie
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 26s
+			}
+		}
+	}
+	respond 404
+}

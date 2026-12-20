@@ -139,6 +139,9 @@ pub(super) struct Journal {
     inputs: Vec<Input>,
     continuation: Option<String>,
     signed: Option<FundingTx>,
+    // Older signed journals cannot prove whether funding bytes left the vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    funding_held: bool,
     close: Option<Value>,
     close_ack: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,7 +211,8 @@ impl Journal {
     }
 
     pub(super) fn acknowledged(&self, channel: Hash256) -> bool {
-        self.point.stage >= AwaitingWalletSignature
+        (self.point.stage >= AwaitingWalletSignature
+            || self.point.problem == Some(Problem::Failed(Failure::OpeningRejected)))
             && self.point.binding.is_some_and(|b| b.channel_id == channel)
     }
 
@@ -254,7 +258,8 @@ impl Journal {
             || (p.stage >= ProposalVerified) != p.binding.is_some()
             || p.binding.is_some() != self.proposal.is_some()
             || (p.stage >= FundingDispatchRecorded) != self.signed.is_some()
-            || (p.stage == AwaitingWalletSignature) != self.continuation.is_some()
+            || (p.stage == AwaitingWalletSignature && !p.terminal()) != self.continuation.is_some()
+            || (self.funding_held && p.stage != FundingDispatchRecorded)
             || (p.stage >= FundingReview) != self.request.is_some()
             || (p.stage < FundingReview && self.attempted)
             || (p.stage >= ProposalVerified && !self.attempted)
@@ -280,18 +285,32 @@ impl Journal {
         match p.problem {
             Some(Problem::Failed(Failure::UserDeclined))
                 if p.stage == FundingReview && !self.attempted => {}
-            Some(Problem::Failed(Failure::OpeningRejected))
-                if p.stage == ProposalVerified
-                    && !self.bound(state)?.unresolved()
-                    && self
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|e| e["rejection"] == "FUNDING_ABORTED") => {}
             Some(Problem::Failed(Failure::FundingAborted))
                 if matches!(p.stage, FundingDispatchRecorded | FundingSubmitted)
                     && self.evidence.as_ref().is_some_and(|e| {
                         e.get("conflict").is_some() && e.get("input").is_some()
                     }) => {}
+            Some(Problem::Failed(reason))
+                if (reason == Failure::OpeningRejected
+                    && matches!(p.stage, ProposalVerified | AwaitingWalletSignature))
+                    || (reason == Failure::FundingAborted && self.funding_held) =>
+            {
+                let bound = self.bound(state)?;
+                let evidence = self.evidence.as_ref().ok_or(CONFLICT)?;
+                let binding = self.binding()?;
+                let sealed =
+                    evidence["stopped"] == json!({"operation": p.operation, "binding": binding});
+                if evidence["rejection"] != "FUNDING_ABORTED"
+                    || evidence["channel"] != json!(binding.channel_id)
+                    || (sealed && !bound.local_signed())
+                    || (!sealed
+                        && (p.stage != ProposalVerified
+                            || bound.remote_started()
+                            || (bound.unresolved() && evidence["watch_only"] != p.operation)))
+                {
+                    return Err(CONFLICT);
+                }
+            }
             Some(Problem::Failed(_)) => return Err(CONFLICT),
             _ => {}
         }
@@ -498,6 +517,7 @@ pub(super) async fn apply(
             inputs: Vec::new(),
             continuation: None,
             signed: None,
+            funding_held: false,
             close: None,
             close_ack: false,
             approved_close: None,
@@ -664,6 +684,7 @@ pub(super) async fn apply(
             let tx = decode_rpc(&signed)?;
             record.check_signed(&tx)?;
             record.signed = Some(tx);
+            record.funding_held = true;
             record.continuation = None;
             record.point.advance(FundingDispatchRecorded, None)?;
             Value::Null
@@ -751,6 +772,9 @@ pub(super) async fn apply(
         }
         _ => return Err(CONFLICT),
     };
+    if record.point.stage > FundingDispatchRecorded {
+        record.funding_held = false;
+    }
     record.validate(state, session, true)?;
     let reply = json!({"point":record.point,"value":value});
     state.channel = Some(record);

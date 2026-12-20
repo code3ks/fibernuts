@@ -12,11 +12,11 @@ import App, { type HostedUI } from "./App";
 import { WalletErrorBoundary } from "./components/WalletErrorBoundary";
 import "./styles.css";
 
-export function mountWallet(hosted?: HostedUI) {
+export function mountWallet(hosted?: HostedUI, Provider: React.ComponentType<React.PropsWithChildren> = React.Fragment) {
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <WalletErrorBoundary>
-        <App hosted={hosted} />
+        <Provider><App hosted={hosted} /></Provider>
       </WalletErrorBoundary>
     </React.StrictMode>,
   );

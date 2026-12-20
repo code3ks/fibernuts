@@ -1,12 +1,22 @@
 import { check, type Approval, type HostedProfile, randomId, sha256, SignerError, utf8 } from "./profile";
 import type { Vault } from "./vault";
+import type { Binding } from "./channel";
 
-type Method = "register" | "head" | "list_channels" | "get_channel_signing_status"
+type Method = "register" | "head" | "list_channels" | "get_opening_status" | "confirm_unfunded_opening" | "get_channel_signing_status"
   | "send_payment" | "get_payment" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
   | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
 const MAX_RESPONSE = 256 * 1024;
+
+export interface OpeningStatus {
+  all: string;
+  pending: string;
+  signing?: string;
+  tower?: string;
+  unsubmitted?: { operation: string; channel_id: string };
+  stopped?: { operation: string; binding: Binding };
+}
 
 function base64url(data: Uint8Array) {
   return btoa(Array.from(data, c => String.fromCharCode(c)).join(""))
@@ -28,10 +38,12 @@ export async function readJson(response: Response): Promise<unknown> {
       if (done) break;
       size += value.length;
       check(size <= MAX_RESPONSE, "UnknownData");
-      raw += decoder.decode(value, { stream: true });
+      try { raw += decoder.decode(value, { stream: true }); }
+      catch { throw new SignerError("UnknownData"); }
     }
-    raw += decoder.decode();
-    const body = JSON.parse(raw);
+    let body;
+    try { body = JSON.parse(raw + decoder.decode()); }
+    catch { throw new SignerError("UnknownData"); }
     check(JSON.stringify(body) === raw, "UnknownData");
     return body;
   } finally {
@@ -52,6 +64,56 @@ export class Transport {
     const match = await this.send("head", { pending }, signal);
     check(match === "before" || match === "after", "SignerConflict");
     await this.vault.step({ type: "inspect" }, { head: match === "after" ? pending : head, pending: null });
+  }
+
+  async openingStatus(operation: string, channel_id: string, signing: boolean, signal: AbortSignal): Promise<OpeningStatus> {
+    const deadline = Date.now() + 15_000;
+    const online = () => !signal.aborted && globalThis.navigator?.onLine !== false && Date.now() < deadline;
+    let raw: string;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // Even a read moves the device cursor. Resolve each lost reply
+        // before asking for a fresh snapshot of the same opening.
+        if (attempt) {
+          await this.recover(signal);
+          check(online(), "Unavailable");
+        }
+        raw = await this.send("get_opening_status", { operation, channel_id, signing }, signal);
+        break;
+      } catch (error) {
+        if (attempt >= 2 || !(error instanceof SignerError) || error.reason !== "Unavailable" || !online()) throw error;
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 750));
+        if (!online()) throw error;
+      }
+    }
+    const data = JSON.parse(raw);
+    const { all, pending, signing: request, tower, unsubmitted } = data ?? {};
+    check(Array.isArray(all?.channels) && Array.isArray(pending?.channels), "UnknownData");
+    const result = { all: JSON.stringify(all), pending: JSON.stringify(pending) };
+    if (request || tower) {
+      check(request?.channel_id === channel_id && tower?.channel_id === channel_id &&
+        Object.keys(data).length === 4, "UnknownData");
+      return { ...result, signing: JSON.stringify(request), tower: JSON.stringify(tower) };
+    }
+    if (unsubmitted) {
+      check(unsubmitted.operation === operation && unsubmitted.channel_id === channel_id &&
+        Object.keys(unsubmitted).length === 2 && Object.keys(data).length === 3, "UnknownData");
+      return { ...result, unsubmitted: { operation, channel_id } };
+    }
+    check(Object.keys(data).length === 2, "UnknownData");
+    return result;
+  }
+
+  async confirmUnfunded(operation: string, binding: Binding, signal: AbortSignal): Promise<OpeningStatus | null> {
+    const raw = await this.send("confirm_unfunded_opening", { operation, ...binding }, signal);
+    const data = JSON.parse(raw);
+    if (data === null) return null;
+    const { all, pending, stopped } = data;
+    check(Array.isArray(all?.channels) && Array.isArray(pending?.channels) && Object.keys(data).length === 3 &&
+      stopped?.operation === operation && Object.keys(stopped).length === 2 &&
+      stopped.binding?.channel_id === binding.channel_id && stopped.binding.funding_tx_hash === binding.funding_tx_hash &&
+      Object.keys(stopped.binding).length === 2, "UnknownData");
+    return { all: JSON.stringify(all), pending: JSON.stringify(pending), stopped };
   }
 
   async send(method: Method, params: unknown, signal: AbortSignal, protectedUntil?: number): Promise<string> {
@@ -86,7 +148,8 @@ export class Transport {
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
     try {
-      const request = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      const timeout = method === "open_channel_with_external_funding" ? 27_000 : 12_000;
+      const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
       // A suspended tab can resume with a completed fetch and a paused timer.
       // Enforce the signed wall-clock window at both ends of the durable write.
       const fresh = () => {
@@ -110,7 +173,9 @@ export class Transport {
       if (response.status === 502) throw new SignerError("UnknownData");
       if (response.status === 409) throw new SignerError("SignerConflict");
       if (response.status === 403) throw new SignerError("ScopeMismatch");
-      check(response.status === 200, "Unavailable");
+      if (response.status === 429) throw new SignerError("SlowDown");
+      if (response.status === 408 || response.status >= 500) throw new SignerError("Unavailable", "lsp");
+      check(response.status === 200, "UnknownData");
       const body = await readJson(response) as { id: string; result: string };
       check(body?.id === id && typeof body.result === "string" &&
         JSON.stringify(body) === JSON.stringify({ id, result: body.result }), "UnknownData");
@@ -126,7 +191,8 @@ export class Transport {
       return result;
     } catch (error) {
       if (signal.aborted) throw new SignerError("SignedOut");
-      throw error instanceof SignerError ? error : new SignerError("Unavailable");
+      if (error instanceof SignerError && error.reason !== "Unavailable") throw error;
+      throw new SignerError("Unavailable", "lsp");
     }
   }
 }

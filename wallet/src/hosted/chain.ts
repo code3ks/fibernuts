@@ -59,6 +59,7 @@ export class ChainReader {
   private tip = 0;
   private readonly deadline = Date.now() + 30_000;
   private readonly signal: AbortSignal;
+  private retried = false;
 
   constructor(private readonly config: { rpc: string; policy?: Pick<ChannelConfig["policy"], "commitment_lock"> },
     session: AbortSignal) {
@@ -67,20 +68,32 @@ export class ChainReader {
 
   private async rpc<T>(method: string, ...params: unknown[]): Promise<T> {
     const id = ++this.id;
-    check(id <= 256 && Date.now() < this.deadline && !this.signal.aborted, "Unavailable");
+    if (id > 256 || Date.now() >= this.deadline || this.signal.aborted) throw new SignerError("Unavailable", "chain");
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(10_000)]);
     try {
       const response = await fetch(this.config.rpc, {
         method: "POST", headers: { "Content-Type": "application/json" },
         redirect: "error", cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
-        signal: this.signal, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        signal, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
       });
-      check(response.ok, "Unavailable");
+      if (response.status === 429) throw new SignerError("SlowDown");
+      if (response.status === 408 || response.status >= 500) throw new SignerError("Unavailable", "chain");
+      check(response.ok, "UnknownData");
       const body = await readJson(response) as { jsonrpc: string; id: number; result: T };
       check(body?.jsonrpc === "2.0" && body.id === id && Object.keys(body).length === 3 &&
         Object.hasOwn(body, "result"), "UnknownData");
-      check(!this.signal.aborted && Date.now() < this.deadline, "Unavailable");
+      check(!signal.aborted && Date.now() < this.deadline, "Unavailable");
       return body.result;
-    } catch (e) { throw e instanceof SignerError ? e : new SignerError("Unavailable"); }
+    } catch (error) {
+      if (error instanceof SignerError && error.reason !== "Unavailable") throw error;
+      // One extra read per scan, at the same RPC and within the original
+      // anchor deadline. A malformed response or a chain conflict is final.
+      if (this.retried || this.signal.aborted || Date.now() >= this.deadline || globalThis.navigator?.onLine === false) {
+        throw new SignerError("Unavailable", "chain");
+      }
+      this.retried = true;
+      return this.rpc<T>(method, ...params);
+    }
   }
 
   private async anchorTip() {
@@ -118,10 +131,21 @@ export class ChainReader {
     return { out_point: point, output: result.cell.output, data: result.cell.data.content };
   }
 
-  async codeDependencies(types: Script[]) {
-    check(types.length > 0 && types.length <= 64);
+  private async liveInputs(points: OutPoint[]) {
+    const cells: (Cell | null)[] = [];
+    for (let i = 0; i < points.length; i += 4) {
+      cells.push(...await Promise.all(points.slice(i, i + 4).map(point => this.live(point, true))));
+    }
+    return cells;
+  }
+
+  // The fixed secp group and upgradeable code must be live at the same
+  // anchored tip. Check the group first in the returned dependency order.
+  async walletDependencies(types: Script[], group?: OutPoint) {
+    const count = types.length + (group ? 1 : 0);
+    check(count > 0 && count <= 64);
     await this.anchorTip();
-    const deps = await Promise.all(types.map(async type => {
+    const checks = types.map(async type => {
       const search = { script: type, script_type: "type", script_search_mode: "exact", with_data: false };
       const result = await this.rpc<{ objects: IndexedCell[] }>("get_cells", search, "asc", "0x2");
       check(Array.isArray(result?.objects) && result.objects.length === 1, "ChainConflict");
@@ -135,9 +159,18 @@ export class ChainReader {
         "get_live_cell", out_point, false, true);
       check(live?.status === "live" && matches(live.cell?.output?.type ?? null, type), "ChainConflict");
       return { out_point, dep_type: "code" };
-    }));
+    });
+    if (group) checks.unshift(this.depGroup(group));
+    const deps = await Promise.all(checks);
     await this.verifyAnchors();
     return deps;
+  }
+
+  private async depGroup(point: OutPoint) {
+    const live = await this.rpc<{ status: string; cell?: { output: Cell["output"] } }>(
+      "get_live_cell", point, false, true);
+    check(live?.status === "live" && live.cell?.output?.type === null, "ChainConflict");
+    return { out_point: point, dep_type: "dep_group" };
   }
 
   async fundingCells(wallet: Script) {
@@ -151,7 +184,9 @@ export class ChainReader {
       const result: { objects: IndexedCell[]; last_cursor: string } =
         await this.rpc("get_cells", search, "asc", "0x20", ...(cursor ? [cursor] : []));
       check(Array.isArray(result?.objects) && result.objects.length <= 32, "UnknownData");
-      for (const { out_point, output, output_data, block_number, tx_index } of result.objects) {
+      const selected: IndexedCell[] = [];
+      for (const item of result.objects) {
+        const { out_point, output, output_data, block_number, tx_index } = item;
         hash(out_point?.tx_hash);
         const id = out_point.tx_hash + ":" + out_point.index;
         check(quantity(out_point.index) <= 0xffffffff && !points.has(id) &&
@@ -162,7 +197,11 @@ export class ChainReader {
           !matches(output.type, script(RUSD)))) continue;
         check(typeof output_data === "string" && (output.type === null || /^0x[0-9a-f]{32}$/.test(output_data)) &&
           typeof output.capacity === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(output.capacity), "UnknownData");
-        const live = await this.live(out_point, true);
+        selected.push(item);
+      }
+      const liveCells = await this.liveInputs(selected.map(item => item.out_point));
+      for (const [index, live] of liveCells.entries()) {
+        const { output, output_data } = selected[index];
         check(live && matches(live.output.lock, wallet) && matches(live.output.type, output.type) &&
           live.output.capacity === output.capacity && live.data === output_data, "ChainConflict");
         cells.push(live);
@@ -184,8 +223,7 @@ export class ChainReader {
     check(!expected || expected.length === tx.inputs.length, "ChainConflict");
     const genesis = await this.anchorTip();
     const inputs: Cell[] = [];
-    for (const input of tx.inputs) {
-      const cell = await this.live(input.previous_output, true);
+    for (const cell of await this.liveInputs(tx.inputs.map(input => input.previous_output))) {
       check(cell, "ChainConflict");
       if (expected) {
         const saved = expected[inputs.length];
@@ -251,10 +289,11 @@ export class ChainReader {
     const original = await this.locate(binding.funding_tx_hash);
     if (!original) {
       const current: Cell[] = [];
-      for (const input of inputs) {
-        const cell = await this.live(input.out_point, true);
+      const live = await this.liveInputs(inputs.map(input => input.out_point));
+      for (const [index, cell] of live.entries()) {
         if (cell) current.push(cell);
         else {
+          const input = inputs[index];
           const spender = await this.spender(input.out_point, input.output.lock);
           if (spender && spender.hash !== binding.funding_tx_hash) return { type: "conflict", spender };
         }

@@ -1,10 +1,11 @@
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { deriveKeysetId, getPubKeyFromPrivKey } from "@cashu/cashu-ts";
 import { expect } from "@playwright/test";
+import { simulatedJoyId } from "./joyid.mjs";
 import { simulatedPayments } from "./payments.mjs";
 
 // Public mint identities only. No Cashu operation should be attempted during setup.
-async function mint(page, host, unit) {
+export async function mint(page, host, unit) {
   const keys = Object.fromEntries(Array.from({ length: 10 }, (_, i) => {
     const key = new Uint8Array(32);
     key[31] = i + 1;
@@ -33,7 +34,7 @@ const press = async (page, name) => {
 };
 const title = (page, name) => expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 15_000 });
 
-async function layouts(page, stage) {
+export async function layouts(page, stage) {
   for (const width of [375, 768, 1280]) {
     await page.setViewportSize({ width, height: 860 });
     await page.evaluate(() => document.fonts.ready);
@@ -53,12 +54,33 @@ async function layouts(page, stage) {
     expect(issues, stage + " at " + width).toEqual({ overflow: false, blocked: [] });
     await expect(btn(page, "Home")).toBeInViewport();
     if (stage === "home") await expect(btn(page, /Fiber channel setup/)).toBeInViewport({ ratio: 1 });
+    if (stage === "wallet") {
+      await expect(btn(page, /^Connect /)).toBeInViewport({ ratio: 1 });
+    }
   }
 }
 
 export async function exerciseSetup(baseURL, provider, withChannel, method, closeWhileRecovering = false) {
+  const name = provider.name ?? "JoyID";
+  const connect = "Connect wallet";
+  const choice = provider.id === "rei" ? "Rei Wallet" : provider.id ? "UTXO Global Wallet" : "JoyID Passkey";
+  const chooseWallet = async page => {
+    await press(page, connect);
+    const modal = page.getByRole("dialog", { name: connect });
+    await expect(modal).toBeVisible();
+    await expect(modal.getByText("JoyID Passkey", { exact: true })).toBeVisible();
+    const absent = provider.id === "rei" ? "UTXO Global Wallet" : "Rei Wallet";
+    await expect(modal.getByRole("button", { name: new RegExp(absent) })).toHaveCount(0);
+    await expect(modal.getByRole("link", { name: "MetaMask" })).toBeVisible();
+    await modal.getByRole("button", { name: new RegExp(choice) }).click();
+  };
+  const closePicker = async page => {
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: connect })).toHaveCount(0);
+  };
+  const sign = "Sign and fund with " + name;
   const payments = method === "popup" ? simulatedPayments(provider.wallet) : undefined;
-  let covered = false, changedMonitor = false, invalidProfile = "asset";
+  let covered = false, changedMonitor = false, invalidProfile = null;
   const enroll = async (page, settings, install) => {
     await mint(page, "mint.fibernuts.xyz", "rusd");
     await mint(page, "susd.fibernuts.xyz", "susd");
@@ -68,14 +90,35 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
       return { chain: PUDGE, mint: "https://mint.fibernuts.xyz", unit: "rusd", node, origin,
         wallet: lock, shutdown: lock, asset: RUSD, funding: { rpc: "https://chain.invalid", policy, monitor: "https://protection.invalid" } };
     }, settings);
-    await page.context().route("**/channel-profile.json", route => {
+    // Replace the deployment pins in this isolated browser only. The
+    // production bundle never fetches a per-user config or an approval file.
+    await page.context().route("**/src/hosted/provider.ts*", async route => {
+      const original = await route.fetch();
       const selected = structuredClone(profile);
       if (invalidProfile === "asset") selected.asset.args = "0x00";
       if (invalidProfile === "funding") selected.funding = null;
       if (invalidProfile === "monitor") selected.funding.monitor = selected.origin;
+      if (invalidProfile === "missing") selected.node = "02" + "ac".repeat(32);
       if (changedMonitor) selected.funding.monitor = "https://wrong.invalid";
-      return route.fulfill({ json: { profile: selected, preview: true, mintNode: payments?.mintNode } });
+      const pins = { origin: profile.origin, node: selected.node, mintNode: payments?.mintNode, rpc: profile.funding.rpc };
+      const mock = "Object.assign(provider," + JSON.stringify(pins) + ");" +
+        "publicProfile = lock => ({..." + JSON.stringify(selected) + ",wallet:lock,shutdown:lock});";
+      await route.fulfill({ response: original, body: await original.text() + "\n" + mock });
     });
+    let approval;
+    await page.route(profile.origin + "/v1/challenge", route => route.fulfill({
+      json: { ...route.request().postDataJSON(), expires: Date.now() + 180_000, nonce: randomBytes(32).toString("hex") },
+    }));
+    await page.route(profile.origin + "/v1/sign-in", async route => {
+      const body = route.request().postDataJSON();
+      approval = body.approval;
+      const { registrationBinding } = await import("../../src/hosted/provider.ts");
+      const { createHash } = await import("node:crypto");
+      const binding = createHash("sha256").update(registrationBinding(baseURL, approval)).digest("hex");
+      await route.fulfill({ json: { binding, registered: true } });
+    });
+    await page.route(profile.funding.monitor + "/v1/liquidity", route =>
+      route.fulfill({ json: { outbound: "2000000000", inbound: "300000000" } }));
     await page.route(profile.funding.monitor + "/v1/protection", route => covered
       ? route.fulfill({ json: { ...route.request().postDataJSON(), protected_until: Date.now() + 60_000 } })
       : route.fulfill({ status: 503 }));
@@ -84,93 +127,327 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await install(page, "submit_signed_funding_tx");
     await expect(page.getByText("RUSD ecash - stored in this browser")).toBeVisible();
     await layouts(page, "home");
+    await page.context().setOffline(true);
+    await expect(btn(page, connect)).toBeDisabled();
+    await page.context().setOffline(false);
+    await expect(btn(page, connect)).toBeEnabled();
     await press(page, /Fiber channel setup/);
-    for (const next of ["funding", "monitor", null]) {
-      await expect(page.getByText(/Check the approved Pudge network/)).toBeVisible();
-      await expect(btn(page, "Connect JoyID")).toHaveCount(0);
-      invalidProfile = next;
-      await press(page, "Retry setup");
-    }
+    await expect(btn(page, connect)).toBeEnabled();
+    expect(provider.requests).toBe(0);
     await title(page, "Connect your wallet");
     await page.keyboard.press("Tab");
-    await expect(page.locator("summary").first()).toBeFocused();
+    await expect(btn(page, connect)).toBeFocused();
     await layouts(page, "wallet");
-    provider.mode = "unavailable";
-    await press(page, "Connect JoyID");
-    await expect(page.getByText(/JoyID did not connect/)).toBeVisible();
-    provider.mode = "wrongNetwork";
-    await press(page, "Connect JoyID");
-    await expect(page.getByRole("alert")).toBeVisible();
+    await press(page, connect);
+    await expect(page.getByRole("dialog", { name: connect })).toBeVisible();
+    await page.keyboard.press("Tab");
+    const joyId = page.getByRole("button", { name: /JoyID Passkey/ });
+    await expect(joyId).toBeFocused();
+    await expect(joyId).toHaveCSS("outline-style", "solid");
+    await page.keyboard.press("Shift+Tab");
+    await expect(btn(page, "Close wallet picker")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(joyId).toBeFocused();
+    await closePicker(page);
+    await expect(btn(page, connect)).toBeFocused();
+    expect(provider.requests).toBe(0);
+    if (provider.id) {
+      provider.mode = "wrongAccount";
+      await chooseWallet(page);
+      await expect(page.getByText(/wallet reply could not be verified/)).toBeVisible();
+      expect(provider.signIns).toBe(1);
+      await expect(btn(page, "Create device signer")).toHaveCount(0);
+      await press(page, "Disconnect");
+    } else {
+      provider.mode = "subkey";
+      await chooseWallet(page);
+      await expect(page.getByText("Use your JoyID main key")).toBeVisible();
+      await expect(btn(page, "Create device signer")).toHaveCount(0);
+      await press(page, "Disconnect");
+    }
+    for (const mode of ["unavailable", "wrongNetwork"]) {
+      provider.mode = mode;
+      await chooseWallet(page);
+      if (mode === "wrongNetwork" && !provider.id) {
+        await expect(page.getByText(/Choose a CKB testnet account/)).toBeVisible();
+      } else {
+        await expect(page.getByText(/Failed to open/)).toBeVisible();
+        await expect(page.getByText(/Synthetic (provider|wallet) unavailable/)).toHaveCount(0);
+        await closePicker(page);
+      }
+      await expect(btn(page, "Create device signer")).toHaveCount(0);
+    }
     provider.mode = "approve";
-    await press(page, "Connect JoyID");
-    await page.evaluate(() => { window.stale = true; });
-    await press(page, "Create device signer");
-    await expect(page.getByText(/chain data has changed/)).toBeVisible();
+    await press(page, "Home");
+    expect(provider.signIns ?? 0).toBe(provider.id ? 1 : 0);
+    await page.evaluate(() => { window.unreachable = true; });
+    await chooseWallet(page);
+    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+    expect(provider.signIns).toBe(provider.id ? 2 : 1);
+    expect(provider.prompts).toBe(0);
     await expect(btn(page, "Download public enrollment")).toHaveCount(0);
-    await page.evaluate(() => { window.stale = false; });
-    await press(page, "Create device signer");
-    const file = page.waitForEvent("download");
-    await press(page, "Download public enrollment");
-    const approval = JSON.parse(readFileSync(await (await file).path(), "utf8"));
+    await expect(page.getByRole("region", { name: "Channel terms" }).getByText(provider.address)).toHaveCount(1);
     expect(Object.keys(approval).sort()).toEqual(["context", "device", "node", "origin", "profile", "root", "tenant"]);
     const other = await page.context().newPage();
     await mint(other, "mint.fibernuts.xyz", "rusd");
     await other.goto(baseURL + "/hosted.html");
     await press(other, /Fiber channel setup/);
-    await expect(other.getByText(/Close the other tab/)).toBeVisible();
+    await expect(other.getByText(/open in another tab/)).toBeVisible();
     await other.close();
     return approval;
   };
 
-  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose }) => {
-    await page.evaluate(() => { window.unreachable = true; });
-    await press(page, "Register device");
-    await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
+  await withChannel(baseURL, async ({ page, install, restart, counts, goOnline, submitted, observeClose,
+    abortOpening, nearDeadline, watchCount, delayCommitments }) => {
+    // A second saved signer with no channel. It must never receive the first
+    // account's JoyID reply, funding transaction or unfinished payment.
+    let alternate;
+    const saveOther = async () => {
+      const { address, wallet } = await simulatedJoyId();
+      await page.evaluate(async lock => {
+        const { publicProfile } = await import("/src/hosted/provider.ts");
+        const { bindProfile } = await import("/src/hosted/profile.ts");
+        const { Vault } = await import("/src/hosted/vault.ts");
+        const profile = bindProfile(publicProfile({ codeHash: lock.code_hash, hashType: lock.hash_type, args: lock.args }));
+        const { vault } = await Vault.open(profile, undefined, true);
+        try { await vault.persist(); } finally { vault.close(); }
+      }, wallet.lock);
+      alternate = address;
+      return address;
+    };
+    const reopen = async () => {
+      await press(page, /Fiber channel setup/);
+      if (alternate) await press(page, new RegExp(provider.address.slice(-12)));
+    };
     await layouts(page, "unavailable");
     await page.evaluate(() => { window.unreachable = false; });
-    await press(page, "Register device");
+    await press(page, "Reconnect channel");
     await title(page, "Choose channel funds");
     const input = page.getByLabel("Channel amount");
     await input.fill("1");
+    await page.evaluate(() => { window.stale = true; });
+    await press(page, "Check funds");
+    await expect(page.getByText(/chain data has changed/)).toBeVisible();
+    await page.evaluate(() => { window.stale = false; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient on-chain RUSD/)).toBeVisible();
-    await input.fill("0.01");
+    await input.fill(payments ? "0.014" : "0.01");
     await page.evaluate(() => { window.lowCapacity = true; });
     await press(page, "Check funds");
     await expect(page.getByText(/Insufficient CKB/)).toBeVisible();
-    await page.evaluate(() => { window.lowCapacity = false; });
+    await page.evaluate(() => { window.lowCapacity = false; window.lowRecovery = true; });
+    await press(page, "Check funds");
+    await expect(page.getByText(/Keep at least 200 CKB/)).toBeVisible();
+    expect(counts().opens).toBe(0);
+    await page.evaluate(() => { window.lowRecovery = false; });
+    if (provider.id) {
+      await page.evaluate(() => { window.changeDuringEstimate = true; });
+      await press(page, "Check funds");
+      await expect(btn(page, connect)).toBeEnabled();
+      await chooseWallet(page);
+      await title(page, "Choose channel funds");
+      await expect(btn(page, "Request proposal")).toHaveCount(0);
+      expect(counts().opens).toBe(0);
+    }
     await press(page, "Check funds");
     await title(page, "Review the estimate");
+    await page.evaluate(outages => {
+      if (outages) window.proposalOutages = outages;
+      else window.losePayment = "open_channel_with_external_funding";
+    }, method === "aborted" ? 5 : method === "interrupted" ? 2 : 0);
     await press(page, "Request proposal");
+    if (method === "aborted") {
+      await expect(page.getByText(/Resume to check the same request/)).toBeVisible({ timeout: 15_000 });
+      expect(await page.evaluate(() => window.proposalOutages)).toBe(1);
+      expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });
+      await press(page, "Resume proposal");
+    }
     await title(page, "Review channel funding");
+    if (method === "interrupted" || method === "aborted") {
+      expect(await page.evaluate(() => window.proposalOutages)).toBe(0);
+    }
+    expect(counts().opens).toBe(1);
     await expect(page.getByText("181.00004 CKB")).toBeVisible();
     await expect(page.getByText("0.00004 CKB")).toHaveCount(2);
     await page.locator("summary").first().click();
     await expect(page.getByText("RUSD code hash")).toBeVisible();
     await layouts(page, "terms");
     await page.locator("summary").first().click();
-    await press(page, "Check proposal");
-    await press(page, "Approve my commitment");
-    await press(page, "Approve peer commitment");
-    await title(page, "Approve in JoyID");
+    if (method === "aborted" || method === "interrupted") {
+      const retry = async () => {
+        await title(page, "Funding stopped");
+        await expect(btn(page, "Continue to wallet")).toHaveCount(0);
+        await expect(page.getByText("Funding transaction and inputs")).toHaveCount(0);
+        await expect(page.getByText(/work pending|records disagree/)).toHaveCount(0);
+        await layouts(page, "unsigned rejection");
+        await press(page, "Start another setup");
+        if (await btn(page, connect).isVisible()) await chooseWallet(page);
+        await title(page, "Choose channel funds");
+        await expect(btn(page, "Switch wallet")).toBeEnabled();
+        await expect(btn(page, "Check funds")).toBeEnabled();
+        await input.fill("0.01");
+        await expect(input).toHaveValue("0.01");
+        await btn(page, "Check funds").press("Enter");
+        await press(page, "Request proposal");
+        await title(page, "Review channel funding");
+      };
+      if (method === "interrupted") {
+        await page.evaluate(() => { window.chainUnavailable = true; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/CKB testnet check was interrupted/)).toBeVisible();
+        expect(watchCount()).toBe(0);
+        await page.evaluate(() => { window.chainUnavailable = false; window.stopBeforeSignature = true; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        expect(watchCount()).toBe(1);
+        expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });
+        abortOpening();
+        await restart();
+        await page.reload();
+        await install();
+        await reopen();
+        await retry();
+        await page.evaluate(() => { window.loseStatusAfter = 3; window.losePayment = "submit_channel_signature"; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        expect(await page.evaluate(() => window.loseStatusAfter)).toBe(0);
+        expect(counts()).toMatchObject({ opens: 2, signatures: 1, submissions: 0 });
+        await press(page, "Continue to wallet");
+        await title(page, "Approve in " + name);
+        expect(counts()).toMatchObject({ opens: 2, signatures: 2, submissions: 0 });
+        expect(watchCount()).toBe(2);
+        expect(provider.prompts).toBe(0);
+        // The peer cancels between the two buttons. A stale ticket must
+        // stop before bringing up the funding wallet, including after reload.
+        abortOpening();
+        await press(page, sign);
+        await title(page, "Funding stopped");
+        expect(provider.prompts).toBe(0);
+        await restart();
+        await page.reload();
+        await install();
+        await reopen();
+        await retry();
+        expect(counts()).toMatchObject({ opens: 3, signatures: 2, submissions: 0 });
+        // Both commitments reached Fiber, but the second reply was lost
+        // before this browser could advance to wallet approval.
+        await page.evaluate(() => { window.skipBeforeLoss = 1; window.losePayment = "submit_channel_signature"; });
+        await press(page, "Continue to wallet");
+        await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+        abortOpening();
+        await press(page, "Continue to wallet");
+        await title(page, "Funding stopped");
+        expect(counts()).toMatchObject({ opens: 3, signatures: 4, submissions: 0 });
+        expect(provider.prompts).toBe(0);
+        return;
+      }
+      await page.evaluate(() => { window.watchOutages = 2; });
+      await press(page, "Continue to wallet");
+      await expect(page.getByText(/Fiber didn’t confirm/)).toBeVisible();
+      expect(await page.evaluate(() => window.watchOutages)).toBe(0);
+      expect(watchCount()).toBe(1);
+      abortOpening();
+      await page.evaluate(() => { window.altered = true; });
+      await press(page, "Continue to wallet");
+      await expect(page.getByText(/chain data has changed/)).toBeVisible();
+      await expect(btn(page, "Start another setup")).toHaveCount(0);
+      await page.evaluate(() => { window.altered = false; });
+      await press(page, "Continue to wallet");
+      await retry();
+      abortOpening();
+      await restart();
+      await page.reload();
+      await install();
+      await reopen();
+      await retry();
+      abortOpening();
+      // Expired access is rejected before the gateway advances its cursor.
+      await page.route("**/v1/tenant", route => route.fulfill({ status: 401 }), { times: 1 });
+      await press(page, "Continue to wallet");
+      await press(page, "Reconnect channel");
+      await retry();
+      expect(counts()).toMatchObject({ opens: 4, signatures: 0, submissions: 0 });
+      expect(watchCount()).toBe(1);
+      expect(provider.prompts).toBe(0);
+      // An idle queue before each commitment and a delayed final snapshot
+      // must not force a second click or release an extra signature.
+      delayCommitments();
+      await page.evaluate(() => { window.statusOutages = 2; window.watchOutages = 1; });
+      await press(page, "Continue to wallet");
+      await title(page, "Approve in " + name);
+      expect(await page.evaluate(() => window.statusOutages)).toBe(0);
+      expect(await page.evaluate(() => window.watchOutages)).toBe(0);
+      expect(counts()).toMatchObject({ opens: 4, signatures: 2, submissions: 0 });
+      expect(watchCount()).toBe(2);
+      // A saved signature that never left the signer can be retired only
+      // after the peer's exact abort and fresh chain and gateway checks.
+      await press(page, sign);
+      await expect(page.getByText(/Independent protection is unavailable/)).toBeVisible();
+      expect(provider.prompts).toBe(1);
+      abortOpening();
+      await page.route("**/v1/tenant", route => route.fulfill({ status: 401 }), { times: 1 });
+      await press(page, "Check status");
+      await press(page, "Reconnect channel");
+      await retry();
+      expect(counts()).toMatchObject({ opens: 5, signatures: 2, submissions: 0 });
+      expect(provider.prompts).toBe(1);
+      return;
+    }
+    if (method === "deadline") nearDeadline();
+    await press(page, "Continue to wallet");
+    await title(page, "Approve in " + name);
+    if (method === "deadline") {
+      await expect(page.getByText(/Fiber can cancel this proposal around/)).toBeVisible();
+      abortOpening();
+      await title(page, "Funding stopped");
+      await expect(btn(page, "Start another setup")).toBeEnabled();
+      expect(provider.prompts).toBe(0);
+      expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
+      return;
+    }
+    if (provider.id) {
+      await expect(btn(page, "Sign in the same tab")).toHaveCount(0);
+      await page.evaluate(() => window.replaceWallet("accountsChanged"));
+      await expect(btn(page, sign)).toHaveCount(0);
+      await chooseWallet(page);
+      await press(page, "Continue to wallet");
+    }
     expect(provider.prompts).toBe(0);
     provider.mode = "reject";
-    await press(page, "Sign with JoyID");
-    await expect(page.getByText(/JoyID declined/)).toBeVisible();
+    await press(page, sign);
+    await expect(page.getByText(new RegExp(name + " declined"))).toBeVisible();
     expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
     provider.mode = "approve";
-    await press(page, "Check proposal");
-    if (method === "redirect") {
+    await press(page, "Continue to wallet");
+    if (provider.id) {
+      await page.evaluate(() => { window.changeDuringApproval = true; });
+      await press(page, sign);
+      await expect(btn(page, connect)).toBeEnabled();
+      await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
+      expect(counts().submissions).toBe(0);
+      await chooseWallet(page);
+      await press(page, "Continue to wallet");
+    }
+    if (method === "redirect" || method === "late") {
+      await saveOther();
       await press(page, "Sign in the same tab");
       await title(page, "Check the wallet reply");
       expect(page.url()).toBe(baseURL + "/hosted.html");
       await install("submit_signed_funding_tx");
+      if (method === "late") abortOpening();
       await press(page, "Check JoyID return again");
+      if (method === "late") {
+        await title(page, "Funding stopped");
+        await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
+        await expect(btn(page, "Check JoyID return again")).toHaveCount(0);
+        expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
+        return;
+      }
+      await title(page, "Signed funding saved");
+      await expect(btn(page, "Submit saved funding to Fiber")).toHaveCount(0);
     } else {
-      await press(page, "Sign with JoyID");
+      await press(page, sign);
     }
-    await title(page, "Funding signed");
-    await press(page, "Submit saved funding to Fiber");
     await expect(page.getByText(/Independent protection is unavailable/)).toBeVisible();
     expect(counts().submissions).toBe(0);
     covered = true;
@@ -179,13 +456,15 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
     expect(counts().submissions).toBe(1);
     await restart();
+    const requests = provider.requests;
+    if (provider.id) provider.mode = "unavailable";
     await press(page, "Home");
     await press(page, /^SUSD/);
     await expect(btn(page, /Fiber channel/)).toHaveCount(0);
     await expect(page.getByText("SUSD ecash - stored in this browser")).toBeVisible();
     await page.reload();
     await press(page, /^RUSD/);
-    await press(page, /Fiber channel setup/);
+    await reopen();
     await title(page, "Signed funding saved");
     await install();
     await press(page, "Check status");
@@ -210,7 +489,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await press(page, "Check status");
     await title(page, "Channel ready");
     await layouts(page, "ready");
-    if (payments) await payments.run({ page, press, layouts, install, submitted, restart,
+    if (payments) await payments.run({ page, press, layouts, install, submitted, restart, saveOther,
       close: closeWhileRecovering ? observeClose : undefined,
       coverage: value => { covered = value; } });
     await page.context().setOffline(true);
@@ -220,14 +499,21 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, clos
     await layouts(page, "offline");
     await page.context().setOffline(false);
     await page.reload();
-    await press(page, /Fiber channel setup/);
+    await reopen();
     await title(page, closeWhileRecovering ? "Channel closed" : "Check channel readiness");
+    expect(provider.requests).toBe(requests);
+    invalidProfile = "missing";
+    await page.reload();
+    await press(page, /Fiber channel setup/);
+    await expect(page.getByText(/device or channel records disagree/)).toBeVisible();
+    await expect(btn(page, "Create device signer")).toHaveCount(0);
+    invalidProfile = null;
     changedMonitor = true;
     await page.reload();
     await press(page, /Fiber channel setup/);
     await expect(page.getByText(/device or channel records disagree/)).toBeVisible();
     await expect(btn(page, "Create device signer")).toHaveCount(0);
     expect(counts()).toEqual({ opens: 1, signatures: 2, submissions: 1, closes: 0, closingPolls: 0 });
-    expect(provider.prompts).toBe(2);
+    expect(provider.prompts).toBe(provider.id ? 3 : 2);
   }, provider.wallet, enroll, payments);
 }

@@ -1,9 +1,11 @@
 // Opt-in, single-device channel operations. Never proxy arbitrary RPC or accept a tenant selector.
 import { isDeepStrictEqual as equal } from "node:util";
+import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
 import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-scope.mjs";
 
 export const channelMethods = new Set([
-  "open_channel_with_external_funding", "renew_opening", "create_watch_channel", "submit_channel_signature",
+  "open_channel_with_external_funding", "get_opening_status", "confirm_unfunded_opening", "renew_opening",
+  "create_watch_channel", "submit_channel_signature",
   "submit_signed_funding_tx", "channel_online", "shutdown_channel", "submit_watchtower_signature",
 ]);
 
@@ -15,7 +17,7 @@ const fingerprint = value => digest(JSON.stringify(value));
 // Fiber's packed WitnessArgs has nonzero offsets even when the 65-byte lock is blank.
 const blankSignature = "0x5500000010000000550000005500000041000000" + "00".repeat(65);
 
-function checkOpen({ intent, request: req, supersedes }, approval) {
+function checkOpen({ intent, request: req, supersedes }, approval, profile) {
   fields(intent, "tenant operation chain asset counterparty amount expires");
   requireThat(intent.tenant === approval.tenant && intent.chain === genesis && equal(intent.asset, asset) &&
     intent.counterparty === approval.node && typeof intent.operation === "string" && /^[a-f0-9]{32}$/.test(intent.operation) &&
@@ -36,6 +38,14 @@ function checkOpen({ intent, request: req, supersedes }, approval) {
       typeof lock.args === "string" && /^0x([a-f0-9]{2}){1,512}$/.test(lock.args));
   }
   requireThat(Array.isArray(req.funding_lock_script_cell_deps) && req.funding_lock_script_cell_deps.length <= 64);
+  if (profile) {
+    const { wallet, funding: { policy } } = profile;
+    const lock = { code_hash: wallet.codeHash, hash_type: wallet.hashType, args: wallet.args };
+    requireThat(equal(req.shutdown_script, lock) && equal(req.funding_lock_script, lock) &&
+      equal(req.funding_lock_script_cell_deps, policy.wallet_deps) &&
+      ["commitment_delay_epoch", "commitment_fee_rate", "funding_fee_rate"].every(
+        name => req[name] === "0x" + policy[name].toString(16)));
+  }
   for (const dep of req.funding_lock_script_cell_deps) {
     fields(dep, "out_point dep_type");
     fields(dep.out_point, "tx_hash index");
@@ -131,7 +141,8 @@ function checkInventory(all, pending, prior, known, node) {
     if (row.state.state_flags === "FUNDING_ABORTED") {
       requireThat(row.shutdown_transaction_hash === null && equal(failures.get(id), row) &&
         (rows.has(id) ? equal(rows.get(id), row) : row.channel_outpoint === null && row.funding_udt_type_script === null &&
-          row.enabled === false && row.remote_balance === "0x0" && row.latest_commitment_transaction_hash === null), 409);
+          row.enabled === false && row.remote_balance === "0x0" && row.latest_commitment_transaction_hash === null &&
+          row.tlc_expiry_delta === "0x0" && row.tlc_fee_proportional_millionths === "0x0"), 409);
     } else {
       requireThat(!failures.has(id) && channel(row.shutdown_transaction_hash) &&
         ["COOPERATIVE", "UNCOOPERATIVE_LOCAL", "UNCOOPERATIVE_REMOTE"].includes(row.state.state_flags), 409);
@@ -139,7 +150,7 @@ function checkInventory(all, pending, prior, known, node) {
   }
 }
 
-export function channelLedger(db, approval) {
+export function channelLedger(db, approval, profile) {
   db.exec(`CREATE TABLE IF NOT EXISTS openings (
     operation TEXT PRIMARY KEY, signer TEXT UNIQUE NOT NULL, request TEXT NOT NULL,
     expires INTEGER NOT NULL, keys TEXT NOT NULL, shutdown TEXT NOT NULL,
@@ -157,6 +168,15 @@ export function channelLedger(db, approval) {
     LEFT JOIN actions l ON l.operation=o.operation AND l.kind='local_balance'
     LEFT JOIN actions p ON p.operation=o.operation AND p.kind='remote_balance' WHERE o.channel=?`);
   const receipt = db.prepare("SELECT funding_hash FROM receipts WHERE operation=? AND kind=?");
+  const watchOnly = db.prepare(`SELECT 1 FROM actions WHERE operation=$operation AND kind='create_watch_channel'
+    AND NOT EXISTS (SELECT 1 FROM actions WHERE operation=$operation AND kind<>'create_watch_channel')
+    AND NOT EXISTS (SELECT 1 FROM receipts WHERE operation=$operation AND kind<>'create_watch_channel')`);
+  const commitmentsOnly = db.prepare(`SELECT 1 FROM actions WHERE operation=$operation AND kind='create_watch_channel'
+    AND EXISTS (SELECT 1 FROM actions WHERE operation=$operation AND kind='submit_channel_signatureCompleteReceivedCommitment')
+    AND NOT EXISTS (SELECT 1 FROM actions WHERE operation=$operation AND kind NOT IN
+      ('create_watch_channel','submit_channel_signatureCompleteReceivedCommitment','submit_channel_signatureSendCommitmentSigned'))
+    AND NOT EXISTS (SELECT 1 FROM receipts WHERE operation=$operation AND kind NOT IN
+      ('create_watch_channel','confirm_unfunded_opening'))`);
   const shutdown = db.prepare(`SELECT c.fingerprint=s.fingerprint AS cooperative FROM actions s
     LEFT JOIN actions c ON c.operation=s.operation AND c.kind='cooperative_close'
     WHERE s.operation=? AND s.kind='shutdown_channel'`);
@@ -193,7 +213,7 @@ export function channelLedger(db, approval) {
     if (method === "open_channel_with_external_funding") {
       const { recover_only, renewed_until, ...opening } = params;
       fields(opening, "intent request supersedes");
-      const keys = checkOpen(opening, approval);
+      const keys = checkOpen(opening, approval, profile);
       const { intent, request, supersedes } = opening;
       requireThat(recover_only === undefined || (recover_only === true && renewed_until === undefined));
       // Validate the current Biscuit even for a cached response. Never infer
@@ -214,7 +234,7 @@ export function channelLedger(db, approval) {
       requireThat(Number.isSafeInteger(expires) && expires > Date.now() &&
         (renewed_until === undefined || intent.expires <= Date.now()), 409);
       if (prior?.operation === intent.operation) {
-        requireThat(prior.request === hash, 409);
+        requireThat(prior.request === hash && !receipt.get(prior.operation, "confirm_unfunded_opening"), 409);
         renew(prior, expires);
         if (prior.proposal) return JSON.parse(prior.proposal);
       } else {
@@ -233,6 +253,56 @@ export function channelLedger(db, approval) {
 
     const saved = latest.get();
     requireThat(saved?.channel, 409);
+    if (method === "confirm_unfunded_opening") {
+      fields(params, "operation channel_id funding_tx_hash");
+      const { operation, channel_id, funding_tx_hash } = params;
+      requireThat(saved.proposal && operation === saved.operation && channel_id === saved.channel && channel(funding_tx_hash), 409);
+      const proposal = JSON.parse(saved.proposal);
+      requireThat(proposal.channel_id === channel_id &&
+        JsonRpcTransformers.transactionTo(proposal.unsigned_funding_tx).hash() === funding_tx_hash, 409);
+      const all = await rpc("list_channels", { include_closed: true });
+      const pending = await rpc("list_channels", { only_pending: true });
+      guard();
+      requireThat(Array.isArray(all?.channels) && Array.isArray(pending?.channels), 502);
+      if (all.channels.some(c => c.channel_id === channel_id) ||
+          !pending.channels.some(c => c.channel_id === channel_id && c.state?.state_flags === "FUNDING_ABORTED") ||
+          !commitmentsOnly.get({ operation })) return null;
+      checkInventory(all.channels, pending.channels, saved, known, approval.node);
+      // A funding attempt is journaled before its RPC. Seal a definitive
+      // rejection before replying, so a late wallet return cannot dispatch.
+      const prior = receipt.get(operation, method);
+      if (prior) requireThat(prior.funding_hash === funding_tx_hash, 409);
+      else acknowledge.run(operation, method, funding_tx_hash);
+      return { all, pending, stopped: { operation, binding: { channel_id, funding_tx_hash } } };
+    }
+    if (method === "get_opening_status") {
+      fields(params, "operation channel_id signing");
+      const { operation, channel_id, signing } = params;
+      requireThat(typeof signing === "boolean" && saved.proposal && operation === saved.operation &&
+        channel_id === saved.channel, 409);
+      // One cursor advance, separate RC2 observations. The signer still checks
+      // both inventories and both signing queues before releasing any bytes.
+      const all = await rpc("list_channels", { include_closed: true });
+      const pending = await rpc("list_channels", { only_pending: true });
+      requireThat(Array.isArray(all?.channels) && Array.isArray(pending?.channels), 502);
+      const row = all.channels.find(c => c.channel_id === channel_id);
+      requireThat(!row || !receipt.get(operation, "confirm_unfunded_opening"), 409);
+      if (row && (signing || row.state?.state_name === "Closed")) {
+        const request = await rpc("get_channel_signing_status", { channel_id });
+        const tower = await rpc("get_watchtower_signing_status", { channel_id });
+        return { all, pending, signing: request, tower };
+      }
+      // Every signature or funding dispatch is recorded before its RPC. A
+      // local review interrupted before that point can outlive a removed actor.
+      guard();
+      if (!row && pending.channels.some(c => c.channel_id === channel_id && c.state?.state_flags === "FUNDING_ABORTED") &&
+          watchOnly.get({ operation })) {
+        checkInventory(all.channels, pending.channels, saved, known, approval.node);
+        return { all, pending, unsubmitted: { operation, channel_id } };
+      }
+      return { all, pending };
+    }
+    requireThat(!receipt.get(saved.operation, "confirm_unfunded_opening"), 409);
     if (method === "renew_opening") {
       fields(params, "operation channel_id expires");
       requireThat(params.operation === saved.operation && params.channel_id === saved.channel, 409);
@@ -304,6 +374,7 @@ export function channelLedger(db, approval) {
       requireThat(method === "shutdown_channel" && typeof req.force === "boolean");
       fields(req, req.force ? "channel_id force" : "channel_id force close_script fee_rate");
       requireThat(req.force || (rate(req.fee_rate) && equal(req.close_script, JSON.parse(saved.shutdown))));
+      if (profile && !req.force) requireThat(BigInt(req.fee_rate) <= BigInt(profile.funding.policy.max_close_fee_rate));
     }
     guard();
     requireThat(method === "shutdown_channel" || closing || (!shutdown.get(operation) && Date.now() < saved.expires), 409);
@@ -312,7 +383,7 @@ export function channelLedger(db, approval) {
     if (method === "shutdown_channel" && !req.force) {
       requireThat(lock.run(operation, "cooperative_close", fingerprint(req)).changes === 1, 409);
     }
-    if (!funding && method !== "shutdown_channel") return rpc(method, req);
+    if (!funding && method !== "shutdown_channel" && method !== "create_watch_channel") return rpc(method, req);
     const expected = funding ? params.funding_tx_hash : null;
     const prior = receipt.get(operation, kind);
     if (prior) {

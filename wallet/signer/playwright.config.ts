@@ -18,6 +18,8 @@ export default defineConfig({
   webServer: {
     env: {
       ...parseEnv(readFileSync(new URL("../.env.example", import.meta.url), "utf8")),
+      // Exercise the public deployment's label with the pinned RUSD script.
+      VITE_NETWORK_LABEL: "CKB Testnet",
       VITE_SUSD_MINT_URL: "https://susd.fibernuts.xyz",
     },
     command: "npm --prefix .. run dev -- --host 127.0.0.1 --strictPort --port " + port,

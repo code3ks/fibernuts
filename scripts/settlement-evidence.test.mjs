@@ -17,7 +17,7 @@ test("public evidence manifest covers every declared failure and redaction class
 });
 
 test("the public hosted verification notes pass the settlement privacy checks", () => {
-  for (const file of ["verification.md", "review.md"]) {
+  for (const file of ["verification.md", "wallet.md"]) {
     const notes = readFileSync(new URL(`../deploy/lsp/${file}`, import.meta.url), "utf8");
     assertNoSensitiveData(notes, file);
   }

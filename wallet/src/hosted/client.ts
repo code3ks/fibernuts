@@ -1,5 +1,5 @@
 import {
-  bindOpening, bindProfile, check, randomId, sha256, SignerError,
+  bindOpening, bindProfile, check, hex, randomId, sha256, SignerError, utf8,
   type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity,
 } from "./profile";
 import { Transport } from "./transport";
@@ -44,16 +44,22 @@ function decoded(raw: string) {
 
 async function reconcile(
   vault: Vault, channels: readonly string[], rpc: Transport, signal: AbortSignal, requested?: string,
+  checkpoint?: PublicIdentity["checkpoint"],
 ) {
   if (requested !== undefined) check(channels.includes(requested));
-  const all = await rpc.send("list_channels", { include_closed: true }, signal);
-  const openings = await rpc.send("list_channels", { only_pending: true }, signal);
+  const snapshot = requested && channels.length === 1 && checkpoint?.stage === "ProposalVerified" &&
+    checkpoint.binding?.channel_id === requested
+    ? await rpc.openingStatus(checkpoint.operation, requested, true, signal) : undefined;
+  const all = snapshot?.all ?? await rpc.send("list_channels", { include_closed: true }, signal);
+  const openings = snapshot?.pending ?? await rpc.send("list_channels", { only_pending: true }, signal);
   const { ready, opening } = await vault.step<Inventory>({ type: "channels", all, pending: openings, requested });
   let pending: string | undefined;
   let blocked = !ready;
   for (const channel_id of channels) {
     for (const method of ["get_channel_signing_status", "get_watchtower_signing_status"] as const) {
-      const raw = await rpc.send(method, { channel_id }, signal);
+      const queue = method === "get_channel_signing_status" ? "signing" : "tower";
+      const raw = snapshot ? snapshot[queue] : await rpc.send(method, { channel_id }, signal);
+      check(raw, "RecoveryRequired");
       const result = decoded(raw);
       check(result.channel_id === channel_id && Object.keys(result).length === 2);
       if (method === "get_channel_signing_status" && channel_id === requested &&
@@ -118,15 +124,37 @@ export class HostedSigner {
     return this.#open(bindProfile(profile));
   }
 
+  static async prepare(profile: HostedProfile) {
+    const pinned = bindProfile(profile);
+    const { vault, identity } = await Vault.open(pinned, undefined, true);
+    return new HostedSigner(pinned, vault, identity);
+  }
+
+  get provisional() { return this.#vault.provisional; }
+
+  proveDevice(message: string) {
+    return this.#run(async () => {
+      check(!this.#identity.invoice && !this.#identity.registering, "SignerConflict");
+      const challenge = await crypto.subtle.digest("SHA-256", utf8.encode("FiberNuts root\n" + message));
+      const proof = await this.#vault.step<Proof>({ type: "prove_device", challenge: [...new Uint8Array(challenge)] });
+      const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" },
+        this.#vault.device.signer, utf8.encode("FiberNuts browser\n" + message));
+      // Persist before the first request that can establish a server-side
+      // identity. Cancellation at the wallet prompt leaves no account behind.
+      await this.#vault.persist();
+      return { proof, deviceSignature: hex(new Uint8Array(signature)) };
+    }, "local");
+  }
+
   static restore(profile: HostedProfile, profileId: string) {
     check(typeof profileId === "string" && /^[0-9a-f]{64}$/.test(profileId));
     return this.#open(bindProfile(profile), profileId);
   }
 
-  static async existing(profile: HostedProfile) {
-    const bound = bindProfile(profile);
-    const id = await Vault.profileId(bound);
-    return id ? this.#open(bound, id) : null;
+  static async existing(profile: HostedProfile | HostedProfile[]) {
+    const profiles = (Array.isArray(profile) ? profile : [profile]).map(bindProfile);
+    const saved = await Vault.matchProfile(profiles);
+    return saved ? this.#open(saved.profile, saved.id) : null;
   }
 
   static async #open(profile: HostedProfile, id?: string) {
@@ -220,7 +248,7 @@ export class HostedSigner {
         { type: "channel", expected: identity.checkpoint, action: { kind: "reuse" } }, { checkedAt: null });
       this.#identity = reused.identity;
     }
-    const pending = await reconcile(this.#vault, identity.channels, this.#rpc, signal, requested);
+    const pending = await reconcile(this.#vault, identity.channels, this.#rpc, signal, requested, identity.checkpoint);
     signal.throwIfAborted();
     check(identity.expires > Date.now(), "AuthExpired");
     // A disappearing request is not an acknowledgement of the saved signature.

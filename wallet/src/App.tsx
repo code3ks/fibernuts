@@ -52,16 +52,20 @@ import { HomeScreen } from "./screens/HomeScreen";
 import { MintScreen } from "./screens/MintScreen";
 import { PayScreen, type OutgoingPreparation } from "./screens/PayScreen";
 import { RequestScreen } from "./screens/RequestScreen";
+import { RUSD } from "./hosted/profile";
 
 const DEFAULT_MINT =
   import.meta.env.VITE_MINT_URL ??
   (window.location.port === "5174" ? window.location.origin : PUBLIC_RUSD_MINT);
+const publicTestnet = import.meta.env.MODE === "public" && DEFAULT_MINT === PUBLIC_RUSD_MINT;
+const pinnedAsset = publicTestnet && !import.meta.env.VITE_ASSET_CODE_HASH &&
+  !import.meta.env.VITE_ASSET_HASH_TYPE && !import.meta.env.VITE_ASSET_ARGS ? RUSD : undefined;
 const OPERATOR_SETTLEMENT = createOperatorSettlementDeclaration({
   mintUrl: DEFAULT_MINT,
-  network: import.meta.env.VITE_NETWORK_LABEL,
-  assetCodeHash: import.meta.env.VITE_ASSET_CODE_HASH,
-  assetHashType: import.meta.env.VITE_ASSET_HASH_TYPE,
-  assetArgs: import.meta.env.VITE_ASSET_ARGS,
+  network: import.meta.env.VITE_NETWORK_LABEL || (publicTestnet ? "Pudge Testnet / Fiber" : undefined),
+  assetCodeHash: pinnedAsset?.codeHash ?? import.meta.env.VITE_ASSET_CODE_HASH,
+  assetHashType: pinnedAsset?.hashType ?? import.meta.env.VITE_ASSET_HASH_TYPE,
+  assetArgs: pinnedAsset?.args ?? import.meta.env.VITE_ASSET_ARGS,
 });
 const MINTS = mintChoices(OPERATOR_SETTLEMENT, import.meta.env.VITE_SUSD_MINT_URL, window.location.origin);
 
@@ -132,6 +136,7 @@ export interface HostedUI {
   returning: boolean;
   busy: boolean;
   leave(): void;
+  openTransfer(profile: string): void;
 }
 
 export default function App({ hosted }: { hosted?: HostedUI }) {
@@ -983,7 +988,8 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   };
 
   const openOperation = (operation: WalletOperation) => {
-    if (hosted && "hosted" in operation && operationNeedsAttention(operation)) {
+    if (hosted && "hosted" in operation && operation.hosted && operationNeedsAttention(operation)) {
+      hosted.openTransfer(operation.hosted.profile);
       navigate("setup");
       return;
     }

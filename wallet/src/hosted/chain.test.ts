@@ -125,7 +125,29 @@ describe("wallet cell discovery", () => {
       if (method === "get_live_cell") return failure === "spent" ? { status: "dead", cell: null } :
         { status: "live", cell: { output: failure === "substituted" ? indexed.output : contract.output } };
     });
-    await expect(chain.codeDependencies([lock])).rejects.toMatchObject({ reason: "ChainConflict" });
+    await expect(chain.walletDependencies([lock])).rejects.toMatchObject({ reason: "ChainConflict" });
+  });
+  it.each(["live", "spent group", "reorg"])("checks both OmniLock dependencies against one tip (%s)", async state => {
+    const group = point(id("5"));
+    const code = { ...indexed, output: { ...indexed.output, type: lock } };
+    let tips = 0, genesis = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x0") genesis++;
+      if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+      if (method === "get_cells") return { objects: [code] };
+      if (method === "get_live_cell") {
+        if ((param as OutPoint).tx_hash === group.tx_hash) return state === "spent group"
+          ? { status: "dead", cell: null } : { status: "live", cell: { output: coin.output } };
+        return { status: "live", cell: { output: code.output } };
+      }
+    });
+    const deps = chain.walletDependencies([lock], group);
+    if (state === "live") {
+      await expect(deps).resolves.toEqual([
+        { out_point: group, dep_type: "dep_group" }, { out_point: code.out_point, dep_type: "code" },
+      ]);
+      expect({ genesis, tips }).toEqual({ genesis: 1, tips: 2 });
+    } else await expect(deps).rejects.toMatchObject({ reason: "ChainConflict" });
   });
   it("paginates by the exact lock, skips SUSD, unrelated data and cellbase, and confirms live cells", async () => {
     let page = 0;
@@ -171,6 +193,50 @@ describe("wallet cell discovery", () => {
 });
 
 describe("independent CKB observations", () => {
+  it("retries one interrupted read at the same provider and checks the original tip", async () => {
+    let attempts = 0, tips = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_block_hash" && param === "0x13") tips++;
+      if (method === "get_live_cell") {
+        if (!attempts++) throw new TypeError("Disconnected");
+        return { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
+      }
+    });
+    expect((await chain.inputs(transaction(coin.out_point))).inputs).toEqual([coin]);
+    expect({ attempts, tips }).toEqual({ attempts: 2, tips: 2 });
+  });
+
+  it("bounds retries and distinguishes chain unavailability from invalid or throttled replies", async () => {
+    const chain = reader(() => { throw new TypeError("Disconnected"); });
+    await expect(chain.inputs(transaction(coin.out_point))).rejects.toMatchObject({ reason: "Unavailable", service: "chain" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [status, reason] of [[200, "UnknownData"], [429, "SlowDown"]] as const) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("{", { status, headers: { "Content-Type": "application/json" } })));
+      const attempt = new ChainReader(config, new AbortController().signal);
+      await expect(attempt.inputs(transaction(coin.out_point))).rejects.toMatchObject({ reason });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("checks inputs in bounded groups and preserves transaction order despite out-of-order replies", async () => {
+    const cells = Array.from({ length: 7 }, (_, i) => ({ ...coin, out_point: point(id(String(i))) }));
+    const tx = { ...transaction(coin.out_point), inputs: cells.map(c => ({ since: "0x0", previous_output: c.out_point })) };
+    const chain = reader(method => method === "get_live_cell"
+      ? { status: "live", cell: { output: coin.output, data: { content: coin.data } } } : undefined);
+    const original = fetch;
+    let active = 0, peak = 0;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const { method, params } = JSON.parse(String(init.body));
+      if (method !== "get_live_cell") return original(url, init);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, params[0].tx_hash === id("0") ? 15 : 1));
+      active--;
+      return original(url, init);
+    });
+    expect((await chain.inputs(tx, cells)).inputs).toEqual(cells);
+    expect(peak).toBe(4);
+  });
+
   it("checks the genesis before sending any public outpoints", async () => {
     const chain = reader(() => id("0"));
     await expect(chain.inputs(transaction(coin.out_point))).rejects.toMatchObject({ reason: "ScopeMismatch" });
