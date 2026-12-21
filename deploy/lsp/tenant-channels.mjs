@@ -1,7 +1,7 @@
 // Opt-in, single-device channel operations. Never proxy arbitrary RPC or accept a tenant selector.
 import { isDeepStrictEqual as equal } from "node:util";
 import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
-import { asset, channel, digest, fields, genesis, requireThat } from "./tenant-scope.mjs";
+import { asset, channel, digest, fields, genesis, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
 
 export const channelMethods = new Set([
   "open_channel_with_external_funding", "get_opening_status", "confirm_unfunded_opening", "renew_opening",
@@ -122,8 +122,8 @@ function checkInventory(all, pending, prior, known, node) {
   for (const [id, row] of [...rows, ...failures]) {
     requireThat(channel(id) && row.pubkey === node && row.is_public === false && row.is_acceptor === false &&
       row.is_one_way === false && row.channel_features === "0x1" && row.state?.state_name === "Closed" &&
-      equal(row.pending_tlcs, []) && row.offered_tlc_balance === "0x0" && row.received_tlc_balance === "0x0", 409);
-    const saved = known.get(id);
+      noLockedTransfers(row), 409);
+    const saved = known(row);
     requireThat(saved?.proposal, 409);
     const ctx = JSON.parse(saved.proposal).opening_context;
     if (saved.local || saved.remote) {
@@ -163,10 +163,24 @@ export function channelLedger(db, approval, profile) {
     operation TEXT NOT NULL, kind TEXT NOT NULL, funding_hash TEXT, PRIMARY KEY (operation,kind)
   ) STRICT;`);
   const latest = db.prepare("SELECT * FROM openings ORDER BY rowid DESC LIMIT 1");
-  const known = db.prepare(`SELECT o.proposal, r.funding_hash, l.fingerprint AS local, p.fingerprint AS remote
+  const previous = db.prepare(`SELECT o.operation, o.proposal, r.funding_hash, l.fingerprint AS local, p.fingerprint AS remote
     FROM openings o LEFT JOIN receipts r ON o.operation=r.operation AND r.kind='submit_signed_funding_tx'
     LEFT JOIN actions l ON l.operation=o.operation AND l.kind='local_balance'
     LEFT JOIN actions p ON p.operation=o.operation AND p.kind='remote_balance' WHERE o.channel=?`);
+  function known(row) {
+    const saved = previous.get(row.channel_id);
+    if (row.pending_tlcs.length) {
+      // Require the original sent debit and both signed closing balances
+      // before treating a retained outbound cancellation as history.
+      const [t] = row.pending_tlcs;
+      requireThat(row.pending_tlcs.length === 1 && t.status.Outbound === "RemoveAckConfirmed" &&
+        t.forwarding_channel_id === null && t.forwarding_tlc_id === null &&
+        saved?.funding_hash && saved.local && saved.remote &&
+        db.prepare(`SELECT 1 FROM transfers WHERE operation=? AND hash=? AND debit=? AND inbound=0 AND sent=1`)
+          .get(saved.operation, digest(t.payment_hash), digest(t.amount)), 409);
+    }
+    return saved;
+  }
   const receipt = db.prepare("SELECT funding_hash FROM receipts WHERE operation=? AND kind=?");
   const watchOnly = db.prepare(`SELECT 1 FROM actions WHERE operation=$operation AND kind='create_watch_channel'
     AND NOT EXISTS (SELECT 1 FROM actions WHERE operation=$operation AND kind<>'create_watch_channel')
