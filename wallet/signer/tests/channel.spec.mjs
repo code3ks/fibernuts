@@ -46,7 +46,8 @@ test("checkpoint starts before registration and an unpublished signer can be ret
 });
 
 async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
-  test.setTimeout(120_000);
+  // Payment scenarios also exercise real backoff timers and two full rounds of native signature checks.
+  test.setTimeout(payments ? 300_000 : 120_000);
   let { pending, vectors, complete, policy, proposal, inputs } = await syntheticChannel(wallet);
   const node = complete.pubkey;
   let channel_id = complete.channel_id;
@@ -266,7 +267,11 @@ for (const provider of ["rei", "utxoGlobal"]) {
 }
 
 test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
-  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", true);
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { closeWhileRecovering: true });
+});
+
+test("RC2 refunds an interrupted add before the next channel payment", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { refund: true });
 });
 
 test("Review recovers aborts before approval and with a locally held signature", async ({ baseURL }) => {

@@ -12,14 +12,14 @@ use musig2::secp256k1::SECP256K1;
 
 const CENT: u128 = 1_000_000;
 
-fn invoice(hash: Hash256, inbound: bool, now: u64, mpp: bool) -> Value {
+fn invoice(hash: Hash256, inbound: bool, now: u64, mpp: bool, seconds: u64) -> Value {
     let payee = Privkey::from(&[if inbound { 12 } else { 11 }; 32]);
     let asset: ckb_jsonrpc_types::Script = serde_json::from_value(asset_script()).unwrap();
     let mut attrs = vec![
         Attribute::UdtScript(CkbScript(asset.into())),
         Attribute::PayeePublicKey(payee.pubkey().into()),
         Attribute::FinalHtlcMinimumExpiryDelta(86_400_000),
-        Attribute::ExpiryTime(std::time::Duration::from_secs(900)),
+        Attribute::ExpiryTime(std::time::Duration::from_secs(seconds)),
         Attribute::HashAlgorithm(HashAlgorithm::CkbHash),
     ];
     if inbound {
@@ -49,6 +49,18 @@ pub(in crate::tests) fn vectors(
     now: u64,
     total: u128,
 ) -> Value {
+    resolution(material, incoming, now, total, None)
+}
+
+pub(in crate::tests) fn resolution(
+    material: ChannelOpenSignerMaterial,
+    incoming: Option<Hash256>,
+    now: u64,
+    total: u128,
+    refund_fee: Option<u128>,
+) -> Value {
+    let cancelled = refund_fee.is_some();
+    let debit = CENT + refund_fee.unwrap_or_default();
     let opening = peer_opening(material.clone(), total);
     let inbound = incoming.is_some();
     let hash = incoming.unwrap_or_else(|| HashAlgorithm::CkbHash.hash([41; 32]).into());
@@ -66,12 +78,16 @@ pub(in crate::tests) fn vectors(
     let mut latest = Value::Null;
     for resolving in [false, true] {
         let version = 2 + u64::from(inbound) * 2 + u64::from(resolving);
-        let local_amount = if resolving && inbound {
+        let local_amount = if resolving && (inbound || cancelled) {
             total
         } else {
-            total - CENT
+            total - debit
         };
-        let remote_amount = if resolving && !inbound { CENT } else { 0 };
+        let remote_amount = if resolving && !inbound && !cancelled {
+            CENT
+        } else {
+            0
+        };
         for (remote, revoke) in [(false, false), (false, true), (true, false), (true, true)] {
             let index = 2 + usize::from(inbound) * 8 + vectors.len();
             let mut keys = if remote {
@@ -121,7 +137,7 @@ pub(in crate::tests) fn vectors(
                     },
                     hash_algorithm: HashAlgorithm::CkbHash,
                     payment_hash: hash,
-                    payment_amount: CENT,
+                    payment_amount: debit,
                     expiry,
                     local_key: None,
                     local_key_pubkey: Some(local_key),
@@ -164,7 +180,7 @@ pub(in crate::tests) fn vectors(
                             local_key_commitment_number: 1,
                             inbound,
                             payment_hash: hash.into(),
-                            payment_amount: CENT,
+                            payment_amount: debit,
                             hash_algorithm: fiber_json_types::HashAlgorithm::CkbHash,
                             expiry,
                             local_key_pubkey: local_key.into(),
@@ -238,9 +254,11 @@ pub(in crate::tests) fn vectors(
     } else {
         TlcStatus::Outbound(OutboundTlcStatus::Committed)
     };
-    let tlc = json!({"id":"0x0","amount":"0xf4240","payment_hash":hash,"expiry":format!("0x{expiry:x}"),
+    let tlc = json!({"id":"0x0","amount":format!("0x{debit:x}"),"payment_hash":hash,"expiry":format!("0x{expiry:x}"),
         "forwarding_channel_id":null,"forwarding_tlc_id":null,"status":status});
-    json!({"hash":hash,"vectors":vectors,"tlc":tlc,"invoice":invoice(hash,inbound,now,false),
-        "cancelled":invoice(HashAlgorithm::CkbHash.hash([42; 32]).into(),false,now,false)["invoice_address"],
-        "mpp":invoice(hash,inbound,now,true)["invoice_address"],"mintKey":Privkey::from(&[11;32]).pubkey()})
+    json!({"hash":hash,"vectors":vectors,"tlc":tlc,"invoice":invoice(hash,inbound,now,false,if inbound {900} else {1800}),
+        "long":invoice(hash,false,now,false,3600)["invoice_address"],
+        "short":invoice(hash,false,now,false,300)["invoice_address"],
+        "cancelled":invoice(HashAlgorithm::CkbHash.hash([42; 32]).into(),false,now,false,1800)["invoice_address"],
+        "mpp":invoice(hash,inbound,now,true,900)["invoice_address"],"mintKey":Privkey::from(&[11;32]).pubkey()})
 }

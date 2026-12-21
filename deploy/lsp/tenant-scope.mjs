@@ -10,6 +10,18 @@ export const asset = {
 export const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 export const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 export const channel = value => typeof value === "string" && /^0x[a-f0-9]{64}$/.test(value);
+
+// RC2 retains a failed removal until the next commitment. RemoveWaitAck
+// can also report zero locked value, but still requires a signature.
+export function noLockedTransfers(row) {
+  return row.offered_tlc_balance === "0x0" && row.received_tlc_balance === "0x0" &&
+    Array.isArray(row.pending_tlcs) && row.pending_tlcs.every(t => channel(t?.payment_hash) &&
+      typeof t.amount === "string" && /^0x[1-9a-f][0-9a-f]{0,31}$/.test(t.amount) &&
+      typeof t.id === "string" && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(t.id) &&
+      typeof t.expiry === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(t.expiry) &&
+      (equal(t.status, { Outbound: "RemoveAckConfirmed" }) || equal(t.status, { Inbound: "RemoveAckConfirmed" })));
+}
+
 export class Denied extends Error {
   constructor(status) {
     super("Request rejected");

@@ -5,7 +5,7 @@ import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
 import { provider, recoveryCapacity as reserve } from "../../wallet/src/hosted/provider.ts";
 import { webService } from "./public-gateway.mjs";
 import { fiberRpc } from "./tenant-gateway.mjs";
-import { asset, channel, fields, genesis, hash, requireThat } from "./tenant-scope.mjs";
+import { asset, channel, fields, genesis, hash, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
 
 const rusd = { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args };
 const endpoints = [provider.rpc, "https://testnet.ckbapp.dev"];
@@ -16,7 +16,7 @@ const ready = row => row.enabled && row.state?.state_name === "ChannelReady" && 
 export function liquidity(channels) {
   // RC2 uses one part on this route. Summing channels overstates what fits.
   const routes = channels.filter(row => row.pubkey === provider.mintNode && ready(row) &&
-    row.channel_features === "0x1" && row.pending_tlcs?.length === 0);
+    row.channel_features === "0x1" && noLockedTransfers(row));
   const largest = side => routes.reduce((max, row) => BigInt(row[side]) > max ? BigInt(row[side]) : max, 0n).toString();
   return { outbound: largest("local_balance"), inbound: largest("remote_balance") };
 }
@@ -101,8 +101,10 @@ export async function observe(watch, rows, chain, prior, started = Date.now()) {
     row.channel_outpoint === id + "00000000" && equal(tx.outputs[0].type, rusd) &&
     tx.outputs[0].lock.code_hash === "0x6c67887fe201ee0c7853f1682c0b77c0e6214044c156c7558269390a8afa6d7c", 503);
   const { height, median } = await chain.head();
-  for (const tlc of row.pending_tlcs) {
-    requireThat(Number(tlc.expiry) > Math.max(median, Date.now()) + 9_660_000, 503);
+  if (!noLockedTransfers(row)) {
+    for (const tlc of row.pending_tlcs) {
+      requireThat(Number(tlc.expiry) > Math.max(median, Date.now()) + 9_660_000, 503);
+    }
   }
   const committed = await chain.funding(tx, height);
   if (committed) {

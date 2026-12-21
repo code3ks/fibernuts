@@ -128,13 +128,25 @@ test("only a matching private RUSD offer can receive a zero-RUSD acceptance", as
   assert.equal(dispatched, 1);
 });
 
+const removed = { id: "0x1", amount: "0xf4240", expiry: "0x2", payment_hash: "0x" + random(),
+  status: { Outbound: "RemoveAckConfirmed" } };
+
 test("the largest available single route is measured independently in each direction", () => {
   const row = { state: { state_name: "ChannelReady" }, channel_features: "0x1", enabled: true, pubkey: provider.mintNode,
-    funding_udt_type_script: rusd, pending_tlcs: [], local_balance: "0x50", remote_balance: "0x3" };
+    funding_udt_type_script: rusd, offered_tlc_balance: "0x0", received_tlc_balance: "0x0",
+    pending_tlcs: [], local_balance: "0x50", remote_balance: "0x3" };
   const large = { ...row, local_balance: "0x100", remote_balance: "0x100" };
   assert.deepEqual(liquidity([row, { ...row, remote_balance: "0x5", local_balance: "0x4" }, { ...large, enabled: false },
     { ...large, pubkey: provider.node }, { ...large, pending_tlcs: [{}] }, { ...large, funding_udt_type_script: null }]),
     { outbound: "80", inbound: "5" });
+  const refunded = { ...large, pending_tlcs: [removed] };
+  assert.deepEqual(liquidity([row, refunded]), { outbound: "256", inbound: "256" });
+  for (const change of [{ offered_tlc_balance: "0x1" }, { received_tlc_balance: "0x1" },
+    { pending_tlcs: [{ ...removed, status: { Outbound: "RemoveWaitAck" } }] },
+    { pending_tlcs: [removed, { ...removed, status: { Inbound: "LocalRemoved" } }] },
+    { pending_tlcs: [{ ...removed, payment_hash: null }] }]) {
+    assert.deepEqual(liquidity([row, { ...refunded, ...change }]), { outbound: "80", inbound: "3" });
+  }
 });
 
 test("the observer refuses stale, wrong-network or conflicting chain views", async () => {
@@ -191,6 +203,10 @@ test("a protection lease requires a bound live output, adequate recovery and no 
   assert.ok((await observer.protect(body)).protected_until > Date.now());
   committed = true;
   row.state.state_name = "ChannelReady";
+  const returned = { ...row, offered_tlc_balance: "0x0", received_tlc_balance: "0x0",
+    pending_tlcs: [{ ...removed, status: { Inbound: "RemoveAckConfirmed" } }] };
+  assert.equal((await observe(watch, [returned], chain)).committed, true);
+  await assert.rejects(observe(watch, [{ ...returned, received_tlc_balance: "0x1" }], chain));
   await observer.poll();
   observer.close();
   committed = false;

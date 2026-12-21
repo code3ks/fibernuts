@@ -165,7 +165,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         <h2 tabIndex={-1} ref={heading}>{title}</h2>
         <p>{detail}</p>
       </header>
-      {!online ? <Notice tone="recoverable" title="You’re offline">Reconnect here to check your saved setup.</Notice>
+      {!online ? <Notice tone="recoverable" title="You’re offline">{activePayment && view.payment?.prepared
+        ? "Your transfer is saved on this device." : "Reconnect here to check your saved setup."}</Notice>
         : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
           Return to the wallet and check the mint connection before starting a new channel.
         </Notice>}

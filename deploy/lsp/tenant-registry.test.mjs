@@ -687,9 +687,9 @@ async function paymentFixture(t, read) {
   const fund = () => dispatch("submit_signed_funding_tx", {
     operation, funding_tx_hash, request: { channel_id, signed_funding_tx: { witnesses: ["0x" + hash()] } },
   });
-  const replace = (local_balance, remote_balance) => {
+  const replace = (local_balance, remote_balance, pending_tlcs = []) => {
     closed[0] = { channel_id, local_balance, remote_balance, pubkey: approval.node, is_public: false, is_one_way: false,
-      is_acceptor: false, channel_features: "0x1", channel_outpoint: funding_tx_hash + "00000000", pending_tlcs: [],
+      is_acceptor: false, channel_features: "0x1", channel_outpoint: funding_tx_hash + "00000000", pending_tlcs,
       offered_tlc_balance: "0x0", received_tlc_balance: "0x0", funding_udt_type_script: script,
       shutdown_transaction_hash: "0x" + hash(), state: { state_name: "Closed", state_flags: "COOPERATIVE" } };
     return dispatch("open_channel_with_external_funding", { supersedes: channel_id,
@@ -793,6 +793,44 @@ test("a lost RUSD payment cannot be dispatched again, repriced or moved to a dif
   await assert.rejects(replace("0x1e8480", "0x0"), denied(409));
   await assert.rejects(replace("0xf4240", "0xf4240"), denied(409));
   await replace("0xf4239", "0xf4247");
+});
+
+test("only a recorded refund with both closing balances can clear a retained RC2 removal", async t => {
+  let pending;
+  const { dispatch, scope, fund, mintNode, provider, script, restart, replace } = await paymentFixture(t, method => {
+    if (method === "get_channel_signing_status") return { channel_id: scope.channel_id, status: pending };
+    if (method === "submit_channel_signature") return { type: "Applied" };
+    if (method === "send_payment") return { payment_hash: scope.payment_hash, status: "Created", fee: "0x7" };
+    throw new Error("Unexpected method");
+  });
+  const { payment_hash, channel_id } = scope;
+  const request = { invoice: "fibt10000001" + "a".repeat(150), payment_hash, amount: "0xf4240",
+    trampoline_hops: [provider], target_pubkey: mintNode, udt_type_script: script, max_parts: "0x1",
+    keysend: false, allow_self_payment: false, dry_run: true, max_fee_amount: "0x1388",
+    max_fee_rate: "0x5", tlc_expiry_limit: "0x48190800" };
+  await fund();
+  await dispatch("send_payment", { ...scope, request });
+  await dispatch("send_payment", { ...scope, request: { ...request, dry_run: false, max_fee_amount: "0x7", max_fee_rate: "0x1" } });
+  const removed = { id: "0x0", amount: "0xf4247", payment_hash, expiry: "0x1", status: { Outbound: "RemoveAckConfirmed" },
+    forwarding_channel_id: null, forwarding_tlc_id: null };
+  const next = (changes = {}) => replace("0x1e8480", "0x0", [{ ...removed, ...changes }]);
+  await assert.rejects(next(), denied(409));
+  for (const remote of [false, true]) {
+    const request_id = "0x" + hash();
+    pending = { type: "SignatureRequired", request_id, content: { v2: { channel_id } },
+      transition: remote ? "SendCommitmentSigned" : "CompleteReceivedCommitment",
+      settlement: { for_remote: remote, local_amount: "0x1e8480", remote_amount: "0x0", tlcs: [] } };
+    await dispatch("submit_payment_signature", { ...scope, request: { channel_id, request_id,
+      partial_signature: "0x" + hash(), next_material: null } });
+    if (!remote) await assert.rejects(next(), denied(409));
+  }
+  restart();
+  for (const changes of [{ status: { Outbound: "RemoveWaitAck" } }, { status: { Inbound: "RemoveAckConfirmed" } },
+    { payment_hash: "0x" + hash() }, { amount: "0xf4240" }, { forwarding_tlc_id: "0x1" }]) {
+    await assert.rejects(next(changes), denied(409));
+  }
+  await assert.rejects(replace("0x1e8480", "0x0", [removed, removed]), denied(409));
+  await next();
 });
 
 test("an expired authorization cannot release a preimage after a slow provider check", async t => {

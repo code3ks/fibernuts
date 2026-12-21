@@ -4,7 +4,9 @@ mod invoice;
 mod signing;
 
 use super::*;
-use fiber_json_types::{Channel, ChannelSigningStatus, SubmitChannelSignatureParams};
+use fiber_json_types::{
+    Channel, ChannelSigningStatus, Htlc, OutboundTlcStatus, SubmitChannelSignatureParams, TlcStatus,
+};
 use fiber_lsp_sdk::{ChannelSigner, PaymentAuthorization};
 use fiber_types::Pubkey;
 use invoice::Quote;
@@ -113,6 +115,7 @@ impl Transfer {
             "inbound":self.terms.inbound, "hash":self.terms.payment_hash,
             "expires":self.terms.expires_at_ms, "fee":self.fee().to_string(),
             "prepared":self.prepared, "status":self.status, "released":self.released,
+            "signedUpdates":self.signatures.len(),
             "balanced":self.balanced, "finished":self.finished,
         })
     }
@@ -127,22 +130,32 @@ impl Transfer {
         .ok_or(CONFLICT)
     }
 
+    fn matches_tlc(&self, t: &Htlc) -> bool {
+        t.payment_hash == self.terms.payment_hash.into()
+            && t.amount == self.terms.amount
+            && self.accepted.is_none_or(|id| id == (t.id, t.expiry))
+            && self.terms.inbound == matches!(t.status, TlcStatus::Inbound(_))
+            && t.expiry <= self.terms.max_tlc_expiry_ms
+            && t.forwarding_channel_id.is_none()
+            && t.forwarding_tlc_id.is_none()
+    }
+
     fn check_row(&self, row: &Channel) -> Result<()> {
-        if row.pending_tlcs.len() > 1
-            || row.pending_tlcs.iter().any(|t| {
-                t.payment_hash != self.terms.payment_hash.into()
-                    || t.amount != self.terms.amount
-                    || self.accepted.is_some_and(|id| id != (t.id, t.expiry))
-                    || self.terms.inbound
-                        != matches!(t.status, fiber_json_types::TlcStatus::Inbound(_))
-                    || t.expiry > self.terms.max_tlc_expiry_ms
-                    || t.forwarding_channel_id.is_some()
-                    || t.forwarding_tlc_id.is_some()
-            })
-        {
+        if row.pending_tlcs.len() > 1 || row.pending_tlcs.iter().any(|t| !self.matches_tlc(t)) {
             return Err(CONFLICT);
         }
         Ok(())
+    }
+
+    fn refunded(&self, t: &Htlc) -> bool {
+        self.status == Status::Failed
+            && self.accepted.is_some()
+            && !self.released
+            && matches!(
+                t.status,
+                TlcStatus::Outbound(OutboundTlcStatus::RemoveAckConfirmed)
+            )
+            && self.matches_tlc(t)
     }
 
     async fn update(&mut self, state: &State, signer: &Signer, raw: &str, now: u64) -> Result<()> {
@@ -197,6 +210,13 @@ impl Transfer {
 }
 
 impl Journal {
+    // RC2 lists failed removals until the next commitment. Ignore only a
+    // previous refund already verified against both signed balances.
+    pub(super) fn retire_refunds(&self, row: &mut Channel) {
+        row.pending_tlcs
+            .retain(|tlc| !self.transfers.iter().any(|t| t.balanced && t.refunded(tlc)));
+    }
+
     // Save the signed device envelope with the pending transport cursor. Its
     // nonce is single use. Recovery only replays the SDK's exact partial signature.
     pub(crate) fn record_request(&mut self, id: &str, envelope: String) -> Result<()> {
@@ -417,17 +437,20 @@ impl Journal {
                 let Some(evidence) = evidence else {
                     return Ok(Value::Null);
                 };
-                let (row, status) = evidence.node.payment_status(self, state, now)?;
+                let (mut row, status) = evidence.node.payment_status(self, state, now)?;
                 let live = evidence.chain.payment_cell(self)?;
                 let t = self.current(&id)?;
                 t.check_row(&row)?;
                 if !matches!(status.status, ChannelSigningStatus::NoSignatureRequired) {
+                    t.authorize_refund(&signer, &row, &status.status, balances)
+                        .await?;
                     let signature = t.sign(session, status, now).await?;
                     return Ok(json!({"signature":signature}));
                 }
                 if t.status == Status::Received {
                     return t.release(&signer, &row, live, evidence.median, now).await;
                 }
+                row.pending_tlcs.retain(|tlc| !t.refunded(tlc));
                 if matches!(t.status, Status::Success | Status::Paid | Status::Failed)
                     && observation::clear(&row)
                 {

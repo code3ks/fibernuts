@@ -19,6 +19,7 @@ export interface PaymentView {
   expires: number;
   fee: string;
   prepared: string | null;
+  signedUpdates: number;
   status: "Preparing" | "Review" | "Dispatched" | "Created" | "Inflight" | "Success" |
     "Open" | "Received" | "Paid" | "Failed";
   released: boolean;
@@ -344,10 +345,14 @@ export class HostedChannel {
     });
   }
 
-  dispatchPayment(expected: Checkpoint, payment: PaymentView, quote: PaymentQuote, prepared: string, monitor: ProtectionMonitor) {
+  dispatchPayment(expected: Checkpoint, payment: PaymentView, quote: PaymentQuote, prepared: string,
+    monitor: ProtectionMonitor, reserve: () => boolean) {
     return this.#run(expected, async signal => {
       const evidence = await this.#evidence(signal, monitor);
       const until = Math.min(evidence.node.protection!.protected_until, payment.expires, quote.expires);
+      // A suspended tab may have consumed the review window during the evidence read.
+      // Commit the wallet reservation before the signer records a dispatch.
+      if (!reserve()) return null;
       const request = await this.#transfer({ kind: "dispatch", id: payment.id, quote, fee: payment.fee, prepared, evidence });
       if (payment.inbound) {
         check(request === null && until > Date.now(), "RecoveryRequired");

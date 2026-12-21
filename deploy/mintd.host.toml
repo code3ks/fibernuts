@@ -14,7 +14,8 @@ enable_info_page = true
 mnemonic = "env:CDK_MINTD_MNEMONIC"
 
 [info.quote_ttl]
-mint_ttl = 600
+# Leave time for the browser to finish signing both sides of the channel.
+mint_ttl = 1800
 melt_ttl = 120
 
 [info.http_cache]

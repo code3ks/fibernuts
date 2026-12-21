@@ -15,6 +15,8 @@ import { supportsSetup } from "./setup/config";
 const CENT = 1_000_000n;
 const FEE_PER_CENT = CENT * 5n / 1000n;
 export const MIN_ADD_BUDGET = CENT + FEE_PER_CENT;
+// Leave room for both peers to sign even if a round trip needs recovery.
+export const ADD_REVIEW_MARGIN_MS = 90_000;
 
 export function addCashPlan(budget: bigint) {
   const cents = budget / MIN_ADD_BUDGET;
@@ -38,6 +40,20 @@ export interface PaymentReview {
   source: Proof[];
   keep?: Proof[];
   reserved: boolean;
+  renewed?: boolean;
+}
+
+export class CashOutShortfall extends Error {
+  constructor(readonly id: string, readonly available: number, readonly reserve: number, readonly required: number) {
+    super("Insufficient ecash for the quoted reserve");
+  }
+
+  get suggested() { return Math.max(0, this.available - this.reserve); }
+}
+
+export function reviewDeadline(payment: PaymentView, op?: WalletOperation) {
+  const expiry = op?.kind === "add" ? op.expiry : op?.kind === "cashout" ? op.quote.expiry : undefined;
+  return Math.min(payment.expires, expiry == null ? Infinity : expiry * 1000);
 }
 
 function quoteOf(op: Transfer): PaymentQuote {
@@ -207,6 +223,10 @@ export class Settlement {
     return this.#exclusive(() => this.#discard(account));
   }
 
+  refresh(account: Account, review: PaymentReview) {
+    return this.#exclusive(() => this.#refresh(account, review));
+  }
+
   confirm(account: Account, review: PaymentReview) {
     return this.#exclusive(() => this.#confirm(account, review));
   }
@@ -268,10 +288,16 @@ export class Settlement {
       const quote = await wallet.requestMelt(offer.invoice);
       check(quote.unit === wallet.unit && quote.request === offer.invoice && quote.state === "UNPAID" &&
         units(quote.amount) === amount && quote.expiry && quote.expiry * 1000 > Date.now());
+      const available = sumProofs(snapshot.proofs);
+      const reserve = units(quote.fee_reserve);
+      const required = amount + reserve;
+      check(Number.isSafeInteger(reserve) && reserve >= 0 && Number.isSafeInteger(required) &&
+        Number.isSafeInteger(available), "UnknownData");
+      if (required > available) throw new CashOutShortfall(id, available, reserve, required);
       const prepared = await wallet.prepareMelt(quote, snapshot.proofs);
       const { inputFee, keysetId, outputData, reservedProofs } = prepared;
       checkSelection(snapshot.proofs, reservedProofs, prepared.keep);
-      const debit = amount + units(quote.fee_reserve) + inputFee;
+      const debit = required + inputFee;
       check(Number.isSafeInteger(inputFee) && inputFee >= 0 && Number.isSafeInteger(debit) &&
         Number.isSafeInteger(sumProofs(reservedProofs)) && sumProofs(reservedProofs) >= debit &&
         wallet.recognizesProofKeysets(reservedProofs), "InsufficientRUSD");
@@ -289,11 +315,11 @@ export class Settlement {
     return { session, operation, keep, source: snapshot.proofs, reserved: false };
   }
 
-  async #discard(account: Account) {
+  async #discard(account: Account, draft?: PaymentReview) {
     const { channel } = this;
     const payment = this.#payment();
     const op = stored(account, channel, payment);
-    check(!payment.prepared && !payment.finished, "SignerConflict");
+    check(!payment.prepared && !payment.finished && (!draft || (!op && payment.id === draft.operation.id)), "SignerConflict");
     if (op && op.state !== "failed") {
       check(await commitment(op, receipt(channel, payment)) === op.hosted.prepared, "SignerConflict");
       if (op.kind === "cashout") {
@@ -304,6 +330,7 @@ export class Settlement {
       } else check(op.state === "awaiting_payment", "SignerConflict");
     }
     await channel.discardOffer(channel.checkpoint!, payment.id, () => {
+      if (draft) this.#checkReview(account, draft);
       check(stored(account, channel, this.#payment()) === op, "SignerConflict");
       // Save first. A crash before the vault closes this review can only
       // repeat cancellation, never return the reserved value a second time.
@@ -316,18 +343,13 @@ export class Settlement {
     });
   }
 
-  async #confirm(account: Account, review: PaymentReview) {
+  #checkReview(account: Account, review: PaymentReview) {
     const { channel } = this;
-    const wallet = connected(account);
     const payment = this.#payment();
     const op = review.operation;
-    const scope = validate(op, channel, payment);
-    const digest = await commitment(op, scope);
-    const quote = quoteOf(op);
-    await this.#checkRoute(payment.inbound, payment.amount);
+    validate(op, channel, payment);
     check(channel.checkpoint?.stage === "ChannelReady" && channel.session === review.session &&
-      !payment.prepared && !payment.finished && payment.status === "Review" &&
-      digest === op.hosted.prepared && Math.min(payment.expires, quote.expires) > Date.now(), "SignerConflict");
+      !payment.prepared && !payment.finished && payment.status === "Review", "SignerConflict");
     const current = requireAccount(account, channel);
     check(current.proofs === review.source, "SignerConflict");
     if (review.reserved) {
@@ -335,11 +357,46 @@ export class Settlement {
     } else {
       unused(current, op);
       if (op.kind === "cashout") checkSelection(current.proofs, op.reservedProofs!, review.keep!);
-      account.save(op, review.keep);
     }
+    return payment;
+  }
+
+  async #refresh(account: Account, review: PaymentReview) {
+    const op = review.operation;
+    const payment = this.#checkReview(account, review);
+    check(op.kind === "add" && !review.reserved && account.wallet &&
+      reviewDeadline(payment, op) <= Date.now() + ADD_REVIEW_MARGIN_MS &&
+      await commitment(op, receipt(this.channel, payment)) === op.hosted.prepared, "SignerConflict");
+    // A saved reservation or a dispatch must always keep its original quote.
+    await this.#discard(account, review);
+    const next = await this.#review(account, { inbound: false, budget: BigInt(op.amount) * MIN_ADD_BUDGET });
+    return { ...next, renewed: true };
+  }
+
+  async #confirm(account: Account, review: PaymentReview) {
+    const { channel } = this;
+    const wallet = connected(account);
+    const op = review.operation;
+    const payment = this.#checkReview(account, review);
+    const digest = await commitment(op, receipt(channel, payment));
+    check(digest === op.hosted.prepared, "SignerConflict");
+    const quote = quoteOf(op);
+    const deadline = reviewDeadline(payment, op);
+    const tooLate = () => !payment.inbound && deadline <= Date.now() + ADD_REVIEW_MARGIN_MS;
+    if (tooLate()) return this.#refresh(account, review);
+    check(deadline > Date.now(), "SignerConflict");
+    await this.#checkRoute(payment.inbound, payment.amount);
+    if (tooLate()) return this.#refresh(account, review);
     // The durable dispatch marker is written once. Neither the recovery loop
     // nor a repeated confirmation can call send_payment or executeMelt again.
-    const until = await channel.dispatchPayment(channel.checkpoint!, payment, quote, digest, this.monitor);
+    const until = await channel.dispatchPayment(channel.checkpoint!, payment, quote, digest, this.monitor, () => {
+      this.#checkReview(account, review);
+      if (tooLate()) return false;
+      check(deadline > Date.now(), "SignerConflict");
+      if (!review.reserved) account.save(op, review.keep);
+      return true;
+    });
+    if (until === null) return this.#refresh(account, review);
     this.progress?.();
     let direct: Promise<MeltExecution | null> | undefined;
     if (op.kind === "cashout") {
@@ -398,11 +455,14 @@ async function reconcileMint(account: Account, op: Transfer & AddCashOperation, 
   if (!checked) return;
   if (mintState(checked) === "UNPAID") {
     check(op.state === "awaiting_payment", "UnknownData");
-    if (payment.balanced && payment.status === "Failed" && Date.now() >= quoteOf(op).expires) {
+    // The signer verifies removal of the TLC and both original balances.
+    // A deadline alone proves neither cancellation nor return of funds.
+    if (payment.balanced && payment.status === "Failed" && !payment.released) {
       account.save({ ...op, state: "failed", updatedAt: Date.now() });
     }
     return;
   }
+  check(payment.status !== "Failed", "UnknownData");
   if (payment.status !== "Success" || !payment.balanced) {
     account.save({ ...op, state: "payment_observed", updatedAt: Date.now() });
     return;
