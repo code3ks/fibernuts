@@ -386,7 +386,13 @@ async fn peer_uses_only_the_requested_public_nonces() {
             let hash = serde_json::from_value(params["hash"].clone()).unwrap();
             serde_json::to_writer(
                 socket,
-                &payment::vectors(material, hash, params["now"].as_u64().unwrap(), total),
+                &payment::resolution(
+                    material,
+                    hash,
+                    params["now"].as_u64().unwrap(),
+                    total,
+                    (params["refund"] == true).then_some(5_000),
+                ),
             )
             .unwrap();
         } else if let Some(check) = input.get("check") {

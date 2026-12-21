@@ -4,7 +4,7 @@ import { expect } from "@playwright/test";
 import { syntheticChannel } from "./synthetic.mjs";
 
 // Synthetic peer and mint. No unmocked issuer RPC or public funding.
-export function simulatedPayments(wallet) {
+export function simulatedPayments(wallet, refund) {
   const mint = "https://mint.fibernuts.xyz";
   const counts = { probes: 0, sent: 0, issued: 0, issueLookups: 0, invoices: 0, melts: 0, released: 0, restored: 0, signed: 0 };
   const mintNode = Buffer.from(getPubKeyFromPrivKey(new Uint8Array(32).fill(11))).toString("hex");
@@ -13,13 +13,15 @@ export function simulatedPayments(wallet) {
   const vectors = async hash => {
     step = 0;
     receiving = !!hash;
-    data = await syntheticChannel(wallet, peer.opening, { payment: { hash, now: Date.now() } });
+    data = await syntheticChannel(wallet, peer.opening, { payment: { hash, now: Date.now(), refund } });
   };
   const pending = () => step < 8 && (receiving ? counts.melts && (step < 4 || !held) : counts.sent);
   const status = () => ({
-    payment_hash: data.hash, payment_preimage: step >= 4 ? "0x" + "29".repeat(32) : null,
-    status: step >= 4 ? "Success" : counts.sent ? "Inflight" : "Created",
-    created_at: "0x1", last_updated_at: "0x1", custom_records: null, failed_error: null, fee: "0x0",
+    payment_hash: data.hash, payment_preimage: !refund && step >= 4 ? "0x" + "29".repeat(32) : null,
+    status: refund && step === 8 ? "Failed" : !refund && step >= 4 ? "Success" : counts.sent ? "Inflight" : "Created",
+    created_at: "0x1", last_updated_at: "0x1", custom_records: null,
+    failed_error: refund && step === 8 ? "InvoiceExpired" : null,
+    fee: refund && step < 8 ? "0x1388" : "0x0",
   });
   const peer = {
     mintNode,
@@ -32,6 +34,7 @@ export function simulatedPayments(wallet) {
             expect(BigInt(args.amount)).toBe(1_000_000n);
             expect(BigInt(args.max_fee_amount)).toBe(5_000n);
             counts.probes++;
+            return { ...status(), payment_hash: args.payment_hash };
           } else {
             counts.sent++;
             row.pending_tlcs = [data.tlc];
@@ -59,7 +62,10 @@ export function simulatedPayments(wallet) {
           row.latest_commitment_transaction_hash = v.latest;
           if (receiving) row.pending_tlcs = [data.tlc];
           if (++step === 4 && receiving) protect(false);
-          if (step === 8) {
+          if (refund && step >= 4) {
+            const state = step === 8 ? "RemoveAckConfirmed" : step >= 6 ? "RemoveWaitAck" : "RemoteRemoved";
+            row.pending_tlcs = [{ ...data.tlc, status: { Outbound: state } }];
+          } else if (step === 8) {
             row.pending_tlcs = [];
             row.local_balance = "0x" + (peer.opening.total - (receiving ? 0 : 1_000_000)).toString(16);
             row.remote_balance = receiving ? "0x0" : "0xf4240";
@@ -79,7 +85,8 @@ export function simulatedPayments(wallet) {
           (req.method() !== "GET" || url.search || !/^\/v1\/(info|keys|keysets)(\/|$)/.test(url.pathname))) wrongIssuer++;
       });
       const expiry = Math.floor(Date.now() / 1000) + 900;
-      let interruptProbe = !close;
+      let interruptProbe = !close && !refund;
+      let expiring = !!close;
       const sign = outputs => outputs.map(o => {
         const key = new Uint8Array(32);
         key[31] = 1;
@@ -90,11 +97,16 @@ export function simulatedPayments(wallet) {
         const path = new URL(req.url()).pathname;
         const quote = { amount: 1, unit: "rusd", request: data.invoice.invoice_address, expiry };
         if (path.startsWith("/v1/mint/quote/")) {
+          if (expiring) {
+            expiring = false;
+            return route.fulfill({ json: { ...quote, request: data.cancelled,
+              expiry: Math.floor(Date.now() / 1000) + 45, amount_paid: 0, amount_issued: 0, quote: "synthetic-short" } });
+          }
           if (interruptProbe) return route.fulfill({ json: {
             ...quote, request: data.cancelled, amount_paid: 0, amount_issued: 0, quote: "synthetic-cancel",
           } });
           return route.fulfill({ json: {
-            ...quote, amount_paid: step < 8 ? 0 : 1, amount_issued: counts.issued, quote: "synthetic-add",
+            ...quote, amount_paid: refund || step < 8 ? 0 : 1, amount_issued: counts.issued, quote: "synthetic-add",
           } });
         }
         if (path === "/v1/mint/fiber") {
@@ -126,13 +138,10 @@ export function simulatedPayments(wallet) {
         return route.fallback();
       });
       const check = text => expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
-      const reload = async (activity = false) => {
+      const reload = async (resume = false) => {
         await restart();
         await page.reload();
-        if (activity) {
-          await press(page, "Activity");
-          await press(page, /Change pending/);
-        } else await press(page, /Fiber channel setup/);
+        if (!resume) await press(page, /Fiber channel setup/);
         await install();
         await page.evaluate(tx => {
           window.signed = tx;
@@ -180,10 +189,11 @@ export function simulatedPayments(wallet) {
       }
       await press(page, "Review transfer");
       await check("Confirm add cash");
-      // This synthetic route returns a lower fee than its probe allowance.
-      await expect(row("Fiber routing fee")).toHaveText("0.00 RUSD");
-      await expect(row("Channel debit")).toHaveText("0.01 RUSD");
-      await expect(row("Left in channel")).toHaveText("0.004 RUSD");
+      if (close) await expect(page.getByText(/Invoice refreshed/)).toBeVisible();
+      // Exercise a full refund including the fee, and a lower successful route fee.
+      await expect(row("Fiber routing fee")).toHaveText(refund ? "0.00005 RUSD" : "0.00 RUSD");
+      await expect(row("Channel debit")).toHaveText(refund ? "0.01005 RUSD" : "0.01 RUSD");
+      await expect(row("Left in channel")).toHaveText(refund ? "0.00395 RUSD" : "0.004 RUSD");
       expect(counts.sent).toBe(0);
       for (const label of ["Mint input fee", "LSP service fee", "Fiber routing fee", "Opening fee paid", "Channel debit"]) {
         await check(label);
@@ -194,20 +204,42 @@ export function simulatedPayments(wallet) {
       await check("Check transfer");
       expect(counts.sent).toBe(1);
       expect(await read()).toMatchObject({ balance: 0, outputs: 1 });
-      await reload();
-      await press(page, "Check transfer");
+      await reload(true);
       await expect(page.getByText(/Checking automatically/)).toBeVisible();
-      await page.evaluate(() => { window.losePayment = "submit_payment_signature"; });
+      await page.evaluate(() => { window.skipBeforeLoss = 2; window.losePayment = "submit_payment_signature"; });
       delayed = false;
-      await expect(page.getByText(/LSP or chain service is unreachable/).first()).toBeVisible({ timeout: 15_000 });
-      expect(counts.signed).toBe(1);
-      await reload();
-      await press(page, "Check transfer");
+      // Wait for the native peer to verify the third signature before
+      // checking the short-lived interruption notice in the browser.
+      await expect.poll(() => counts.signed, { intervals: [100, 250], timeout: 60_000 }).toBe(3);
+      await expect(page.getByText(/Connection interrupted/).first()).toBeVisible();
+      expect(counts.signed).toBe(3);
+      await expect(row("Updates signed here")).toHaveText("3");
+      await page.context().setOffline(true);
+      await check("Checks will resume when you reconnect.");
+      await expect(page.getByRole("button", { name: "Check transfer" })).toBeDisabled();
+      await layouts(page, "hosted add interrupted");
+      await page.context().setOffline(false);
+      if (refund) {
+        await check("Payment stopped");
+        await expect(row("Your channel balance")).toHaveText("0.014 RUSD");
+        await page.getByText("Transfer costs", { exact: true }).click();
+        await expect(row("Fiber routing fee")).toHaveText("0.00 RUSD");
+        await expect(row("Channel debit")).toHaveText("0.00 RUSD");
+        expect(await read()).toMatchObject({ balance: 0, states: ["failed"] });
+        expect(counts).toMatchObject({ sent: 1, signed: 8, issued: 0 });
+        await reload();
+        await press(page, "Check status");
+        await check("Channel ready");
+        await press(page, "Add cash from channel");
+        await press(page, "Use full balance");
+        await expect(budget).toHaveValue("0.014");
+        await press(page, "Cancel");
+        return;
+      }
       await expect.poll(() => counts.issueLookups, { timeout: 20_000 }).toBe(1);
       await check("Paid · checking issuance");
       expect(await read()).toMatchObject({ balance: 0, outputs: 1, states: ["issuing"] });
-      await reload();
-      await press(page, "Check transfer");
+      await reload(true);
       await check("Cash added");
       expect(await read()).toMatchObject({ balance: 1, states: ["settled"] });
       await layouts(page, "hosted add confirmed");
@@ -216,6 +248,19 @@ export function simulatedPayments(wallet) {
       await expect(review).toBeDisabled();
       await expect(page.getByText(/needs at least 0.01005 RUSD/)).toBeVisible();
       await press(page, "Cancel");
+      if (!close) {
+        await press(page, "Cash out to channel");
+        await page.getByLabel("Transfer amount").fill("0.01");
+        await press(page, "Review transfer");
+        await check("Not enough ecash for the fee reserve");
+        await expect(page.getByText(/You need at least 0.02 RUSD, including a 0.01 RUSD fee reserve/)).toBeVisible();
+        await expect(page.getByRole("button", { name: /Confirm cash out|Change to/ })).toHaveCount(0);
+        expect(counts.melts).toBe(0);
+        expect(await read()).toMatchObject({ balance: 1, states: ["settled"] });
+        await layouts(page, "cash out needs a fee reserve");
+        await press(page, "Cancel review");
+        await check("Cash out to channel");
+      }
       // One extra synthetic cent covers a one-cent route reserve. The mint
       // withholds its change in both the lost response and the status reply.
       await page.evaluate(() => {
@@ -245,8 +290,7 @@ export function simulatedPayments(wallet) {
       await page.evaluate(() => { window.losePayment = "settle_invoice"; });
       await press(page, "Check transfer");
       await expect.poll(() => counts.released).toBe(1);
-      await reload();
-      await press(page, "Check transfer");
+      await reload(true);
       await expect.poll(() => counts.restored, { timeout: 20_000 }).toBe(1);
       await check("Paid · checking change");
       await layouts(page, "hosted missing change");
@@ -287,7 +331,6 @@ export function simulatedPayments(wallet) {
       restore = true;
       await reload(!!close);
       if (close) await check("Channel closed");
-      await press(page, "Check transfer");
       await check("Cash out complete");
       if (close) {
         await check("Start another setup");
@@ -298,8 +341,8 @@ export function simulatedPayments(wallet) {
       await check("Fiber fee charged by mint");
       await check("Ecash debit");
       expect(await read()).toMatchObject({ states: ["paid", "settled"], balance: 1, reserved: 0 });
-      expect(counts).toEqual({ probes: 1, sent: 1, issued: 1, issueLookups: 2,
-        invoices: 1, melts: 1, released: 1, restored: 2, signed: 16 });
+      expect(counts).toEqual({ probes: close ? 2 : 1, sent: 1, issued: 1, issueLookups: 2,
+        invoices: close ? 1 : 2, melts: 1, released: 1, restored: 2, signed: 16 });
       expect(wrongIssuer).toBe(0);
       await layouts(page, "hosted cash out confirmed");
     },

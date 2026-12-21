@@ -7,6 +7,8 @@ use fiber_types::{CkbInvoice, Currency, HashAlgorithm};
 const CENT: u128 = 1_000_000;
 const DAY: u64 = 86_400_000;
 const INVOICE_SECONDS: u64 = 900;
+const ADD_AUTHORIZATION_MS: u64 = 30 * 60_000;
+const CASH_OUT_AUTHORIZATION_MS: u64 = 10 * 60_000;
 const FEE_RATE: u128 = 5; // per thousand, also capped by the exact reviewed debit
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -126,7 +128,13 @@ impl Transfer {
                 now.checked_add(INVOICE_SECONDS * 1000).ok_or(INVALID)?,
             )
         };
-        let expires_at_ms = expires_at_ms.min(now + 600_000);
+        // An authorization can shorten the issuer's deadline, never extend it.
+        let limit = if inbound {
+            CASH_OUT_AUTHORIZATION_MS
+        } else {
+            ADD_AUTHORIZATION_MS
+        };
+        let expires_at_ms = expires_at_ms.min(now.checked_add(limit).ok_or(INVALID)?);
         let terms = PaymentAuthorization {
             payment_hash,
             hash_algorithm,

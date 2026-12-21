@@ -58,6 +58,7 @@ const DEFAULT_MINT =
   import.meta.env.VITE_MINT_URL ??
   (window.location.port === "5174" ? window.location.origin : PUBLIC_RUSD_MINT);
 const publicTestnet = import.meta.env.MODE === "public" && DEFAULT_MINT === PUBLIC_RUSD_MINT;
+const channelScreen = "fibernuts:channel-transfer-open";
 const pinnedAsset = publicTestnet && !import.meta.env.VITE_ASSET_CODE_HASH &&
   !import.meta.env.VITE_ASSET_HASH_TYPE && !import.meta.env.VITE_ASSET_ARGS ? RUSD : undefined;
 const OPERATOR_SETTLEMENT = createOperatorSettlementDeclaration({
@@ -162,6 +163,47 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   const [inFlightOperationIds, setInFlightOperationIds] = useState<Set<string>>(() => new Set());
   const snapshotRef = useRef(snapshot);
   const inFlightRef = useRef(new Set<string>());
+  const pendingChannel = hosted && snapshot.operations.filter(op =>
+    "hosted" in op && op.hosted && operationNeedsAttention(op));
+  const transfer = pendingChannel?.length === 1 ? pendingChannel[0] : undefined;
+  const transferProfile = transfer && "hosted" in transfer && transfer.hosted?.profile;
+
+  // A navigation hint only. The saved operation and signer must independently
+  // agree before the channel screen can resume a submitted payment.
+  useEffect(() => {
+    if (!hosted || hosted.returning) return;
+    try {
+      if (sessionStorage.getItem(channelScreen) !== "1") return;
+      sessionStorage.removeItem(channelScreen);
+    } catch { return; }
+    if (transferProfile) {
+      hosted.openTransfer(transferProfile);
+      setScreen("setup");
+    }
+  }, [hosted]);
+
+  useEffect(() => {
+    if (screen !== "setup" || !transferProfile) return;
+    try { sessionStorage.setItem(channelScreen, "1"); } catch { return; }
+    return () => {
+      try { sessionStorage.removeItem(channelScreen); } catch { /* Optional navigation hint. */ }
+    };
+  }, [screen, transferProfile]);
+
+  useEffect(() => {
+    if (!transferProfile || screen !== "setup" || status !== "offline") return;
+    const reconnect = () => {
+      if (navigator.onLine && !document.hidden) setReloadKey(key => key + 1);
+    };
+    const timer = window.setTimeout(reconnect, 15_000);
+    window.addEventListener("online", reconnect);
+    document.addEventListener("visibilitychange", reconnect);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", reconnect);
+      document.removeEventListener("visibilitychange", reconnect);
+    };
+  }, [screen, transferProfile, status]);
 
   const unit = wallet?.unit ?? snapshot.unit ?? choice?.unit ?? profile?.unit ?? DEFAULT_UNIT;
   const awaitingProofUnit = Boolean(choice && !snapshot.unit && snapshot.proofs.length);

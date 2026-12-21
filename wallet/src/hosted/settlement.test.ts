@@ -7,7 +7,7 @@ import { emptyWalletSnapshot } from "../lib/storage";
 import { sumProofs, type FibernutsWallet } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView } from "./channel";
 import { PUDGE, RUSD } from "./profile";
-import { addCashPlan, Settlement, type Account } from "./settlement";
+import { ADD_REVIEW_MARGIN_MS, addCashPlan, Settlement, type Account } from "./settlement";
 
 const mint = PUBLIC_RUSD_MINT;
 const proof = (amount: number, secret: string): Proof => ({
@@ -18,8 +18,13 @@ function start(inbound: boolean) {
   return inbound ? { inbound, amount: 2 } as const : { inbound, budget: 2_010_000n } as const;
 }
 
+function interruptAfterReservation(...args: Parameters<HostedChannel["dispatchPayment"]>): never {
+  expect(args[5]()).toBe(true);
+  throw new Error("synthetic interruption");
+}
+
 function fixture(inbound = true) {
-  const expires = Math.floor(Date.now() / 1000) * 1000 + 60_000;
+  const expires = Math.floor(Date.now() / 1000) * 1000 + (inbound ? 60_000 : 1_800_000);
   const request = "synthetic-invoice";
   const quote = { quote: "synthetic", amount: Amount.from(2), unit: "rusd", request, expiry: expires / 1000 };
   const melt = { ...quote, state: "UNPAID", fee_reserve: Amount.from(1) };
@@ -53,7 +58,7 @@ function fixture(inbound = true) {
     },
   };
   const payment: PaymentView = { id: "transfer", mintKey: "mint-key", amount: 2, hash: "hash", fee: inbound ? "0" : "47",
-    status: "Review", expires, inbound, prepared: null, released: false, balanced: false, finished: false };
+    status: "Review", expires, inbound, prepared: null, signedUpdates: 0, released: false, balanced: false, finished: false };
   const channel = {
     session: Symbol(), balances: { local: "3000000", remote: "3000000" },
     checkpoint: { stage: "ChannelReady", tenant: "tenant", profile: "profile", binding: { channel_id: "channel" } },
@@ -63,7 +68,9 @@ function fixture(inbound = true) {
       channel.payment = payment;
       return { invoice: request, quote: { id: quote.quote, invoice: request, expires } };
     }),
-    dispatchPayment: vi.fn(async (_point: unknown, _payment: PaymentView, _quote: PaymentQuote, digest: string) => {
+    dispatchPayment: vi.fn(async (_point: Parameters<HostedChannel["dispatchPayment"]>[0], _payment: PaymentView,
+      _quote: PaymentQuote, digest: string, _monitor: Parameters<HostedChannel["dispatchPayment"]>[4], reserve: () => boolean) => {
+      if (!reserve()) return null;
       expect(snapshot.operations).toHaveLength(1);
       expect(snapshot.proofs).toHaveLength(0);
       payment.prepared = digest;
@@ -131,6 +138,83 @@ describe("channel budgets include routing fees", () => {
 });
 
 describe("hosted settlement", () => {
+  it.each(["review", "confirmation", "evidence"])("refreshes a stale add during %s without spending", async stage => {
+    const { account, review, service, channel, payment, wallet } = fixture(false);
+    const terms = await review();
+    const original = account.snapshot();
+    const now = Date.now();
+    const newExpiry = now + 1_800_000;
+    const fresh = { id: "new-quote", invoice: "new-invoice", expires: newExpiry };
+    channel.preparePayment.mockImplementationOnce(async () => {
+      channel.payment = { ...payment, id: "new-payment", hash: "new-hash", finished: false,
+        expires: newExpiry, fee: "48" };
+      return { invoice: fresh.invoice, quote: fresh };
+    });
+    wallet.requestMint.mockResolvedValueOnce({ quote: fresh.id, request: fresh.invoice, amount: Amount.from(2),
+      unit: "rusd", state: "UNPAID", expiry: newExpiry / 1000 });
+    if (stage === "evidence") {
+      channel.dispatchPayment.mockImplementationOnce(async (...args) => {
+        vi.spyOn(Date, "now").mockReturnValue(payment.expires - ADD_REVIEW_MARGIN_MS);
+        expect(args[5]()).toBe(false);
+        return null;
+      });
+    } else payment.expires = now + (stage === "review" ? ADD_REVIEW_MARGIN_MS : -1);
+    try {
+      const next = await (stage === "review" ? service().refresh(account, terms) : service().confirm(account, terms));
+      expect(next).toMatchObject({ renewed: true, reserved: false, operation: { id: "new-payment",
+        amount: 2, quoteId: "new-quote", hosted: { routeFee: "48" } } });
+      expect(account.snapshot()).toBe(original);
+      expect(wallet.requestMint.mock.calls).toEqual([[2], [2]]);
+      expect(channel.discardOffer).toHaveBeenCalledOnce();
+      expect(channel.dispatchPayment).toHaveBeenCalledTimes(stage === "evidence" ? 1 : 0);
+      await expect(service().confirm(account, terms)).rejects.toThrow();
+      expect(channel.advancePayment).not.toHaveBeenCalled();
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it("never replaces a current, modified, reserved or submitted review", async () => {
+    const { account, channel, review, service, payment, wallet } = fixture(false);
+    const terms = await review();
+    await expect(service().refresh(account, terms)).rejects.toThrow();
+    const original = payment.expires;
+    payment.expires = Date.now();
+    await expect(service().refresh(account, { ...terms, session: Symbol() })).rejects.toThrow();
+    await expect(service().refresh(account, { ...terms, operation: { ...terms.operation, invoice: "other" } }))
+      .rejects.toThrow();
+    payment.expires = original;
+    channel.dispatchPayment.mockImplementationOnce(interruptAfterReservation);
+    await expect(service().confirm(account, terms)).rejects.toThrow("synthetic interruption");
+    payment.expires = Date.now();
+    await expect(service().refresh(account, terms)).rejects.toThrow();
+    const saved = await service().review(account);
+    await expect(service().refresh(account, saved)).rejects.toThrow();
+    payment.prepared = saved.operation.hosted.prepared;
+    await expect(service().refresh(account, terms)).rejects.toThrow();
+    expect(channel.discardOffer).not.toHaveBeenCalled();
+    expect(wallet.requestMint).toHaveBeenCalledOnce();
+  });
+
+  it("unblocks an unpaid add only after Fiber confirms cancellation and both original balances", async () => {
+    const { account, interrupt, service, payment, wallet, channel } = fixture(false);
+    wallet.checkMintQuote.mockResolvedValue({ ...await wallet.checkMintQuote(), state: "UNPAID" });
+    await interrupt();
+    payment.expires = Date.now() - 1;
+    await expect(service().reconcile(account)).rejects.toThrow("synthetic interruption");
+    payment.status = "Failed";
+    await expect(service().reconcile(account)).rejects.toThrow("synthetic interruption");
+    expect(account.snapshot().operations[0].state).toBe("awaiting_payment");
+    payment.balanced = true;
+    wallet.checkMintQuote.mockRejectedValueOnce(new TypeError("offline"));
+    await expect(service().reconcile(account)).rejects.toThrow("offline");
+    expect(payment.finished).toBe(false);
+    await service().reconcile(account);
+    expect(account.snapshot().operations[0].state).toBe("failed");
+    expect(account.snapshot().proofs).toHaveLength(0);
+    expect(channel.dispatchPayment).toHaveBeenCalledOnce();
+    expect(channel.finishPayment).toHaveBeenCalledOnce();
+    expect(wallet.completeMint).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("rechecks the mint route before quote and confirmation (inbound=%s)", async inbound => {
     const { channel, wallet, payment, account } = fixture(inbound);
     const route = { inbound: 10_000_000n, outbound: 10_000_000n };
@@ -164,6 +248,18 @@ describe("hosted settlement", () => {
     expect(channel.preparePayment).not.toHaveBeenCalled();
     expect(wallet.requestMint).not.toHaveBeenCalled();
     expect(wallet.requestMelt).not.toHaveBeenCalled();
+    expect(account.snapshot()).toBe(before);
+  });
+
+  it.each([[3, 1], [4, 0]])("explains an unaffordable cash-out reserve of %i before selecting proofs", async (fee, suggested) => {
+    const { account, review, service, wallet, channel, melt } = fixture();
+    const before = account.snapshot();
+    wallet.requestMelt.mockResolvedValue({ ...melt, fee_reserve: Amount.from(fee) });
+    await expect(review()).rejects.toMatchObject({ id: "transfer", required: 2 + fee, reserve: fee, available: 4, suggested });
+    expect(wallet.prepareMelt).not.toHaveBeenCalled();
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+    expect(wallet.executeMelt).not.toHaveBeenCalled();
+    await service().discard(account);
     expect(account.snapshot()).toBe(before);
   });
 
@@ -260,7 +356,7 @@ describe("hosted settlement", () => {
 
   it("can cancel an expired interrupted reservation once, only after unspent and unpaid checks", async () => {
     const { account, channel, interrupt, service, payment, wallet, melt } = fixture();
-    channel.dispatchPayment.mockRejectedValueOnce(new Error("synthetic interruption"));
+    channel.dispatchPayment.mockImplementationOnce(interruptAfterReservation);
     await interrupt();
     expect((await service().review(account)).reserved).toBe(true);
     payment.expires = Date.now();
@@ -283,7 +379,7 @@ describe("hosted settlement", () => {
 
   it("rechecks reserved proof keysets and excludes spendable copies before resuming a cash-out", async () => {
     const { account, channel, interrupt, service, wallet } = fixture();
-    channel.dispatchPayment.mockRejectedValueOnce(new Error("synthetic interruption"));
+    channel.dispatchPayment.mockImplementationOnce(interruptAfterReservation);
     const { operation } = await interrupt();
     const terms = await service().review(account);
     wallet.recognizesProofKeysets = proofs => proofs.length === 0;
@@ -441,7 +537,7 @@ describe("hosted settlement", () => {
 
   it.each(["Closing", "Closed"])("can cancel a saved reservation in %s without permitting dispatch", async stage => {
     const { account, channel, service, interrupt, wallet, melt } = fixture();
-    channel.dispatchPayment.mockRejectedValueOnce(new Error("synthetic interruption"));
+    channel.dispatchPayment.mockImplementationOnce(interruptAfterReservation);
     await interrupt();
     const review = await service().review(account);
     channel.checkpoint.stage = stage;

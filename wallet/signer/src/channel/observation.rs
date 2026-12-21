@@ -74,7 +74,7 @@ impl Node {
     fn bound_row(&self, journal: &Journal, state: &State) -> Result<Channel> {
         let id = hex::encode(journal.binding()?.channel_id.0);
         let (mut all, mut pending) = inventory::current(state, &self.all, &self.pending)?;
-        let row = all.remove(&id).ok_or(PENDING)?;
+        let mut row = all.remove(&id).ok_or(PENDING)?;
         if self.stopped.is_some()
             || self.unsubmitted.is_some()
             || !inventory::matches_binding(state, journal.bound(state)?, &row)
@@ -87,6 +87,7 @@ impl Node {
         {
             return Err(CONFLICT);
         }
+        journal.retire_refunds(&mut row);
         Ok(row)
     }
 
@@ -225,9 +226,12 @@ impl Journal {
     pub(crate) fn check_finished(
         &self,
         state: &State,
-        all: Option<Channel>,
+        mut all: Option<Channel>,
         pending: Option<Channel>,
     ) -> Result<()> {
+        if let Some(row) = &mut all {
+            self.retire_refunds(row);
+        }
         if let Some(row) = all.as_ref() {
             if !self.matches_actor(state, row)? || !clear(row) {
                 return Err(CONFLICT);

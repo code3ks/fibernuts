@@ -5,9 +5,11 @@ import { fmt, parseAmount, sumProofs } from "../../lib/wallet";
 import { WalletChanged } from "../../lib/storage";
 import type { PaymentView } from "../channel";
 import { SignerError } from "../profile";
-import { addCashPlan, MIN_ADD_BUDGET, type Account, type PaymentReview, type Settlement } from "../settlement";
+import { addCashPlan, ADD_REVIEW_MARGIN_MS, CashOutShortfall, MIN_ADD_BUDGET, reviewDeadline,
+  type Account, type PaymentReview, type Settlement } from "../settlement";
 import type { ChannelSetup } from "./controller";
 import { problems } from "./guidance";
+import { checkDelay, retryFor, scheduleCheck, type Retry } from "./payment-recovery";
 import { exact, needsAccess, parsePrincipal, type Progress } from "./progress";
 
 function fiberProgress(p: PaymentView) {
@@ -15,8 +17,11 @@ function fiberProgress(p: PaymentView) {
     case "Success": return "Preimage verified";
     case "Paid": return "Invoice paid";
     case "Received": return p.released ? "Release authorized · checking payment" : "Held · checking protection";
-    case "Failed": return "Stopped · checking balances";
+    case "Failed": return p.balanced ? "Cancelled" : "Cancelled · checking balances";
     case "Open": return "Waiting for payment";
+    case "Dispatched": return "Checking submission";
+    case "Created": return "Finding a route";
+    case "Inflight": return "Completing channel signatures";
     default: return "Checking payment";
   }
 }
@@ -77,8 +82,9 @@ function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] })
         op.hosted.settledFee < 0 || op.hosted.settledFee > op.quote.feeReserve))) {
     return <Notice tone="recoverable">{problems.SignerConflict}</Notice>;
   }
-  const route = cashout ? fmt(op.hosted.settledFee ?? op.quote.feeReserve) : exact(op.hosted.routeFee);
-  const channelDebit = BigInt(op.amount) * 1_000_000n + BigInt(op.hosted.routeFee);
+  const returned = !cashout && p.status === "Failed" && p.balanced && op.state === "failed";
+  const route = cashout ? fmt(op.hosted.settledFee ?? op.quote.feeReserve) : exact(returned ? 0n : op.hosted.routeFee);
+  const channelDebit = returned ? 0n : BigInt(op.amount) * 1_000_000n + BigInt(op.hosted.routeFee);
   const debit = cashout ? fmt(op.amount + (op.cashuFee ?? 0) + (op.hosted.settledFee ?? op.quote.feeReserve)) :
     exact(channelDebit);
   return (
@@ -104,12 +110,14 @@ export function Payments({ setup, view, account, ready, online }: {
 }) {
   const [inbound, choose] = useState<boolean | null>(null);
   const [amount, setAmount] = useState("");
-  const [review, setReview] = useState<PaymentReview>();
+  const [offer, setReview] = useState<PaymentReview>();
   const [, refresh] = useState(0);
-  const [error, setError] = useState<string | SignerError>("");
-  const [watching, watch] = useState(false);
+  const [error, setError] = useState<string | SignerError | CashOutShortfall>("");
+  const [failure, setFailure] = useState<{ retry?: Retry; count: number }>();
   const heading = useRef<HTMLHeadingElement>(null);
   const p = view.payment;
+  // The signer publishes the replacement before React receives its review.
+  const review = p && !p.finished && p.id === offer?.operation.id ? offer : undefined;
   const active = p && !p.finished;
   const submitted = active && p.prepared;
   const interruptedProbe = active && !submitted && !p.inbound && p.status === "Preparing";
@@ -118,6 +126,8 @@ export function Payments({ setup, view, account, ready, online }: {
   const unresolved = closing && submitted && !p.balanced;
   const { operations } = account.snapshot();
   const op = operations.find(o => o.id === p?.id && "hosted" in o && o.hosted?.profile === view.point?.profile);
+  const shortfall = error instanceof CashOutShortfall && active && p.id === error.id && p.inbound &&
+    !submitted && !op && !closing && p.status === "Review" ? error : undefined;
   const otherPending = !active && !closing && operations.some(o =>
     "hosted" in o && o.hosted && o.hosted.profile !== view.point?.profile && operationNeedsAttention(o));
   const completed = p?.finished && p.balanced;
@@ -129,7 +139,8 @@ export function Payments({ setup, view, account, ready, online }: {
   const problem = view.point?.problem;
   const reason = error instanceof SignerError ? error.reason :
     active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable" ? problem.reason : undefined;
-  const warning = typeof error === "string" && error || (reason === "InsufficientRUSD"
+  const warning = submitted && failure?.retry && failure.retry !== "protection" ? undefined :
+    typeof error === "string" && error || (reason === "InsufficientRUSD"
     ? "Check your available ecash and both sides of the channel." : reason && problems[reason]);
   const idleTitle = mode === null ? "Your balances" : label;
   const reviewTitle = closing ? "Cancel review" : review ? "Review transfer" : label;
@@ -137,46 +148,51 @@ export function Payments({ setup, view, account, ready, online }: {
 
   useEffect(() => { if (active || mode !== null) heading.current?.focus(); }, [title, active, mode]);
 
-  async function run(action: (s: Settlement) => Promise<PaymentReview | void>) {
-    setError("");
+  async function run(action: (s: Settlement) => Promise<PaymentReview | void>, editAmount?: number) {
     try {
       const next = await setup.payment(view, action);
-      watch(true);
+      setError("");
+      setFailure(undefined);
       setReview(next || undefined);
-      choose(null);
-      setAmount("");
+      choose(editAmount ? true : null);
+      setAmount(editAmount ? fmt(editAmount) : "");
     } catch (e) {
-      watch(false);
+      setFailure(previous => ({ retry: retryFor(e), count: (previous?.count ?? 0) + 1 }));
       setReview(undefined);
-      setError(e instanceof WalletChanged ? e.message : e instanceof SignerError ? e
+      setError(e instanceof WalletChanged ? e.message : e instanceof SignerError || e instanceof CashOutShortfall ? e
         : "The mint could not confirm this step. Check the amount and connection, then check the saved transfer.");
     }
   }
 
   const start = (direction: boolean) => { choose(direction); setAmount(""); setError(""); };
   const resume = () => run(s => s.reconcile(account));
-  // Keep a delayed handoff moving while the user is here. A reload or
-  // interruption needs an explicit check of the existing transfer.
-  const waitingForMint = p?.balanced && account.wallet && (op?.kind === "add" && op.state === "awaiting_payment" ||
-    op?.kind === "cashout" && op.state === "pending" && !isChangePending(op));
-  const polling = watching && submitted && !closing && (!p.balanced || waitingForMint) && !disabled;
+  // Only the original committed transfer may resume. Never replay confirmation.
+  const bound = submitted && op && "hosted" in op && op.hosted?.prepared === submitted;
+  const polling = bound && !unresolved && (!p.balanced || account.wallet || !operationNeedsAttention(op)) &&
+    (!failure || failure.retry) && !disabled;
   useEffect(() => {
     if (!polling) return;
-    const timer = window.setTimeout(() => {
-      if (!document.hidden) void resume();
-      else watch(false);
-    }, 4_000);
-    return () => window.clearTimeout(timer);
-  }, [polling, view, account]);
+    return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? 0, p.balanced), () => {
+      if (view === setup.snapshot && !needsAccess(view, Date.now())) void resume();
+    });
+  }, [polling, view, account.wallet, failure, op]);
   const draft = review?.operation ?? op;
-  const expiry = draft?.kind === "cashout" ? draft.quote.expiry : draft?.kind === "add" ? draft.expiry : undefined;
-  const deadline = active && !submitted ? Math.min(p.expires, expiry ? expiry * 1000 : Infinity) : Infinity;
-  const expired = Date.now() >= deadline;
+  const deadline = active ? reviewDeadline(p, draft) : Infinity;
+  const cutoff = deadline - (active && !p.inbound && !submitted ? ADD_REVIEW_MARGIN_MS : 0);
+  const expiring = Date.now() >= cutoff;
+  const renew = review && !review.reserved && active && !submitted && !op && !p.inbound &&
+    p.status === "Review" && !closing && expiring;
+  const refreshReview = () => review && run(s => s.refresh(account, review));
   useEffect(() => {
-    if (!Number.isFinite(deadline) || expired) return;
-    const timer = window.setTimeout(() => refresh(n => n + 1), deadline - Date.now() + 1);
-    return () => window.clearTimeout(timer);
-  }, [deadline, expired]);
+    if (!Number.isFinite(cutoff) || expiring) return;
+    return scheduleCheck(Math.max(0, cutoff - Date.now() + 1), () => refresh(n => n + 1));
+  }, [cutoff, expiring]);
+  useEffect(() => {
+    if (!renew || !review || review.renewed || disabled || !account.wallet) return;
+    return scheduleCheck(0, () => {
+      if (view === setup.snapshot && !needsAccess(view, Date.now())) void refreshReview();
+    });
+  }, [renew, review, disabled, account.wallet, view]);
   return (
     <section className="review-receipt channel-terms channel-payment" aria-label="Channel payments">
       <h3 ref={heading} tabIndex={-1}>{title}</h3>
@@ -188,30 +204,51 @@ export function Payments({ setup, view, account, ready, online }: {
       {active && <div className="review-receipt__amount">
         <strong>{fmt(p.amount)}</strong><span>RUSD · {!mode && review && !submitted ? "You receive" : label}</span>
       </div>}
-      {review && !submitted && !closing && <Terms view={view} op={review.operation} />}
+      {review && !submitted && !closing && <>
+        <Terms view={view} op={review.operation} />
+        {!expiring && <p>{review.renewed && "Invoice refreshed. Check the new fee and total. "}
+          Confirm by {new Date(cutoff).toLocaleTimeString()}.</p>}
+      </>}
       {submitted && <>
         <dl className="detail-list" aria-live="polite">
           <div><dt>Fiber</dt><dd>{fiberProgress(p)}</dd></div>
+          <div><dt>Updates signed here</dt><dd>{p.signedUpdates}</dd></div>
           <div><dt>Signed balances</dt><dd>{p.balanced ? "Confirmed" : "Waiting for both sides"}</dd></div>
           <div><dt>Mint</dt><dd>{mintProgress(op)}</dd></div>
         </dl>
         {unresolved ? <Notice tone="recoverable">
           The channel closed before both balances were confirmed. Keep this browser data and contact the operator.
           Do not pay again.
-        </Notice> : <p>{polling && "Checking automatically. "}{p.balanced
-          ? "Signing is complete. You can leave and return here to finish checking the mint."
-          : "Keep this tab open while signing. If interrupted, check this transfer here."} Do not pay again.</p>}
+        </Notice> : !bound ? <Notice tone="recoverable">{problems.SignerConflict}</Notice> : <>
+          <p aria-live="polite">{p.status === "Failed"
+            ? p.balanced ? "Channel funds are back. Checking the mint." : "Waiting for both sides to confirm the returned funds."
+            : p.balanced ? "Signing is complete. You can return here to finish checking the mint."
+            : expiring && !p.inbound && p.status !== "Success"
+              ? "The approval window ended. Checking whether the original payment settled or was cancelled."
+              : "Keep this tab open while your browser signs the channel updates."} Do not pay again.</p>
+          {!online ? <p>Checks will resume when you reconnect.</p>
+            : polling && <p>{failure?.retry === "network" ? "Connection interrupted. Retrying automatically."
+              : failure?.retry === "slow" ? "Too many requests. Retrying in a minute."
+              : "Checking automatically."}</p>}
+        </>}
       </>}
       {completed && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}
         title={p.status === "Failed" ? "Payment stopped" : p.inbound ? "Cash out complete" : "Cash added"}>
-        {fmt(p.amount)} RUSD · {mintProgress(op)}. Both channel balances are confirmed.
+        {p.status === "Failed" && !p.inbound
+          ? "Your channel balance is unchanged. No ecash was issued."
+          : <>{fmt(p.amount)} RUSD · {mintProgress(op)}. Both channel balances are confirmed.</>}
       </Notice>}
       {op && "hosted" in op && op.hosted && (submitted || (completed && mode === null)) &&
         <details><summary>Transfer costs</summary><Terms view={view} op={op as PaymentReview["operation"]} /></details>}
       {!account.wallet && <p>Waiting for the RUSD mint. Saved channel requests can still be checked.</p>}
+      {shortfall && <Notice tone="recoverable" title="Not enough ecash for the fee reserve">
+        You need at least {fmt(shortfall.required)} RUSD, including a {fmt(shortfall.reserve)} RUSD fee reserve.
+        You have {fmt(shortfall.available)} RUSD. No ecash was spent.
+      </Notice>}
       {warning && !(shortOnFees && reason === "ScopeMismatch") &&
         <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
-      {view.paying && <Notice tone="processing">Checking the saved terms and current status. Keep this tab open.</Notice>}
+      {view.paying && <Notice tone="processing">{renew ? "Refreshing the invoice. No payment was sent."
+        : submitted ? "Checking the original transfer…" : "Checking the saved terms and current status. Keep this tab open."}</Notice>}
       {otherPending ? <Notice tone="recoverable" title="A transfer on another channel needs attention">
         Open Activity and select that transfer to finish it before starting another.
       </Notice> : (!closing || active) && <div className="channel-actions">
@@ -221,7 +258,12 @@ export function Payments({ setup, view, account, ready, online }: {
               {shortOnFees ? "The amount plus routing exceeded your balance. Cancel this review and try again with fees included."
                 : "The routing fee check was interrupted. Cancel this review to try again."}
             </Notice>
-            : expired ? <p>This payment approval expired. No new payment can be sent.</p> : review ? <>
+            : shortfall ? shortfall.suggested > 0 && <Button disabled={disabled || !account.wallet}
+              onClick={() => void run(s => s.discard(account), shortfall.suggested)}>
+              Change to {fmt(shortfall.suggested)} RUSD
+            </Button>
+            : renew ? <Button disabled={disabled || !account.wallet} onClick={() => void refreshReview()}>Refresh review</Button>
+            : expiring && (p.inbound || op) ? <p>There’s too little time to pay. Cancel this review and try again.</p> : review ? <>
             <p>Confirming allows this browser to sign the channel updates for this amount and fee only.</p>
             <Button disabled={disabled || !account.wallet} onClick={() => void run(s => s.confirm(account, review))}>
               {mode ? "Confirm cash out" : "Confirm add cash"}

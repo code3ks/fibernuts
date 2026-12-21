@@ -39,6 +39,43 @@ impl ChainVerifier for Funding<'_> {
 }
 
 impl Transfer {
+    pub(super) async fn authorize_refund(
+        &self,
+        signer: &Signer,
+        row: &Channel,
+        status: &ChannelSigningStatus,
+        balances: (u128, u128),
+    ) -> Result<()> {
+        use OutboundTlcStatus::{RemoteRemoved, RemoveWaitAck, RemoveWaitPrevAck};
+        let ChannelSigningStatus::SignatureRequired {
+            transition: SendCommitmentSigned | CompleteReceivedCommitment,
+            settlement: Some(next),
+            ..
+        } = status
+        else {
+            return Ok(());
+        };
+        // RC2 can report Inflight until we sign the removal. Permit only
+        // a full return of this accepted outbound TLC. The SDK verifies the
+        // replacement in the same transaction, before any approval persists.
+        if self.status == Status::Inflight
+            && !self.terms.inbound
+            && !self.released
+            && self.accepted.is_some()
+            && matches!(row.pending_tlcs.as_slice(), [t] if matches!(t.status,
+                TlcStatus::Outbound(RemoteRemoved | RemoveWaitPrevAck | RemoveWaitAck)))
+            && (row.local_balance, row.remote_balance) == balances
+            && next.tlcs.is_empty()
+            && (next.local_amount, next.remote_amount) == balances
+        {
+            signer
+                .authorize_cancellation(self.terms.payment_hash)
+                .await
+                .map_err(|_| CONFLICT)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn release(
         &mut self,
         signer: &Signer,
