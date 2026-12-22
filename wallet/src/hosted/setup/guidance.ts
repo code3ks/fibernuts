@@ -20,6 +20,7 @@ function provider(view: Progress) {
 export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
     case "signIn": return "Retry sign-in with " + provider(view);
+    case "submit": return view.busy === "submit" ? "Submitting funding" : labels.submit;
     case "load": return view.signingUp ? "Refresh sign-in" : labels.load;
     case "wallet": return "Sign and fund with " + provider(view);
     case "disconnect": return "Disconnect " + provider(view);
@@ -89,6 +90,17 @@ export function problemMessage(issue: Problem, view: Progress) {
 
 export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
   const stage = view.point?.stage;
+  // The controller clears the last approval as soon as it starts using it.
+  // Keep the current step visible until the new checkpoint is available.
+  switch (view.busy) {
+    case "wallet":
+    case "redirect": return ["Waiting for " + provider(view), "Approve the funding transaction in your wallet or cancel there to return."];
+    case "submit": return ["Submitting funding", "Waiting for Fiber to confirm the saved transaction. Do not sign a replacement."];
+    case "reviewClose": return ["Checking the channel payout", "Review the return amount and closing fee before confirming."];
+    case "confirmClose": return ["Closing the channel", "Waiting for both signatures and the closing transaction."];
+    case "reviewPayout": return ["Checking the delayed payout", "Checking the original close and the payout to your funding account."];
+    case "confirmPayout": return ["Submitting the payout", "Keep this browser available while the payout is recorded."];
+  }
   if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
     return [stage === "Closing" ? "Waiting for settlement" : "Channel closed",
       "Check your saved transfer separately from the channel payout. Keep this browser data."];

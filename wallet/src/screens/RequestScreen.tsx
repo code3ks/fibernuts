@@ -1,14 +1,13 @@
 import { ArrowRight, CheckCircle2, RotateCcw } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
 
+import { MintProgress } from "../components/MintProgress";
 import { Button, AmountInput, FormTextarea, Notice, ProgressSteps, QrPanel, QuickAmounts, StatusBadge } from "../components/Primitives";
 import { QrScanner } from "../components/QrScanner";
 import { safeErrorMessage } from "../domain/errors";
-import type { ReceiveOperation, WalletOperation } from "../domain/operations";
+import { operationNeedsAttention, type ReceiveOperation, type WalletOperation } from "../domain/operations";
 import { createPaymentRequest, type DecodedPaymentRequest } from "../lib/payment-request";
 import { fmt, parseAmount } from "../lib/wallet";
-
-type RequestView = "create" | "present" | "receiving" | "result";
 
 export function RequestScreen({
   ticker,
@@ -30,15 +29,17 @@ export function RequestScreen({
   savedRequest?: DecodedPaymentRequest;
   onSaveRequest: (request: DecodedPaymentRequest) => void;
   onClearRequest: () => void;
-  onReceive: (token: string, note: string) => Promise<ReceiveOperation>;
+  onReceive: (token: string, note: string, onStored: (id: string) => void) => Promise<void>;
   onDone: () => void;
 }) {
-  const [view, setView] = useState<RequestView>(savedRequest ? "present" : "create");
   const [amount, setAmount] = useState(savedRequest ? fmt(savedRequest.amount) : "5.00");
   const [note, setNote] = useState(savedRequest?.description ?? "");
   const [request, setRequest] = useState<DecodedPaymentRequest | null>(savedRequest ?? null);
   const [token, setToken] = useState("");
-  const [operationId, setOperationId] = useState<string | null>(null);
+  const [operationId, setOperationId] = useState<string | null>(() => savedRequest?.id
+    ? operations.find(item => item.kind === "receive" && item.requestId === savedRequest.id &&
+      operationNeedsAttention(item))?.id ?? null
+    : null);
   const [error, setError] = useState<string | null>(null);
   const receivingRef = useRef(false);
   const operation = useMemo(
@@ -58,7 +59,6 @@ export function RequestScreen({
       onSaveRequest(created);
       setRequest(created);
       setError(null);
-      setView("present");
     } catch (reason) {
       setError(safeErrorMessage(reason, "The request could not be created."));
     }
@@ -72,16 +72,14 @@ export function RequestScreen({
         return;
       }
       receivingRef.current = true;
-      setView("receiving");
       setError(null);
       try {
-        const settled = await onReceive(value.trim(), request?.description ?? "Requested payment");
-        setOperationId(settled.id);
-        setToken("");
-        setView("result");
+        await onReceive(value.trim(), request?.description ?? "Requested payment", id => {
+          setOperationId(id);
+          setToken("");
+        });
       } catch (reason) {
         setError(safeErrorMessage(reason, "The token could not be secured."));
-        setView("present");
       } finally {
         receivingRef.current = false;
       }
@@ -99,7 +97,6 @@ export function RequestScreen({
   };
 
   const restart = () => {
-    setView("create");
     setRequest(null);
     setToken("");
     setOperationId(null);
@@ -107,28 +104,29 @@ export function RequestScreen({
     onClearRequest();
   };
 
-  if (view === "receiving") {
+  if (online && !error && operation && ["detected", "checking", "securing"].includes(operation.state)) {
+    const swapping = operation.state === "securing";
     return (
       <div className="flow-column flow-enter">
         <div className="processing-state" role="status" aria-live="polite">
           <span className="processing-state__spinner" aria-hidden="true" />
-          <h2>Securing the payment</h2>
-          <p>The token is stored first, then checked and swapped for fresh proofs at {mintName}.</p>
+          <h2>{swapping ? "Swapping for fresh proofs" : "Checking the token"}</h2>
+          <p>You can follow this payment in Activity. Keep the wallet data in this browser.</p>
         </div>
         <ProgressSteps
           steps={[
             { label: "Token stored", detail: "The recovery copy is on this device.", state: "done" },
-            { label: "Issuer checked", detail: "Mint and unit must match this wallet.", state: "active" },
-            { label: "Fresh proofs", detail: "Only this step settles the incoming payment.", state: "todo" },
+            { label: swapping ? "Issuer checked" : "Checking issuer", detail: "Mint and unit must match this wallet.", state: swapping ? "done" : "active" },
+            { label: "Fresh proofs", detail: "Only this step settles the incoming payment.", state: swapping ? "active" : "todo" },
           ]}
         />
       </div>
     );
   }
 
-  if (view === "result" && operation) {
+  if (operation) {
     const settled = operation.state === "settled";
-    const failed = ["failed", "rejected", "spent"].includes(operation.state);
+    const failed = ["failed", "rejected", "spent", "discarded"].includes(operation.state);
     return (
       <div className="flow-column flow-enter">
         <section className="result-receipt">
@@ -147,20 +145,21 @@ export function RequestScreen({
               {operation.error || "The token was rejected before settlement. It is not included in the balance."}
             </Notice>
           ) : (
-            <Notice tone="recoverable" title="Not settled yet">
-              The original token is retained in Activity so the swap can be retried. It is not counted in the balance.
-            </Notice>
+            <MintProgress operation={operation} online={online}>
+              The original token is saved in Activity. Only a successful swap adds it to your balance.
+            </MintProgress>
           )}
+          {error && !settled && !failed && <Notice tone="recoverable">{error}</Notice>}
         </section>
         <div className="split-actions">
-          <Button variant="secondary" icon={RotateCcw} onClick={restart}>Request again</Button>
-          <Button icon={CheckCircle2} onClick={onDone}>Done</Button>
+          <Button variant="secondary" icon={RotateCcw} onClick={restart}>{settled || failed ? "Request again" : "New request"}</Button>
+          <Button icon={settled ? CheckCircle2 : undefined} onClick={onDone}>{settled || failed ? "Done" : "Return to wallet"}</Button>
         </div>
       </div>
     );
   }
 
-  if (view === "present" && request) {
+  if (request) {
     return (
       <div className="flow-column flow-enter">
         <section className="request-ticket">
@@ -178,7 +177,8 @@ export function RequestScreen({
           The QR contains an amount, note, unit, and accepted mint. It contains no wallet proofs and can be shared publicly.
         </Notice>
         <div className="receive-divider"><span>After the sender pays</span></div>
-        <QrScanner label="Scan the sender's Cashu token" onResult={(value) => void receive(value)} />
+        {!online && <Notice tone="recoverable">Reconnect to the mint to secure the token.</Notice>}
+        <QrScanner label="Scan the sender's Cashu token" disabled={!online} onResult={(value) => void receive(value)} />
         <form onSubmit={submitToken} noValidate>
           <FormTextarea
             id="incoming-token"

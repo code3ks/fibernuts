@@ -73,7 +73,7 @@ export function ConnectWallet({ view, online, compact }: { view: Progress; onlin
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   const account = view.account;
-  const disabled = isOpen || !online || !!view.busy || view.paying || view.pendingReturn;
+  const disabled = isOpen || !online || !!view.busy || !!view.paying || view.pendingReturn;
   function connect() {
     setError("");
     setCopied("");
@@ -100,7 +100,7 @@ export function ConnectWallet({ view, online, compact }: { view: Progress; onlin
         <Button variant="secondary" icon={Copy} onClick={() => void copyAddress(account.address)}>
           {copied === account.address ? "Copied" : "Copy address"}
         </Button>
-        <Button variant="secondary" disabled={!!view.busy || view.paying} onClick={() => { setCopied(""); setError(""); disconnect(); }}>Disconnect</Button>
+        <Button variant="secondary" disabled={!!view.busy || !!view.paying} onClick={() => { setCopied(""); setError(""); disconnect(); }}>Disconnect</Button>
       </div>
     </>}
     <Button icon={Wallet} variant={account || compact ? "secondary" : "primary"} disabled={disabled}

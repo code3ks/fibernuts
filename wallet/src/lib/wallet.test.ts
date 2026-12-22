@@ -22,6 +22,7 @@ import {
   fmt,
   matchRestoredSignatures,
   mintQuoteIsPaid,
+  mintQuoteIsUnpaid,
   parseAmount,
   sumProofs,
   units,
@@ -190,6 +191,12 @@ describe("wallet amount helpers", () => {
     expect(mintQuoteIsPaid({ ...quote, state: undefined, amount_paid: 1000 } as never)).toBe(true);
     expect(mintQuoteIsPaid({ ...quote, amount_paid: 1000 } as never)).toBe(false);
     expect(mintQuoteIsPaid({ ...quote, state: "PAID", amount_paid: 0 } as never)).toBe(true);
+    expect(mintQuoteIsUnpaid({ ...quote, amount_paid: 0 } as never)).toBe(true);
+    expect(mintQuoteIsUnpaid({ ...quote, state: undefined, amount_paid: 0 } as never)).toBe(true);
+    expect(mintQuoteIsUnpaid({ ...quote, state: undefined, amount_paid: undefined } as never)).toBe(false);
+    expect(mintQuoteIsUnpaid(quote as never)).toBe(false);
+    expect(mintQuoteIsUnpaid({ ...quote, amount_paid: 0, amount_issued: 1 } as never)).toBe(false);
+    expect(mintQuoteIsUnpaid({ ...quote, state: "PAID", amount_paid: 0 } as never)).toBe(false);
   });
 
   it("reads token routing metadata before a keyset is trusted", () => {

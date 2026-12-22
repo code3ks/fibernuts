@@ -1,7 +1,8 @@
 import { ArrowRight, CheckCircle2, RotateCcw, Share2 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { SendOperation, WalletOperation } from "../domain/operations";
+import { presentOperation, type SendOperation, type WalletOperation } from "../domain/operations";
+import { MintProgress } from "../components/MintProgress";
 import { safeErrorMessage } from "../domain/errors";
 import { decodePaymentRequest, type DecodedPaymentRequest } from "../lib/payment-request";
 import { fmt, type PreparedSend } from "../lib/wallet";
@@ -26,6 +27,7 @@ export function PayScreen({
   mintName,
   mintUrl,
   context,
+  online,
   operations,
   onPreparePayment,
   onCreatePayment,
@@ -35,6 +37,7 @@ export function PayScreen({
   mintName: string;
   mintUrl: string;
   context: SettlementContext;
+  online: boolean;
   operations: WalletOperation[];
   onPreparePayment: (request: DecodedPaymentRequest) => Promise<OutgoingPreparation>;
   onCreatePayment: (request: DecodedPaymentRequest, preparation: OutgoingPreparation) => Promise<SendOperation>;
@@ -119,6 +122,7 @@ export function PayScreen({
   };
 
   if (view === "review" && request && preparation) {
+    const needsMint = preparation.prepared.mode !== "offline" && !online;
     return (
       <div className="flow-column flow-enter">
         <section className="review-receipt">
@@ -152,12 +156,13 @@ export function PayScreen({
           The fee covers this wallet's split and the recipient's future settlement swap. The bearer token
           leaves your spendable balance only after the token and retained proofs are stored together.
         </Notice>
+        {needsMint && <Notice tone="recoverable">Reconnect to the mint to prepare this payment.</Notice>}
         {error ? <Notice tone="failed">{error}</Notice> : null}
         <div className="split-actions split-actions--confirm">
           <Button variant="secondary" onClick={restart}>
             Cancel
           </Button>
-          <Button icon={ArrowRight} onClick={() => void confirm()}>
+          <Button icon={ArrowRight} disabled={needsMint} onClick={() => void confirm()}>
             Pay {fmt(request.amount)} {ticker}
           </Button>
         </div>
@@ -220,18 +225,18 @@ export function PayScreen({
             <span>{ticker}</span>
           </div>
           <h2>The bearer token is not ready yet</h2>
-          <Notice tone="recoverable" title="Safe to leave this screen">
-            The selected inputs and exact output secrets are stored in Activity. The wallet will retry the same
-            swap when the mint responds; it will not create a second payment.
-          </Notice>
+          <MintProgress operation={operation} online={online}>
+            The original swap is saved in Activity. You can return there without creating another payment.
+          </MintProgress>
         </section>
-        <Button icon={CheckCircle2} onClick={onDone}>View wallet</Button>
+        <Button onClick={onDone}>Return to wallet</Button>
       </div>
     );
   }
 
   if (view === "token" && operation?.token) {
     const spent = operation.state === "accepted";
+    const presentation = presentOperation(operation);
     const token = operation.token;
     const share = async () => {
       try {
@@ -251,9 +256,9 @@ export function PayScreen({
         <section className="token-receipt">
           <div className="token-receipt__head">
             <span className="eyebrow">Bearer payment</span>
-            <StatusBadge tone={spent ? "settled" : "pending"}>{spent ? "Token spent" : "Awaiting claim"}</StatusBadge>
+            <StatusBadge tone={presentation.tone}>{presentation.stateLabel}</StatusBadge>
           </div>
-          <QrPanel value={operation.token} label="Cashu token" sensitive />
+          {operation.state === "awaiting_acceptance" && <QrPanel value={operation.token} label="Cashu token" sensitive />}
           <div className="token-receipt__amount">
             <strong>{fmt(operation.amount)}</strong>
             <span>{ticker}</span>
@@ -264,23 +269,23 @@ export function PayScreen({
               The original proofs are spent. The wallet cannot identify who claimed the bearer token.
             </Notice>
           ) : (
-            <Notice tone="pending" title="Treat this code like cash">
-              Anyone who captures it can try to claim the value. Show it only to the intended recipient.
-            </Notice>
+            <MintProgress operation={operation} online={online}>
+              {operation.state === "awaiting_acceptance"
+                ? "Anyone who captures this code can try to claim it. Show it only to the intended recipient."
+                : "Keep this token in Activity. Wait for the mint’s result before sharing or reclaiming it."}
+            </MintProgress>
           )}
           {error ? <Notice tone="failed">{error}</Notice> : null}
         </section>
-        {!spent ? (
+        {operation.state === "awaiting_acceptance" ? (
           <Button variant="secondary" icon={Share2} onClick={() => void share()}>
             Share token
           </Button>
         ) : null}
         <div className="split-actions">
-          <Button variant="secondary" icon={RotateCcw} onClick={restart}>
-            Pay again
-          </Button>
-          <Button icon={CheckCircle2} onClick={onDone}>
-            Done
+          <Button variant="secondary" icon={RotateCcw} onClick={restart}>New payment</Button>
+          <Button icon={spent ? CheckCircle2 : undefined} onClick={onDone}>
+            {spent ? "Done" : "Return to wallet"}
           </Button>
         </div>
       </div>

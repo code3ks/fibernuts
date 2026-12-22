@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import type { HostedUI } from "../../App";
 import { AmountInput, Button, Notice } from "../../components/Primitives";
+import { usePendingAction } from "../../components/usePendingAction";
 import { PUBLIC_RUSD_MINT } from "../../lib/mint-profiles";
 import { mountWallet } from "../../mount";
 import { supportsSetup } from "./config";
@@ -14,7 +15,7 @@ import { FundingDetails } from "./FundingDetails";
 import { ExitDetails } from "./ExitDetails";
 import { Payments } from "./Payments";
 import { actionLabel, guidance, problemMessage, problems } from "./guidance";
-import { afterSigning, exact, nextAction, permitted, ready, type Action, type Progress } from "./progress";
+import { afterSigning, exact, nextAction, permitted, ready, watchingChannel, type Action, type Progress } from "./progress";
 import "./setup.css";
 
 // Scrub any JoyID callback before rendering the wallet or contacting a mint.
@@ -85,11 +86,14 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const [draft, setDraft] = useState(() => ({ address: view.config?.address, amount: view.estimate ? exact(view.estimate.amount) : "" }));
   const amount = draft.address === view.config?.address ? draft.amount : "";
   const heading = useRef<HTMLHeadingElement>(null);
+  const focusedStep = useRef<string>();
+  const [manualCheck, runCheck] = usePendingAction<"check">();
   const online = useAvailability(view);
   const compatible = supportsSetup(PUBLIC_RUSD_MINT, context);
   const now = Date.now();
   const action = nextAction(view, now);
   const done = online && ready(view, now);
+  const watching = online && compatible && watchingChannel(view, now);
   const [title, detail] = guidance(view, action, done);
   const busy = view.busy;
   const problem = view.point?.problem;
@@ -117,8 +121,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   }, [compatible, online, view, busy, action, signInOnConnect, canStart]);
 
   useEffect(() => {
-    if (!busy && view.point?.stage !== "ChannelPending") heading.current?.focus({ preventScroll: true });
-  }, [title, busy, view.point?.stage]);
+    if (busy || activePayment || focusedStep.current === title) return;
+    focusedStep.current = title;
+    if (!watching) heading.current?.focus({ preventScroll: true });
+  }, [title, busy, activePayment, watching]);
 
   useEffect(() => {
     if (!online || !compatible || busy || view.fault || !view.fundingCheckAt ||
@@ -130,8 +136,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   }, [view, online, compatible, action, busy]);
 
   useEffect(() => {
-    if (!online || !compatible || busy || view.paying || view.fault || action !== "check" || activePayment ||
-        (view.point?.stage === "ChannelReady" ? done : !["FundingSubmitted", "ChannelPending", "Closing"].includes(view.point?.stage ?? ""))) return;
+    if (!watching || busy) return;
     const check = () => {
       if (document.visibilityState === "visible") void setup.run(view, "check");
     };
@@ -141,13 +146,19 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       document.removeEventListener("visibilitychange", check);
       clearTimeout(timer);
     };
-  }, [view, online, compatible, action, busy, activePayment, done]);
+  }, [view, watching, busy]);
 
   const button = (command: Exclude<Action, "connect">, primary = false) => (
-    <Button key={command} variant={primary ? "primary" : "secondary"} busy={busy === command}
+    <Button key={command} variant={primary ? "primary" : "secondary"}
+      busy={busy === command && (command !== "check" || !!manualCheck)}
       disabled={!permitted(view, command, now) || (!online && command !== "disconnect") ||
         (!canStart && !["load", "disconnect", "edit"].includes(command))}
-      onClick={event => { if (event.detail <= 1) void setup.run(view, command, amount); }}>{actionLabel(command, view)}</Button>
+      onClick={event => {
+        if (event.detail > 1) return;
+        if (command === "check") {
+          void runCheck("check", () => setup.run(view, command));
+        } else void setup.run(view, command, amount);
+      }}>{actionLabel(command, view)}</Button>
   );
 
   if (!compatible) return (
@@ -170,8 +181,13 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
           Return to the wallet and check the mint connection before starting a new channel.
         </Notice>}
+      {watching ? <Notice tone="processing" title="Checking automatically">
+        This step is saved. Keep the tab open for updates, or return here to check later.
+      </Notice> : online && busy && <Notice tone="processing" title="In progress">
+        {(busy === "propose" || busy === "resume") && "Fiber is preparing the same proposal. This can take a minute. "}
+        Keep this tab open until the step finishes.</Notice>}
       {issue && (!activePayment || view.fault || action === "register") &&
-        <Notice tone="failed" title={view.config ? "Check before continuing" : "Cannot load this device"}>
+        <Notice tone="recoverable" title={view.config ? "Check before continuing" : "Cannot load this device"}>
         {problemMessage(issue, view)}
       </Notice>}
       {keyChanged && payments &&
@@ -217,27 +233,25 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
           The mint controls redemption. An online LSP proves neither liquidity nor solvency.</p>
         <p>Your wallet signs the funding transaction. This browser holds your channel key. The LSP cannot restore it.</p>
       </div>}
-      {busy ? <Notice tone="processing" title="In progress">
-        {(busy === "propose" || busy === "resume") && "Fiber is preparing the same proposal. This can take a minute. "}
-        Keep this tab open until the step finishes.</Notice>
-        : view.point && !rejected && !activePayment && !view.paying && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
+      {!busy && !watching && view.point && !rejected && !activePayment && !view.paying && !view.another && !done && !view.pendingReturn && <p className="channel-saved">
           Progress is saved in this browser. You can return here to check again.
         </p>}
       <div className="channel-actions">
-        {done && !activePayment && <Button disabled={view.paying} onClick={onDone}>Return to wallet</Button>}
-        {action !== "connect" && !preparing && !signInOnConnect &&
+        {done && !activePayment && <Button disabled={!!view.paying} onClick={onDone}>Return to wallet</Button>}
+        {busy && busy !== "check" && !preparing && busy !== "disconnect" ? button(busy, true) :
+          action !== "connect" && !preparing && !signInOnConnect &&
           (!activePayment || action === "register" || action === "load" || canObserve) &&
           button(action, !done && !activePayment)}
-        {action === "propose" && button("edit")}
+        {action === "propose" && busy !== "edit" && button("edit")}
         {permitted(view, "reviewClose", now) && button("reviewClose")}
         {view.point?.stage === "Closing" && permitted(view, "reviewPayout", now) && button("reviewPayout")}
-        {view.exit && button("cancelExit")}
-        {action === "wallet" && view.config?.provider === "joyid" && button("redirect")}
-        {action === "renew" && view.attempted && button("resume")}
+        {view.exit && busy !== "cancelExit" && button("cancelExit")}
+        {action === "wallet" && view.config?.provider === "joyid" && busy !== "redirect" && button("redirect")}
+        {action === "renew" && view.attempted && busy !== "resume" && button("resume")}
         {permitted(view, "decline", now) && button("decline")}
         {!choosing && !view.pendingReturn && !view.exit && <ConnectWallet view={view} online={online} compact />}
         {!view.account && (view.config || view.fault === "Busy") && !setup.returning && !view.exit &&
-          <Button variant="secondary" disabled={!!busy || view.paying || !online} onClick={() => setup.openSaved()}>Saved accounts</Button>}
+          <Button variant="secondary" disabled={!!busy || !!view.paying || !online} onClick={() => setup.openSaved()}>Saved accounts</Button>}
         {view.connected && action !== "signIn" && action !== "load" && (!afterSigning(view.point) || view.another) && button("disconnect")}
       </div>
     </div>
@@ -247,7 +261,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
 mountWallet({
   Entry, Screen,
   get returning() { return setup.returning; },
-  get busy() { return !!setup.snapshot.busy || !!setup.snapshot.paying; },
+  subscribe: setup.subscribe,
+  busy: () => !!setup.snapshot.busy || !!setup.snapshot.paying,
   openTransfer: profile => setup.openSaved(profile),
   leave: () => setup.leave(),
 }, ({ children }) => <WalletProvider onAccount={setup.setAccount}>{children}</WalletProvider>);

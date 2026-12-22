@@ -1,8 +1,10 @@
 import { ArrowRight, CheckCircle2, Landmark, RefreshCw } from "lucide-react";
-import { useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
+import { MintProgress } from "../components/MintProgress";
 import { Button, FormTextarea, Notice, ProgressSteps, StatusBadge } from "../components/Primitives";
 import { QrScanner } from "../components/QrScanner";
+import { usePendingAction } from "../components/usePendingAction";
 import { isChangePending, type CashOutOperation, type WalletOperation } from "../domain/operations";
 import type { SettlementContext } from "../domain/settlement-context";
 import { explainMeltError, fmt, units, type MeltQuote, type PreparedMelt } from "../lib/wallet";
@@ -27,6 +29,7 @@ export function CashOutScreen({
   context,
   online,
   operations,
+  checking,
   onQuote,
   onPrepare,
   onConfirm,
@@ -40,9 +43,10 @@ export function CashOutScreen({
   context: SettlementContext;
   online: boolean;
   operations: WalletOperation[];
+  checking: ReadonlySet<string>;
   onQuote: (invoice: string) => Promise<MeltQuote>;
   onPrepare: (quote: MeltQuote) => Promise<CashOutPreparation>;
-  onConfirm: (preparation: CashOutPreparation) => Promise<CashOutOperation>;
+  onConfirm: (preparation: CashOutPreparation, onReserved: (id: string) => void) => Promise<void>;
   onRefresh: (operation: CashOutOperation) => Promise<void>;
   onDone: () => void;
 }) {
@@ -51,38 +55,43 @@ export function CashOutScreen({
   const [quote, setQuote] = useState<MeltQuote | null>(null);
   const [preparation, setPreparation] = useState<CashOutPreparation | null>(null);
   const [operationId, setOperationId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [action, run] = usePendingAction<"quote" | "refresh">();
+  const busy = !!action;
   const [error, setError] = useState<string | null>(null);
   const confirmingRef = useRef(false);
   const operation = useMemo(
     () => operations.find((item): item is CashOutOperation => item.kind === "cashout" && item.id === operationId),
     [operationId, operations],
   );
+  useEffect(() => {
+    if (operation && !operation.error) setError(null);
+  }, [operation]);
 
   const price = async (event: FormEvent) => {
     event.preventDefault();
+    if (busy || !online) return;
     if (!invoice.trim()) {
       setError("Paste a Fiber invoice first.");
       return;
     }
-    setBusy(true);
     setError(null);
     try {
-      const result = await onQuote(invoice.trim());
-      const nextPreparation = await onPrepare(result);
-      setQuote(result);
-      setPreparation(nextPreparation);
-      setView("review");
+      await run("quote", async () => {
+        const result = await onQuote(invoice.trim());
+        const nextPreparation = await onPrepare(result);
+        setQuote(result);
+        setPreparation(nextPreparation);
+        setView("review");
+      });
     } catch (reason) {
       setError(explainMeltError(safeErrorMessage(reason, "The invoice could not be quoted.")));
-    } finally {
-      setBusy(false);
     }
   };
 
   const confirm = async () => {
-    if (!quote || !preparation || confirmingRef.current) return;
+    if (!quote || !preparation || !online || confirmingRef.current) return;
     confirmingRef.current = true;
+    let reserved = false;
     setView("dispatching");
     setError(null);
     try {
@@ -96,27 +105,26 @@ export function CashOutScreen({
         setView("review");
         return;
       }
-      const created = await onConfirm(current);
-      setOperationId(created.id);
-      setView("status");
+      await onConfirm(current, id => {
+        reserved = true;
+        setOperationId(id);
+        setView("status");
+      });
     } catch (reason) {
-      setError(safeErrorMessage(reason, "The payment could not be prepared."));
-      setView("review");
+      setError(safeErrorMessage(reason, reserved ? "Check this payment in Activity." : "The payment could not be prepared."));
+      if (!reserved) setView("review");
     } finally {
       confirmingRef.current = false;
     }
   };
 
   const refresh = async () => {
-    if (!operation) return;
-    setBusy(true);
+    if (!operation || busy || !online || checking.has(operation.id)) return;
     setError(null);
     try {
-      await onRefresh(operation);
+      await run("refresh", () => onRefresh(operation));
     } catch (reason) {
       setError(safeErrorMessage(reason, "The payment status could not be checked."));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -133,6 +141,8 @@ export function CashOutScreen({
   if (view === "status" && operation) {
     const paid = operation.state === "paid";
     const failed = operation.state === "failed";
+    const dispatching = operation.state === "dispatching";
+    const awaitingReply = dispatching || operation.state === "unknown";
     const changePending = isChangePending(operation);
     return (
       <div className="flow-column flow-enter">
@@ -141,37 +151,43 @@ export function CashOutScreen({
             {paid || changePending ? "Invoice paid" : failed ? "Payment failed" : operation.state === "unknown" ? "Status unknown" : "Payment pending"}
           </StatusBadge>
           <div className="result-receipt__amount"><strong>{fmt(operation.amount)}</strong><span>{ticker}</span></div>
-          <h2>{paid ? "Cash-out complete" : changePending ? "Change pending" : failed ? "Proofs recovered" : "Waiting for a definitive result"}</h2>
+          <h2>{paid ? "Cash-out complete" : changePending ? "Change pending" : failed ? "Proofs recovered" :
+            dispatching ? "Waiting for the mint" : "Waiting for a definitive result"}</h2>
         </section>
+        {paid ? (
+          <Notice tone="settled">The mint reported the invoice paid. Any returned change was added to your balance.</Notice>
+        ) : failed ? (
+          <Notice tone="failed">The mint reported no payment and the reserved value was recovered into fresh proofs.</Notice>
+        ) : (
+          <MintProgress operation={operation} online={online}>
+            {changePending ? "Your invoice was paid. Waiting for the mint to return your change."
+              : "The operation and reserved proofs remain stored until the mint confirms the result."}
+            {" "}Do not pay again. You can return from Activity.
+          </MintProgress>
+        )}
+        {error && !paid && !failed && !changePending ? <Notice tone="recoverable">{error}</Notice> : null}
+        <div className="split-actions">
+          {!paid && !failed ? <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} disabled={!online || checking.has(operation.id)} onClick={() => void refresh()}>Check status</Button> : <span />}
+          <Button icon={paid ? CheckCircle2 : undefined} onClick={onDone}>{paid || failed ? "Done" : "Return to wallet"}</Button>
+        </div>
         <ProgressSteps
           steps={[
             { label: "Proofs reserved", detail: "Inputs and change recovery data were stored together.", state: "done" },
             {
               label: "Mint request",
-              detail: operation.state === "unknown"
+              detail: dispatching ? "Your cash-out is saved. Waiting for the first reply." : operation.state === "unknown"
                 ? "The wallet cannot tell whether the mint accepted the request."
                 : "The mint returned an authoritative state for this request.",
-              state: operation.state === "unknown" ? "active" : failed ? "failed" : "done",
+              state: awaitingReply ? "active" : "done",
             },
-            { label: "Final result", detail: paid ? "The invoice is paid and change is stored." : changePending ? "Waiting for the mint to return your change." : failed ? "The mint confirmed failure and value was recovered." : "The mint has not returned a final state.", state: paid ? "done" : failed ? "failed" : "active" },
+            {
+              label: "Final result",
+              detail: paid ? "The invoice is paid and change is stored." : changePending ? "Waiting for the mint to return your change."
+                : failed ? "The mint confirmed failure and value was recovered." : "The mint has not returned a final state.",
+              state: paid ? "done" : failed ? "failed" : awaitingReply ? "todo" : "active",
+            },
           ]}
         />
-        {changePending ? (
-          <Notice tone="recoverable" title="Do not pay again">Your recovery data is stored on this device. You can leave this page and check again from Activity.</Notice>
-        ) : operation.state === "unknown" ? (
-          <Notice tone="recoverable" title="Do not pay again yet">The operation and reserved proofs remain stored. Check the same quote until the mint reports paid or safely failed.</Notice>
-        ) : operation.state === "pending" ? (
-          <Notice tone="pending">A pending mint response is not payment confirmation.</Notice>
-        ) : paid ? (
-          <Notice tone="settled">The mint reported the invoice paid. Any returned change was added to your balance.</Notice>
-        ) : (
-          <Notice tone="failed">The mint reported no payment and the reserved value was recovered into fresh proofs.</Notice>
-        )}
-        {error ? <Notice tone="failed">{error}</Notice> : null}
-        <div className="split-actions">
-          {!paid && !failed ? <Button variant="secondary" icon={RefreshCw} busy={busy} disabled={!online} onClick={() => void refresh()}>Check status</Button> : <span />}
-          <Button icon={CheckCircle2} onClick={onDone}>Done</Button>
-        </div>
       </div>
     );
   }
@@ -198,6 +214,7 @@ export function CashOutScreen({
         </section>
         <Notice tone="recoverable">The fee reserve is a ceiling. Unused change is recovered only after the mint returns a final response.</Notice>
         {insufficient ? <Notice tone="failed">The maximum debit is larger than your spendable balance.</Notice> : null}
+        {!online && <Notice tone="recoverable">Reconnect to the mint before confirming this cash-out.</Notice>}
         {error ? <Notice tone="failed">{error}</Notice> : null}
         <div className="split-actions split-actions--confirm">
           <Button variant="secondary" onClick={() => { setView("invoice"); setQuote(null); setPreparation(null); }}>Cancel</Button>
@@ -214,10 +231,11 @@ export function CashOutScreen({
         <h2>Pay an external Fiber invoice</h2>
         <p>Use an invoice for {ticker} from the receiving Fiber wallet. This mint cannot pay its own invoices. Leave room in your balance for the fee reserve.</p>
       </div>
-      <QrScanner label="Scan an external Fiber invoice" onResult={(value) => { setInvoice(value); setError(null); }} />
+      {!online && <Notice tone="recoverable">Reconnect to the mint to get a quote.</Notice>}
+      <QrScanner label="Scan an external Fiber invoice" disabled={busy} onResult={(value) => { setInvoice(value); setError(null); }} />
       <div className="or-divider"><span>or paste</span></div>
-      <FormTextarea id="cashout-invoice" label="External Fiber invoice" value={invoice} placeholder="fibt1... or fibd1..." rows={5} onChange={(value) => { setInvoice(value); setError(null); }} error={error ?? undefined} hint="Getting a quote does not reserve or spend proofs." />
-      <Button type="submit" icon={ArrowRight} busy={busy} disabled={!online}>Review quote</Button>
+      <FormTextarea id="cashout-invoice" label="External Fiber invoice" disabled={busy} value={invoice} placeholder="fibt1... or fibd1..." rows={5} onChange={(value) => { setInvoice(value); setError(null); }} error={error ?? undefined} hint="Getting a quote does not reserve or spend proofs." />
+      <Button type="submit" icon={ArrowRight} busy={action === "quote"} disabled={!online}>Review quote</Button>
     </form>
   );
 }

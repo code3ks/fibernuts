@@ -47,7 +47,7 @@ export function HomeScreen({
             tone="recoverable"
             title={status === "incompatible" ? "This mint is not compatible" : "Cannot reach the mint"}
             action={
-              <Button variant="secondary" icon={RefreshCw} onClick={onRetry}>
+              <Button variant="secondary" icon={RefreshCw} disabled={!navigator.onLine} onClick={onRetry}>
                 Check again
               </Button>
             }

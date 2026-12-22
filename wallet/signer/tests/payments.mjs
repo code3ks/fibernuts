@@ -90,6 +90,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       const expiry = Math.floor(Date.now() / 1000) + 900;
       let interruptProbe = !close && !refund && !benchmark;
       let expiring = !!close;
+      let pauseQuote, pauseRestore;
       const sign = outputs => outputs.map(o => {
         const key = new Uint8Array(32);
         key[31] = 1;
@@ -100,6 +101,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
         const path = new URL(req.url()).pathname;
         const quote = { amount: 1, unit: "rusd", request: data.invoice.invoice_address, expiry };
         if (path.startsWith("/v1/mint/quote/")) {
+          if (pauseQuote) await pauseQuote.promise;
           if (expiring) {
             expiring = false;
             return route.fulfill({ json: { ...quote, request: data.cancelled,
@@ -136,6 +138,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
           if (JSON.stringify(req.postDataJSON().outputs) !== JSON.stringify(change)) throw new Error("Different blanks");
           if (!restore) {
             unavailableRestores++;
+            if (pauseRestore) await pauseRestore.promise;
             return route.fulfill({ status: 503 });
           }
           counts.restored++;
@@ -194,7 +197,16 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await press(page, "Add cash from channel");
         await press(page, "Use full balance");
       }
+      if (!benchmark) pauseQuote = Promise.withResolvers();
       await press(page, "Review transfer");
+      if (pauseQuote) {
+        await expect(review).toHaveAttribute("aria-busy", "true");
+        await expect(review).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Home" })).toBeDisabled();
+        expect(counts.sent).toBe(0);
+        pauseQuote.resolve();
+        pauseQuote = undefined;
+      }
       await check("Confirm add cash");
       if (close) await expect(page.getByText(/Invoice refreshed/)).toBeVisible();
       // Exercise a full refund including the fee, and a lower successful route fee.
@@ -245,6 +257,11 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await page.evaluate(() => { window.losePayment = "send_payment"; });
       await press(page, "Confirm add cash");
       await check("Check transfer");
+      const transfer = page.getByRole("region", { name: "Channel payments" });
+      const progress = transfer.locator(".notice--processing");
+      const checkTransfer = transfer.getByRole("button", { name: "Check transfer" });
+      await expect(progress).toBeVisible();
+      await expect(transfer.getByRole("button", { name: "Confirm add cash" })).toHaveCount(0);
       expect(counts.sent).toBe(1);
       expect(await read()).toMatchObject({ balance: 0, outputs: 1 });
       await reload(true);
@@ -255,15 +272,18 @@ export function simulatedPayments(wallet, refund, benchmark) {
       // checking the short-lived interruption notice in the browser.
       await expect.poll(() => counts.signed, { intervals: [100, 250], timeout: 60_000 }).toBe(3);
       await expect(page.getByText(/Waiting for the channel service/).first()).toBeVisible();
+      await expect(progress).toBeVisible();
       expect(counts.signed).toBe(3);
       await expect(row("Updates signed here")).toHaveText("3");
       await page.context().setOffline(true);
       await check("Checks will resume when you reconnect.");
+      await expect(progress).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Check transfer" })).toBeDisabled();
       await layouts(page, "hosted add interrupted");
       await page.context().setOffline(false);
       if (refund) {
         await check("Payment stopped");
+        await expect(progress).toHaveCount(0);
         await expect(row("Your channel balance")).toHaveText("0.014 RUSD");
         await page.getByText("Transfer costs", { exact: true }).click();
         await expect(row("Fiber routing fee")).toHaveText("0.00 RUSD");
@@ -284,6 +304,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       expect(await read()).toMatchObject({ balance: 0, outputs: 1, states: ["issuing"] });
       await reload(true);
       await check("Cash added");
+      await expect(progress).toHaveCount(0);
       expect(await read()).toMatchObject({ balance: 1, states: ["settled"] });
       await layouts(page, "hosted add confirmed");
       await press(page, "Add cash from channel");
@@ -372,8 +393,22 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await check("Paid · checking change");
         // The mint can stay unavailable across any number of automatic checks.
         const beforeRetry = unavailableRestores;
+        pauseRestore = Promise.withResolvers();
+        const indicator = await progress.elementHandle();
         await expect.poll(() => unavailableRestores, { timeout: 20_000 }).toBeGreaterThan(beforeRetry);
-        await expect(page.getByRole("button", { name: "Check transfer" })).toBeEnabled();
+        await expect(checkTransfer).toBeDisabled();
+        await expect(checkTransfer).not.toHaveAttribute("aria-busy", "true");
+        await expect(progress).toBeVisible();
+        pauseRestore.resolve();
+        await expect(checkTransfer).toBeEnabled();
+        expect(await indicator.evaluate(node => node.isConnected)).toBe(true);
+        pauseRestore = Promise.withResolvers();
+        await press(page, "Check transfer");
+        await expect(checkTransfer).toHaveAttribute("aria-busy", "true");
+        await expect(progress).toBeVisible();
+        pauseRestore.resolve();
+        await expect(checkTransfer).toBeEnabled();
+        expect(await indicator.evaluate(node => node.isConnected)).toBe(true);
         expect(await read()).toEqual(pending);
       }
       expect(counts.restored).toBe(0);
@@ -381,6 +416,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await reload(!!close);
       if (close) await check("Channel closed");
       await check("Cash out complete");
+      await expect(progress).toHaveCount(0);
       if (close) {
         await check("Start another setup");
         await expect(page.getByRole("button", { name: /cash .*channel/i })).toHaveCount(0);

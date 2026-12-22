@@ -477,9 +477,12 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     }, submitted());
     await press(page, "Check status");
     await title(page, "Waiting for confirmations");
+    const monitoring = page.getByRole("status").filter({ hasText: "Checking automatically" });
+    await expect(monitoring).toBeVisible();
     await page.evaluate(() => { window.mined = true; });
     await press(page, "Check status");
     await title(page, "Waiting for the peer");
+    await expect(monitoring).toBeVisible();
     await layouts(page, "waiting");
     goOnline();
     covered = false;
@@ -488,6 +491,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     covered = true;
     await press(page, "Check status");
     await title(page, "Channel ready");
+    await expect(monitoring).toHaveCount(0);
     await layouts(page, "ready");
     if (payments) await payments.run({ page, press, layouts, install, submitted, restart, saveOther,
       close: closeWhileRecovering ? observeClose : undefined,

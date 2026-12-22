@@ -5,12 +5,12 @@ import { fmt, parseAmount, sumProofs } from "../../lib/wallet";
 import { WalletChanged } from "../../lib/storage";
 import type { PaymentView } from "../channel";
 import { SignerError } from "../profile";
-import { addCashPlan, ADD_REVIEW_MARGIN_MS, CashOutShortfall, MIN_ADD_BUDGET, reviewDeadline,
+import { addCashPlan, ADD_REVIEW_MARGIN_MS, CashOutShortfall, completed, MIN_ADD_BUDGET, reviewDeadline,
   type Account, type PaymentReview, type Settlement } from "../settlement";
 import type { ChannelSetup } from "./controller";
 import { problems } from "./guidance";
 import { checkDelay, retryFor, retryMessage, scheduleCheck, type Retry } from "./payment-recovery";
-import { exact, needsAccess, parsePrincipal, type Progress } from "./progress";
+import { exact, needsAccess, parsePrincipal, type PaymentAction, type Progress } from "./progress";
 
 function fiberProgress(p: PaymentView) {
   switch (p.status) {
@@ -42,8 +42,8 @@ function mintProgress(op?: WalletOperation) {
   return "Checking quote";
 }
 
-function AddCashAmount({ local, busy, disabled, review }: {
-  local: string; busy: boolean; disabled: boolean; review: (budget: bigint) => void;
+function AddCashAmount({ local, busy, reviewing, disabled, review }: {
+  local: string; busy: boolean; reviewing: boolean; disabled: boolean; review: (budget: bigint) => void;
 }) {
   const [input, setInput] = useState("");
   const balance = BigInt(local);
@@ -69,7 +69,7 @@ function AddCashAmount({ local, busy, disabled, review }: {
         <div className="detail-list__total"><dt>You receive</dt><dd><strong>{fmt(plan.amount)} RUSD</strong></dd></div>
       </dl>}
     </div>
-    <Button disabled={disabled || !plan} onClick={() => review(budget)}>Review transfer</Button>
+    <Button busy={reviewing} disabled={disabled || !plan} onClick={() => review(budget)}>Review transfer</Button>
   </>;
 }
 
@@ -126,14 +126,20 @@ export function Payments({ setup, view, account, ready, online }: {
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
   const unresolved = closing && submitted && !p.balanced;
   const { operations } = account.snapshot();
-  const op = operations.find(o => o.id === p?.id && "hosted" in o && o.hosted?.profile === view.point?.profile);
+  const op = operations.find((o): o is PaymentReview["operation"] =>
+    o.id === p?.id && "hosted" in o && !!o.hosted && o.hosted.profile === view.point?.profile);
+  const matches = p && op && op.hosted.prepared === p.prepared && op.amount === p.amount &&
+    (op.kind === "cashout") === p.inbound && op.hosted.routeFee === p.fee;
   const shortfall = error instanceof CashOutShortfall && active && p.id === error.id && p.inbound &&
     !submitted && !op && !closing && p.status === "Review" ? error : undefined;
   const otherPending = !active && !closing && operations.some(o =>
     "hosted" in o && o.hosted && o.hosted.profile !== view.point?.profile && operationNeedsAttention(o));
-  const completed = p?.finished && p.balanced;
-  const busy = view.paying || !!view.busy;
-  const disabled = busy || !online || needsAccess(view, Date.now());
+  const finished = p?.finished && p.balanced;
+  const settled = finished && matches && completed(op, p);
+  const running = view.paying;
+  const busy = !!running || !!view.busy;
+  const accessNeeded = needsAccess(view, Date.now());
+  const disabled = busy || !online || accessNeeded || (!!finished && !settled);
   const units = parseAmount(amount);
   const mode = active ? p.inbound : inbound;
   const label = mode ? "Cash out" : "Add cash";
@@ -149,9 +155,10 @@ export function Payments({ setup, view, account, ready, online }: {
 
   useEffect(() => { if (active || mode !== null) heading.current?.focus(); }, [title, active, mode]);
 
-  async function run(action: (s: Settlement) => Promise<PaymentReview | void>, editAmount?: number) {
+  async function run(command: PaymentAction, action: (s: Settlement) => Promise<PaymentReview | void>, editAmount?: number) {
+    if (disabled || view !== setup.snapshot) return;
     try {
-      const next = await setup.payment(view, action);
+      const next = await setup.payment(view, command, action);
       setError("");
       setFailure(undefined);
       setReview(next || undefined);
@@ -166,18 +173,21 @@ export function Payments({ setup, view, account, ready, online }: {
   }
 
   const start = (direction: boolean) => { choose(direction); setAmount(""); setError(""); };
-  const resume = () => run(s => s.reconcile(account));
+  const resume = (command: "auto" | "check") => run(command, s => s.reconcile(account));
   // Only the original committed transfer may resume. Never replay confirmation.
-  const bound = submitted && op && "hosted" in op && op.hosted?.prepared === submitted;
-  const polling = bound && !unresolved && (!p.balanced || account.wallet || !operationNeedsAttention(op)) &&
-    (!failure || failure.retry) && !disabled;
+  const bound = submitted && matches;
+  // A scheduled retry and its in-flight request are one continuous wait.
+  // Only the timer has to stop while the controller holds the operation lock.
+  const tracking = bound && !unresolved && online && !accessNeeded &&
+    (!p.balanced || account.wallet || !operationNeedsAttention(op)) && (!failure || !!failure.retry);
+  const polling = tracking && !busy;
   useEffect(() => {
     if (!polling) return;
     const checks = mintChecks.current.id === p.id ? mintChecks.current.count : 0;
     return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? checks, p.balanced), () => {
       if (view !== setup.snapshot || needsAccess(view, Date.now())) return;
       if (p.balanced) mintChecks.current = { id: p.id, count: checks + 1 };
-      void resume();
+      void resume("auto");
     });
   }, [polling, view, account.wallet, failure, op]);
   const draft = review?.operation ?? op;
@@ -186,7 +196,7 @@ export function Payments({ setup, view, account, ready, online }: {
   const expiring = Date.now() >= cutoff;
   const renew = review && !review.reserved && active && !submitted && !op && !p.inbound &&
     p.status === "Review" && !closing && expiring;
-  const refreshReview = () => review && run(s => s.refresh(account, review));
+  const refreshReview = () => review && run("refresh", s => s.refresh(account, review));
   useEffect(() => {
     if (!Number.isFinite(cutoff) || expiring) return;
     return scheduleCheck(Math.max(0, cutoff - Date.now() + 1), () => refresh(n => n + 1));
@@ -214,34 +224,38 @@ export function Payments({ setup, view, account, ready, online }: {
           Confirm by {new Date(cutoff).toLocaleTimeString()}.</p>}
       </>}
       {submitted && <>
+        {unresolved ? <Notice tone="recoverable">
+          The channel closed before both balances were confirmed. Keep this browser data and contact the operator.
+          Do not pay again.
+        </Notice> : !bound ? <Notice tone="recoverable">{problems.SignerConflict}</Notice> :
+          <Notice tone={tracking || (online && running === "check") ? "processing" : "recoverable"}
+            title={!online ? "Checks will resume when you reconnect." : accessNeeded ? "Reconnect your channel to resume."
+              : tracking ? retryMessage(failure?.retry) : running === "check" ? "Checking the saved transfer" : "Transfer pending"}>
+          {p.status === "Failed"
+            ? p.balanced ? "Channel funds are back. Checking the mint." : "Waiting for both sides to confirm the returned funds."
+            : p.balanced ? "Signing is complete. You can return here to finish checking the mint."
+            : expiring && !p.inbound && p.status !== "Success"
+              ? "The approval window ended. Checking whether the original payment settled or was cancelled."
+              : "Keep this tab open while your browser signs the channel updates."} Do not pay again.
+          </Notice>}
+        {!unresolved && <Button busy={running === "check"} disabled={disabled || !bound}
+          onClick={() => void resume("check")}>Check transfer</Button>}
         <dl className="detail-list" aria-live="polite">
           <div><dt>Fiber</dt><dd>{fiberProgress(p)}</dd></div>
           <div><dt>Updates signed here</dt><dd>{p.signedUpdates}</dd></div>
           <div><dt>Signed balances</dt><dd>{p.balanced ? "Confirmed" : "Waiting for both sides"}</dd></div>
           <div><dt>Mint</dt><dd>{mintProgress(op)}</dd></div>
         </dl>
-        {unresolved ? <Notice tone="recoverable">
-          The channel closed before both balances were confirmed. Keep this browser data and contact the operator.
-          Do not pay again.
-        </Notice> : !bound ? <Notice tone="recoverable">{problems.SignerConflict}</Notice> : <>
-          <p aria-live="polite">{p.status === "Failed"
-            ? p.balanced ? "Channel funds are back. Checking the mint." : "Waiting for both sides to confirm the returned funds."
-            : p.balanced ? "Signing is complete. You can return here to finish checking the mint."
-            : expiring && !p.inbound && p.status !== "Success"
-              ? "The approval window ended. Checking whether the original payment settled or was cancelled."
-              : "Keep this tab open while your browser signs the channel updates."} Do not pay again.</p>
-          {!online ? <p>Checks will resume when you reconnect.</p>
-            : polling && <p>{retryMessage(failure?.retry)}</p>}
-        </>}
       </>}
-      {completed && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}
+      {finished && !settled && <Notice tone="recoverable">{problems.SignerConflict}</Notice>}
+      {settled && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}
         title={p.status === "Failed" ? "Payment stopped" : p.inbound ? "Cash out complete" : "Cash added"}>
         {p.status === "Failed" && !p.inbound
           ? "Your channel balance is unchanged. No ecash was issued."
           : <>{fmt(p.amount)} RUSD · {mintProgress(op)}. Both channel balances are confirmed.</>}
       </Notice>}
-      {op && "hosted" in op && op.hosted && (submitted || (completed && mode === null)) &&
-        <details><summary>Transfer costs</summary><Terms view={view} op={op as PaymentReview["operation"]} /></details>}
+      {op && (bound || (settled && mode === null)) &&
+        <details><summary>Transfer costs</summary><Terms view={view} op={op} /></details>}
       {!account.wallet && <p>Waiting for the RUSD mint. Saved channel requests can still be checked.</p>}
       {shortfall && <Notice tone="recoverable" title="Not enough ecash for the fee reserve">
         You need at least {fmt(shortfall.required)} RUSD, including a {fmt(shortfall.reserve)} RUSD fee reserve.
@@ -249,31 +263,35 @@ export function Payments({ setup, view, account, ready, online }: {
       </Notice>}
       {warning && !(shortOnFees && reason === "ScopeMismatch") &&
         <Notice tone="recoverable" title="Check before continuing">{warning}</Notice>}
-      {view.paying && <Notice tone="processing">{renew ? "Refreshing the invoice. No payment was sent."
-        : submitted ? "Checking the original transfer…" : "Checking the saved terms and current status. Keep this tab open."}</Notice>}
+      {running && !submitted && (!finished || running === "review") && <Notice tone="processing">
+        {running === "refresh" ? "Refreshing the invoice. No payment was sent."
+          : running === "confirm" ? "Submitting this transfer. Keep this tab open."
+          : running === "cancel" || running === "change" ? "Cancelling the saved review."
+          : "Checking the amount, route and fees. No payment has been sent."}
+      </Notice>}
       {otherPending ? <Notice tone="recoverable" title="A transfer on another channel needs attention">
         Open Activity and select that transfer to finish it before starting another.
-      </Notice> : (!closing || active) && <div className="channel-actions">
-        {submitted ? !unresolved && <Button disabled={disabled} onClick={() => void resume()}>Check transfer</Button> : active ? <>
+      </Notice> : !submitted && (!closing || active) && <div className="channel-actions">
+        {active ? <>
           {closing || op?.state === "failed" ? <p>No payment was sent. Finish cancelling this review.</p>
             : interruptedProbe ? !busy && <Notice tone="recoverable" title="No payment was sent">
               {shortOnFees ? "The amount plus routing exceeded your balance. Cancel this review and try again with fees included."
                 : "The routing fee check was interrupted. Cancel this review to try again."}
             </Notice>
-            : shortfall ? shortfall.suggested > 0 && <Button disabled={disabled || !account.wallet}
-              onClick={() => void run(s => s.discard(account), shortfall.suggested)}>
+            : shortfall ? shortfall.suggested > 0 && <Button busy={running === "change"} disabled={disabled || !account.wallet}
+              onClick={() => void run("change", s => s.discard(account), shortfall.suggested)}>
               Change to {fmt(shortfall.suggested)} RUSD
             </Button>
-            : renew ? <Button disabled={disabled || !account.wallet} onClick={() => void refreshReview()}>Refresh review</Button>
+            : renew ? <Button busy={running === "refresh"} disabled={disabled || !account.wallet} onClick={() => void refreshReview()}>Refresh review</Button>
             : expiring && (p.inbound || op) ? <p>There’s too little time to pay. Cancel this review and try again.</p> : review ? <>
             <p>Confirming allows this browser to sign the channel updates for this amount and fee only.</p>
-            <Button disabled={disabled || !account.wallet} onClick={() => void run(s => s.confirm(account, review))}>
+            <Button busy={running === "confirm"} disabled={disabled || !account.wallet} onClick={() => void run("confirm", s => s.confirm(account, review))}>
               {mode ? "Confirm cash out" : "Confirm add cash"}
             </Button>
-          </> : <Button disabled={disabled || !account.wallet}
-            onClick={() => void run(s => s.review(account))}>Resume review</Button>}
-          <Button variant="secondary" disabled={disabled || (op?.kind === "cashout" && !account.wallet)}
-            onClick={() => void run(s => s.discard(account))}>
+          </> : <Button busy={running === "resume" || running === "review"} disabled={disabled || !account.wallet}
+            onClick={() => void run("resume", s => s.review(account))}>{running === "review" ? "Review transfer" : "Resume review"}</Button>}
+          <Button variant="secondary" busy={running === "cancel"} disabled={disabled || (op?.kind === "cashout" && !account.wallet)}
+            onClick={() => void run("cancel", s => s.discard(account))}>
             Cancel review
           </Button>
         </> : mode === null ? <>
@@ -285,11 +303,11 @@ export function Payments({ setup, view, account, ready, online }: {
           {mode ? <>
             <AmountInput id="transfer-amount" unit="RUSD" label="Transfer amount" value={amount} onChange={setAmount}
               hint="Use up to two decimal places." disabled={busy} />
-            <Button disabled={disabled || !account.wallet || !ready || !units}
-              onClick={() => void run(s => s.review(account, { inbound: true, amount: units! }))}>Review transfer</Button>
-          </> : view.balances ? <AddCashAmount local={view.balances.local} busy={busy}
+            <Button busy={running === "review"} disabled={disabled || !account.wallet || !ready || !units}
+              onClick={() => void run("review", s => s.review(account, { inbound: true, amount: units! }))}>Review transfer</Button>
+          </> : view.balances ? <AddCashAmount local={view.balances.local} busy={busy} reviewing={running === "review"}
             disabled={disabled || !account.wallet || !ready}
-            review={budget => void run(s => s.review(account, { inbound: false, budget }))} />
+            review={budget => void run("review", s => s.review(account, { inbound: false, budget }))} />
             : <p>Check the channel balance before adding cash.</p>}
           <Button variant="secondary" disabled={busy} onClick={() => { choose(null); setError(""); }}>Cancel</Button>
         </>}

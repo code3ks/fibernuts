@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { UnknownKeysetError, type Proof } from "@cashu/cashu-ts";
 
 import { AppShell, type MintConnectionStatus } from "./components/AppShell";
@@ -6,6 +6,8 @@ import { MintSwitcher } from "./components/MintSwitcher";
 import { safeErrorMessage } from "./domain/errors";
 import type { AppScreen } from "./domain/navigation";
 import {
+  addPaymentObserved,
+  canCheckAtMint,
   createOperationId,
   isChangePending,
   operationNeedsAttention,
@@ -36,6 +38,7 @@ import {
   MintCompatibilityError,
   asMeltQuote,
   mintQuoteIsPaid,
+  mintQuoteIsUnpaid,
   storeMeltQuote,
   sumProofs,
   units,
@@ -46,7 +49,7 @@ import {
   type PreparedSend,
 } from "./lib/wallet";
 import { ActivityScreen, OperationDetailScreen } from "./screens/ActivityScreen";
-import { AddCashScreen } from "./screens/AddCashScreen";
+import { AddCashScreen, type InvoiceRequest } from "./screens/AddCashScreen";
 import { CashOutScreen, type CashOutPreparation } from "./screens/CashOutScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { MintScreen } from "./screens/MintScreen";
@@ -135,10 +138,14 @@ export interface HostedUI {
   Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void;
     account: import("./hosted/settlement").Account }>;
   returning: boolean;
-  busy: boolean;
+  subscribe: (notify: () => void) => () => void;
+  busy: () => boolean;
   leave(): void;
   openTransfer(profile: string): void;
 }
+
+const noSubscription = () => () => {};
+const idle = () => false;
 
 export default function App({ hosted }: { hosted?: HostedUI }) {
   const [mintUrl, setMintUrl] = useState(() => loadActiveMint(DEFAULT_MINT));
@@ -154,10 +161,14 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   const [snapshot, setSnapshot] = useState<WalletSnapshot>(() => loadWalletSnapshot(mintUrl));
   const [wallet, setWallet] = useState<FibernutsWallet | null>(null);
   const [profile, setProfile] = useState<MintProfile | null>(null);
-  const [status, setStatus] = useState<MintConnectionStatus>("connecting");
+  const [mintStatus, setStatus] = useState<MintConnectionStatus>("connecting");
+  const [connected, setConnected] = useState(navigator.onLine);
+  const status = !connected && mintStatus !== "incompatible" ? "offline" : mintStatus;
+  const hostedBusy = useSyncExternalStore(hosted?.subscribe ?? noSubscription, hosted?.busy ?? idle);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [screen, setScreen] = useState<AppScreen>(hosted?.returning ? "setup" : "home");
   const [selectedOperationId, setSelectedOperationId] = useState<string | null>(null);
+  const [invoice, setInvoice] = useState<InvoiceRequest>();
   const [reloadKey, setReloadKey] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [inFlightOperationIds, setInFlightOperationIds] = useState<Set<string>>(() => new Set());
@@ -191,19 +202,30 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   }, [screen, transferProfile]);
 
   useEffect(() => {
-    if (!transferProfile || screen !== "setup" || status !== "offline") return;
+    const update = () => {
+      setConnected(navigator.onLine);
+      if (navigator.onLine && mintStatus === "offline") setReloadKey(key => key + 1);
+    };
+    window.addEventListener("offline", update);
+    window.addEventListener("online", update);
+    return () => {
+      window.removeEventListener("offline", update);
+      window.removeEventListener("online", update);
+    };
+  }, [mintStatus]);
+
+  useEffect(() => {
+    if (!transferProfile || screen !== "setup" || mintStatus !== "offline") return;
     const reconnect = () => {
       if (navigator.onLine && !document.hidden) setReloadKey(key => key + 1);
     };
     const timer = window.setTimeout(reconnect, 15_000);
-    window.addEventListener("online", reconnect);
     document.addEventListener("visibilitychange", reconnect);
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener("online", reconnect);
       document.removeEventListener("visibilitychange", reconnect);
     };
-  }, [screen, transferProfile, status]);
+  }, [screen, transferProfile, mintStatus]);
 
   const unit = wallet?.unit ?? snapshot.unit ?? choice?.unit ?? profile?.unit ?? DEFAULT_UNIT;
   const awaitingProofUnit = Boolean(choice && !snapshot.unit && snapshot.proofs.length);
@@ -541,7 +563,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   );
 
   const receiveToken = useCallback(
-    async (token: string, note: string): Promise<ReceiveOperation> => {
+    async (token: string, note: string, onStored: (id: string) => void): Promise<void> => {
       if (!wallet) throw new Error("The mint is not reachable.");
       const inspected = wallet.inspectTokenEnvelope(token);
       if (normalizeMintUrl(inspected.mint) !== normalizeMintUrl(mintUrl)) {
@@ -569,48 +591,62 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
         token: token.trim(),
       };
       persistOperation(operation);
-      return (await runLocked(operation.id, () => settleReceive(operation))) ?? operation;
+      onStored(operation.id);
+      await runLocked(operation.id, () => settleReceive(operation));
     },
     [mintUrl, persistOperation, runLocked, settlementContext, settleReceive, wallet],
   );
 
   const requestAdd = useCallback(
-    async (amount: number): Promise<AddCashOperation> => {
-      if (!wallet) throw new Error("The mint is not reachable.");
-      const quote = await runLocked("mint-quote", () => wallet.requestMint(amount));
-      if (!quote) throw new Error("An add-cash invoice is already being requested.");
-      const now = Date.now();
-      const operation: AddCashOperation = {
-        id: createOperationId(),
-        kind: "add",
-        state: "awaiting_payment",
-        amount,
-        createdAt: now,
-        updatedAt: now,
-        mintUrl,
-        unit: wallet.unit,
-        context: settlementContext,
-        quoteId: quote.quote,
-        invoice: quote.request,
-        expiry: quote.expiry ?? undefined,
-      };
-      persistOperation(operation);
-      return operation;
+    async (amount: number) => {
+      await runLocked("mint-quote", async () => {
+        setInvoice({ state: "creating", amount });
+        try {
+          if (!wallet) throw new Error("The mint is not reachable.");
+          const quote = await wallet.requestMint(amount);
+          const now = Date.now();
+          const operation: AddCashOperation = {
+            id: createOperationId(),
+            kind: "add",
+            state: "awaiting_payment",
+            amount,
+            createdAt: now,
+            updatedAt: now,
+            mintUrl,
+            unit: wallet.unit,
+            context: settlementContext,
+            quoteId: quote.quote,
+            invoice: quote.request,
+            expiry: quote.expiry ?? undefined,
+          };
+          persistOperation(operation);
+          setInvoice({ state: "ready", operationId: operation.id });
+        } catch (reason) {
+          setInvoice({ state: "failed", amount, message: safeErrorMessage(reason, "The mint invoice could not be created.") });
+        }
+      });
     },
     [mintUrl, persistOperation, runLocked, settlementContext, wallet],
   );
 
   const refreshAdd = useCallback(
-    async (operation: AddCashOperation): Promise<void> => {
+    async ({ id }: AddCashOperation): Promise<void> => {
       if (!wallet) throw new Error("The mint is not reachable.");
-      await runLocked(operation.id, async () => {
+      await runLocked(id, async () => {
+        const operation = snapshotRef.current.operations.find(item => item.id === id);
+        if (operation?.kind !== "add" || !canCheckAtMint(operation)) return;
         let latest = operation;
         try {
           const checked = await wallet.checkMintQuote(asMintQuote(operation));
           const paid = mintQuoteIsPaid(checked);
           if (!paid) {
+            if (addPaymentObserved(operation) || !mintQuoteIsUnpaid(checked)) {
+              throw new Error("The mint could not confirm the invoice status. Keep the original quote and do not pay again.");
+            }
             if (operation.expiry && operation.expiry * 1000 < Date.now()) {
               persistOperation({ ...operation, state: "expired", updatedAt: Date.now(), error: "The Fiber invoice expired before payment was observed." });
+            } else if (operation.state === "recoverable") {
+              persistOperation({ ...operation, state: "awaiting_payment", updatedAt: Date.now(), error: undefined });
             }
             return;
           }
@@ -666,7 +702,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
         } catch (reason) {
           persistOperation({
             ...latest,
-            state: "recoverable",
+            state: latest.state === "payment_observed" ? "payment_observed" : "recoverable",
             updatedAt: Date.now(),
             error: describe(reason),
           });
@@ -786,7 +822,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   );
 
   const confirmCashOut = useCallback(
-    async (preparation: CashOutPreparation): Promise<CashOutOperation> => {
+    async (preparation: CashOutPreparation, onReserved: (id: string) => void): Promise<void> => {
       if (!wallet) throw new Error("The mint is not reachable.");
       const currentProofs = snapshotRef.current.proofs;
       assertMeltQuoteAvailable(preparation.quote.quote, snapshotRef.current.operations);
@@ -814,14 +850,15 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
         keysetId: prepared.keysetId,
       };
       persistOperation(operation, prepared.keep);
+      onReserved(operation.id);
 
-      const completed = await runLocked(operation.id, async () => {
+      await runLocked(operation.id, async () => {
         try {
           const result = await wallet.executeMelt(quote, prepared);
           if (result.state === "PAID") {
             const paid = recordPaidInvoice(operation, result.change, Date.now());
             persistOperation(paid, [...snapshotRef.current.proofs, ...(result.change ?? [])]);
-            return paid;
+            return;
           }
           const unresolved: CashOutOperation = {
             ...operation,
@@ -832,7 +869,6 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
             error: result.state === "UNPAID" ? "The mint returned unpaid; check status to recover reserved value." : undefined,
           };
           persistOperation(unresolved);
-          return unresolved;
         } catch (reason) {
           const unknown: CashOutOperation = {
             ...operation,
@@ -841,10 +877,8 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
             error: describe(reason),
           };
           persistOperation(unknown);
-          return unknown;
         }
       });
-      return completed ?? operation;
     },
     [mintUrl, persistOperation, runLocked, settlementContext, wallet],
   );
@@ -1008,7 +1042,8 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   useEffect(() => {
     if (status !== "online" || !wallet) return;
     const refreshUnresolved = () => {
-      snapshotRef.current.operations.filter(operationNeedsAttention).forEach((operation) => {
+      if (!navigator.onLine) return;
+      snapshotRef.current.operations.filter(canCheckAtMint).forEach((operation) => {
         void refreshOperation(operation).catch(() => undefined);
       });
     };
@@ -1022,8 +1057,9 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   }, [refreshOperation, status, wallet]);
 
   const navigate = (next: AppScreen) => {
-    if (screen === "setup" && next !== screen && hosted?.busy) return;
+    if (screen === "setup" && next !== screen && hosted?.busy()) return;
     if (screen === "setup" && next !== screen) hosted?.leave();
+    if (screen === "add" && next !== screen && invoice?.state !== "creating") setInvoice(undefined);
     if (next !== "operation") setSelectedOperationId(null);
     setScreen(next);
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -1041,7 +1077,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   };
 
   const changeMint = (next: string) => {
-    if (inFlightRef.current.size > 0 || hosted?.busy) {
+    if (inFlightRef.current.size > 0 || hosted?.busy()) {
       setToast("Wait for the current wallet operation to finish before changing mint.");
       return;
     }
@@ -1095,17 +1131,18 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
     content = <hosted.Screen context={settlementContext} status={status} onDone={() => navigate("home")}
       account={{ wallet, context: settlementContext, snapshot: () => snapshotRef.current, save: persistOperation }} />;
   } else if (screen === "pay") {
-    content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
+    content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} online={status === "online"} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
   } else if (screen === "request") {
     content = <RequestScreen ticker={ticker} mintUrl={mintUrl} mintName={mintName} online={status === "online"} operations={orderedOperations} savedRequest={snapshot.openRequest} onSaveRequest={saveOpenRequest} onClearRequest={clearOpenRequest} onReceive={receiveToken} onDone={() => navigate("home")} />;
   } else if (screen === "add") {
     content = <AddCashScreen
       ticker={ticker} mintName={mintName} mintRange={profile?.mintRange} testHubUrl={choice?.testHubUrl}
-      online={status === "online"} operations={orderedOperations}
+      online={status === "online"} operations={orderedOperations} checking={inFlightOperationIds}
+      invoice={invoice} onClear={() => setInvoice(undefined)}
       onRequest={requestAdd} onRefresh={refreshAdd} onDone={() => navigate("home")}
     />;
   } else if (screen === "cashout") {
-    content = <CashOutScreen balance={balance} ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} online={status === "online"} operations={orderedOperations} onQuote={quoteCashOut} onPrepare={prepareCashOut} onConfirm={confirmCashOut} onRefresh={refreshCashOut} onDone={() => navigate("home")} />;
+    content = <CashOutScreen balance={balance} ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} online={status === "online"} operations={orderedOperations} checking={inFlightOperationIds} onQuote={quoteCashOut} onPrepare={prepareCashOut} onConfirm={confirmCashOut} onRefresh={refreshCashOut} onDone={() => navigate("home")} />;
   } else if (screen === "activity") {
     content = <ActivityScreen operations={orderedOperations} onOpen={openOperation} />;
   } else if (screen === "operation" && selectedOperation) {
@@ -1124,6 +1161,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
       network={settlementContext.network?.value ?? "Network not declared"}
       ticker={ticker}
       status={status}
+      navigationLocked={screen === "setup" && hostedBusy}
       onNavigate={navigate}
       onBack={() => navigate(screen === "operation" ? "activity" : "home")}
       toast={toast}

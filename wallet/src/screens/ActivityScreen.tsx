@@ -2,10 +2,12 @@ import { Activity, Eye, EyeOff, RefreshCw, RotateCcw, Trash2 } from "lucide-reac
 import { useState } from "react";
 
 import { OperationList } from "../components/OperationList";
+import { MintProgress } from "../components/MintProgress";
 import { Button, CopyButton, Notice, StatusBadge } from "../components/Primitives";
 import { SettlementFacts } from "../components/SettlementFacts";
+import { usePendingAction } from "../components/usePendingAction";
 import { safeErrorMessage } from "../domain/errors";
-import { operationGuidance, operationHasBearerSecret, presentOperation, type WalletOperation } from "../domain/operations";
+import { canCheckAtMint, operationGuidance, operationHasBearerSecret, presentOperation, type WalletOperation } from "../domain/operations";
 import { fmt, sumProofs } from "../lib/wallet";
 
 export function ActivityScreen({ operations, onOpen }: { operations: WalletOperation[]; onOpen: (operation: WalletOperation) => void }) {
@@ -52,33 +54,28 @@ export function OperationDetailScreen({
   onDiscard: (operation: WalletOperation) => Promise<void>;
 }) {
   const [revealed, setRevealed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [action, start] = usePendingAction<"refresh" | "reclaim" | "discard">();
+  const [error, setError] = useState<{ operation: WalletOperation; message: string }>();
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const presentation = presentOperation(operation);
   const guidance = operationGuidance(operation);
   const bearer = operationHasBearerSecret(operation) ? operation.token : undefined;
-  const isBusy = busy || checking;
-  const canRefresh = !("hosted" in operation) && (
-    (operation.kind === "add" && !["settled", "failed", "expired"].includes(operation.state)) ||
-    (operation.kind === "send" && !["accepted", "reclaimed"].includes(operation.state)) ||
-    (operation.kind === "receive" && !["settled", "rejected", "spent", "discarded", "failed"].includes(operation.state)) ||
-    (operation.kind === "cashout" && !["paid", "failed"].includes(operation.state)));
+  const isBusy = !!action || checking;
+  const canRefresh = canCheckAtMint(operation);
   const canReclaim = operation.kind === "send" && Boolean(operation.token) && !operation.swap && ["awaiting_acceptance", "recovery_required"].includes(operation.state);
   const canDiscard = operation.kind === "receive" && Boolean(operation.token) && !operation.swap && operation.state !== "settled";
 
-  const run = async (action: "refresh" | "reclaim" | "discard") => {
-    if (checking) return;
-    setBusy(true);
-    setError(null);
+  const run = async (command: NonNullable<typeof action>) => {
+    if (isBusy) return;
+    setError(undefined);
     try {
-      if (action === "refresh") await onRefresh(operation);
-      else if (action === "reclaim") await onReclaim(operation);
-      else await onDiscard(operation);
+      await start(command, () => {
+        if (command === "refresh") return onRefresh(operation);
+        if (command === "reclaim") return onReclaim(operation);
+        return onDiscard(operation);
+      });
     } catch (reason) {
-      setError(safeErrorMessage(reason, "The operation could not be updated."));
-    } finally {
-      setBusy(false);
+      setError({ operation, message: safeErrorMessage(reason, "The operation could not be updated.") });
     }
   };
 
@@ -95,9 +92,16 @@ export function OperationDetailScreen({
           </div>
           <StatusBadge tone={presentation.tone}>{presentation.stateLabel}</StatusBadge>
         </div>
+        <MintProgress operation={operation} online={online}>
+          You can leave this screen. Keep this browser’s wallet data until the result is confirmed.
+        </MintProgress>
+        {error?.operation === operation ? <Notice tone="recoverable">{error.message}</Notice>
+          : operation.error ? <Notice tone={canRefresh ? "recoverable" : presentation.tone}>{operation.error}</Notice> : null}
+        {canRefresh && <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"}
+          disabled={isBusy || !online} onClick={() => void run("refresh")}>Check status</Button>}
         <dl className="detail-list">
           <div><dt>Created</dt><dd>{timestamp(operation.createdAt)}</dd></div>
-          <div><dt>Last checked</dt><dd>{timestamp(operation.updatedAt)}</dd></div>
+          <div><dt>Last update</dt><dd>{timestamp(operation.updatedAt)}</dd></div>
           {operation.kind === "send" && operation.fee !== undefined ? <div><dt>Cashu proof fees</dt><dd className="mono">{fmt(operation.fee)} {ticker}</dd></div> : null}
           {operation.kind === "send" && operation.fee !== undefined ? <div className="detail-list__total"><dt>Total debit</dt><dd className="mono">{fmt(operation.amount + operation.fee)} {ticker}</dd></div> : null}
           {operation.kind === "cashout" ? <div><dt>Invoice amount</dt><dd className="mono">{fmt(operation.quote.amount)} {ticker}</dd></div> : null}
@@ -120,9 +124,6 @@ export function OperationDetailScreen({
       </section>
 
       <SettlementFacts context={operation.context} mintUrl={operation.mintUrl} unit={operation.unit} title="Stored settlement context" />
-
-      {checking ? <Notice tone="processing" title="Checking this stored operation">Duplicate actions are disabled until the current mint request finishes.</Notice> : null}
-      {operation.error ? <Notice tone={presentation.tone}>{operation.error}</Notice> : null}
 
       {bearer ? (
         <section className="bearer-secret">
@@ -150,8 +151,8 @@ export function OperationDetailScreen({
           title="Remove this bearer token?"
           action={(
             <div className="split-actions">
-              <Button variant="secondary" onClick={() => setConfirmDiscard(false)}>Keep token</Button>
-              <Button variant="danger" icon={Trash2} busy={isBusy} onClick={() => void run("discard")}>Remove token</Button>
+              <Button variant="secondary" disabled={action === "discard"} onClick={() => setConfirmDiscard(false)}>Keep token</Button>
+              <Button variant="danger" icon={Trash2} disabled={isBusy} busy={action === "discard"} onClick={() => void run("discard")}>Remove token</Button>
             </div>
           )}
         >
@@ -159,15 +160,10 @@ export function OperationDetailScreen({
         </Notice>
       ) : null}
 
-      {error ? <Notice tone="failed">{error}</Notice> : null}
-      {canRefresh || canReclaim ? (
-        <div className="split-actions">
-          {canRefresh ? <Button variant="secondary" icon={RefreshCw} busy={isBusy} disabled={!online} onClick={() => void run("refresh")}>Check status</Button> : <span />}
-          {canReclaim ? <Button variant="danger" icon={RotateCcw} busy={isBusy} disabled={!online} onClick={() => void run("reclaim")}>Reclaim if unspent</Button> : null}
-        </div>
-      ) : null}
+      {canReclaim && <Button variant="danger" icon={RotateCcw} busy={action === "reclaim"}
+        disabled={isBusy || !online} onClick={() => void run("reclaim")}>Reclaim if unspent</Button>}
       {canDiscard && !confirmDiscard ? (
-        <Button variant="danger" icon={Trash2} disabled={checking} onClick={() => setConfirmDiscard(true)}>Remove from this device</Button>
+        <Button variant="danger" icon={Trash2} disabled={isBusy} onClick={() => setConfirmDiscard(true)}>Remove from this device</Button>
       ) : null}
     </div>
   );
