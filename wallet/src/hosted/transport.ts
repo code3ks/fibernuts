@@ -200,6 +200,9 @@ export class Transport {
       if (response.status === 409) throw new SignerError("SignerConflict");
       if (response.status === 403) throw new SignerError("ScopeMismatch");
       if (response.status === 429) throw new SignerError("SlowDown");
+      if (response.status === 504 && method === "open_channel_with_external_funding") {
+        throw new SignerError("Unavailable", "proposal");
+      }
       if (response.status === 408 || response.status >= 500) throw new SignerError("Unavailable", "lsp");
       check(response.status === 200, "UnknownData");
       const body = await readJson(response) as { id: string; result: string };
@@ -218,7 +221,7 @@ export class Transport {
       return result;
     } catch (error) {
       if (signal.aborted) throw new SignerError("SignedOut");
-      if (error instanceof SignerError && error.reason !== "Unavailable") throw error;
+      if (error instanceof SignerError && (error.reason !== "Unavailable" || error.service)) throw error;
       throw new SignerError("Unavailable", "lsp");
     }
   }

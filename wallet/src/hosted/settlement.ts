@@ -194,7 +194,7 @@ const inFlight = new WeakSet<HostedChannel>();
 
 export class Settlement {
   constructor(readonly channel: HostedChannel, readonly mintKey: string, private readonly monitor: ProtectionMonitor,
-    private readonly progress?: () => void, private readonly liquidity?: () => Promise<Liquidity>) {}
+    private readonly progress?: (protectedUntil?: number) => void, private readonly liquidity?: () => Promise<Liquidity>) {}
 
   async #checkRoute(inbound: boolean, amount: number) {
     if (!this.liquidity) return;
@@ -424,10 +424,10 @@ export class Settlement {
     try {
       const series = {};
       for (let i = 0, idle = 0; i < 16 && !payment.balanced && idle < 2; i++) {
-        const action = await channel.advancePayment(channel.checkpoint!, payment, digest, this.monitor, series);
+        const { advanced, protectedUntil } = await channel.advancePayment(channel.checkpoint!, payment, digest, this.monitor, series);
         payment = this.#payment();
-        this.progress?.();
-        if (action) idle = 0;
+        this.progress?.(protectedUntil);
+        if (advanced) idle = 0;
         else if (!payment.balanced && ++idle < 2) await new Promise(resolve => setTimeout(resolve, 400));
       }
     } catch (e) {

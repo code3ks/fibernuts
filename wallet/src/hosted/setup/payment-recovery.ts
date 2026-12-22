@@ -6,7 +6,7 @@ export type Retry = "network" | "lsp" | "chain" | "mint" | "pending" | "protecti
 export function retryFor(error: unknown): Retry | undefined {
   if (error instanceof SignerError) {
     switch (error.reason) {
-      case "Unavailable": return error.service ?? "network";
+      case "Unavailable": return error.service === "proposal" ? undefined : error.service ?? "network";
       case "RecoveryRequired": return "pending";
       case "ProtectionUnavailable": return "protection";
       case "SlowDown": return "slow";

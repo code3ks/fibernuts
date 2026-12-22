@@ -52,6 +52,7 @@ services:
       ingress:
         aliases: [pudge-gateway]
     environment:
+      CKB_NODE_RPC_URL: "https://testnet.ckb.dev"
       LSP_MAX_ACTIVE_TENANTS: "20"
       LSP_MAX_WATCH_CHANNELS: "48"
       RPC_WS_LISTENING_ADDR: "127.0.0.1:8229"

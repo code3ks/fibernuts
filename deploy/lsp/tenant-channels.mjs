@@ -164,6 +164,55 @@ function checkInventory(all, pending, prior, known, node) {
   }
 }
 
+// RC2 assigns a new final ID when it retries an opening after failing to
+// construct the unsigned transaction. Keep the acceptor's receipt for each
+// attempt, including ones that never produced a proposal for the signer.
+export function openingAttempts(db, approval) {
+  db.exec(`CREATE TABLE IF NOT EXISTS opening_acceptances (
+    channel TEXT PRIMARY KEY, operation TEXT NOT NULL REFERENCES openings(operation), amount TEXT NOT NULL
+  ) STRICT`);
+  const record = db.prepare(`INSERT INTO opening_acceptances(channel,operation,amount)
+    SELECT ?,operation,? FROM openings WHERE operation=? AND signer=? AND channel IS NULL
+      AND NOT EXISTS (SELECT 1 FROM openings WHERE channel=?)
+    ON CONFLICT(channel) DO UPDATE SET amount=excluded.amount
+      WHERE operation=excluded.operation AND amount=excluded.amount`);
+  const superseded = db.prepare(`SELECT a.amount FROM opening_acceptances a JOIN openings o USING(operation)
+    WHERE a.channel=? AND o.channel IS NOT NULL AND o.channel!=a.channel AND o.proposal IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM openings WHERE channel=a.channel)`);
+  return {
+    record({ tenant, operation, key, amount }, id) {
+      requireThat(tenant === approval.tenant && channel(id) && pubkey(key) &&
+        typeof amount === "string" && /^0x[1-9a-f][0-9a-f]{0,31}$/.test(amount), 502);
+      requireThat(record.run(id, amount, operation, key, id).changes === 1, 409);
+    },
+    pending(list) {
+      requireThat(Array.isArray(list?.channels), 502);
+      const ids = new Set();
+      return { ...list, channels: list.channels.filter(row => {
+        const id = row?.channel_id;
+        requireThat(channel(id) && !ids.has(id), 409);
+        ids.add(id);
+        const accepted = superseded.get(id);
+        if (!accepted) return true;
+        // Never discard an actor, a proposal ID, or an unmatched failure.
+        // Compare the complete RC2 synthetic record, including zero balances
+        // for pending transfers. Unexpected fields must also stop recovery.
+        requireThat(rate(row.created_at) && typeof row.failure_detail === "string" && row.failure_detail.length &&
+          equal(row, {
+            channel_id: id, pubkey: approval.node, is_acceptor: false, is_public: false, is_one_way: false,
+            channel_features: "0x1", channel_outpoint: null, funding_udt_type_script: null,
+            state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" },
+            local_balance: accepted.amount, remote_balance: "0x0", offered_tlc_balance: "0x0",
+            received_tlc_balance: "0x0", pending_tlcs: [], latest_commitment_transaction_hash: null,
+            shutdown_transaction_hash: null, enabled: false, tlc_expiry_delta: "0x0",
+            tlc_fee_proportional_millionths: "0x0", created_at: row.created_at, failure_detail: row.failure_detail,
+          }), 409);
+        return false;
+      }) };
+    },
+  };
+}
+
 export function channelLedger(db, approval, profile) {
   db.exec(`CREATE TABLE IF NOT EXISTS openings (
     operation TEXT PRIMARY KEY, signer TEXT UNIQUE NOT NULL, request TEXT NOT NULL,

@@ -433,7 +433,11 @@ export class HostedChannel {
           Math.min(until, action.until));
         check(receipt === "{}", "UnknownData");
       }
-      return !!action;
+      // Only a poll with a live funding cell, an online peer, a current
+      // protection lease and fully signed balances can make this transition.
+      const current = this.payment;
+      const balanced = !action && current?.id === payment.id && current.balanced;
+      return { advanced: !!action, protectedUntil: balanced ? until : undefined };
     });
   }
 

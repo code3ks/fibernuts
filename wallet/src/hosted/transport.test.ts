@@ -32,6 +32,7 @@ async function fixture() {
     return Response.json({ id, result: JSON.stringify(result) }, { headers: { "FiberNuts-Payment-Status": "1" } });
   });
   return {
+    rpc, signal,
     status(data: unknown) { result = data; return rpc.paymentStatus(operation, channel_id, signal, payment); },
     negotiate() { return rpc.send("list_channels", { include_closed: true }, signal); }, requests, cursor,
   };
@@ -40,6 +41,21 @@ async function fixture() {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it.each([
+  ["open_channel_with_external_funding", 504, "Unavailable", "proposal"],
+  ["open_channel_with_external_funding", 503, "Unavailable", "lsp"],
+  ["open_channel_with_external_funding", 403, "ScopeMismatch", undefined],
+  ["list_channels", 504, "Unavailable", "lsp"],
+] as const)("classifies %s HTTP %s and keeps the pending cursor for recovery", async (method, code, reason, service) => {
+  const { rpc, signal, cursor } = await fixture();
+  const request = vi.fn(async () => new Response("{}", { status: code }));
+  vi.stubGlobal("fetch", request);
+  await expect(rpc.send(method, {}, signal)).rejects.toMatchObject({ reason, service });
+  expect(request).toHaveBeenCalledOnce();
+  expect(cursor.head).toBeNull();
+  expect(cursor.pending).not.toBeNull();
 });
 
 it("negotiates payment snapshots without an extra request and keeps the original RPC payloads", async () => {
@@ -63,6 +79,28 @@ it("never retries an inconsistent snapshot as a series of legacy reads", async (
     await expect(status({ ...snapshot, ...edit })).rejects.toMatchObject({ reason: "UnknownData" });
   }
   expect(requests.slice(1)).toEqual(Array(6).fill("get_payment_status"));
+});
+
+it.each([true, false])("uses a current protection lease only after both balances are signed (balanced=%s)", async balanced => {
+  const point = { stage: "ChannelReady", profile: "0xdevice", tenant: "tenant", operation,
+    binding: { channel_id, funding_tx_hash: "0x" + "ab".repeat(32) } };
+  const current = { ...payment, prepared: "digest", balanced: false };
+  const identity = { checkpoint: point, payment: current };
+  const until = Date.now() + 20_000;
+  const owner = {
+    approval: { profile: "device", tenant: point.tenant }, profile: { funding: { rpc: "https://chain.invalid" } },
+    identity: () => identity, update: vi.fn(), vault: { step: () => {
+      current.balanced = balanced;
+      return { identity, value: null };
+    } },
+    run: (work: (signal: AbortSignal) => Promise<unknown>) => work(new AbortController().signal),
+    rpc: { paymentStatus: async () => ({ node: { online: true, signing: JSON.stringify(signing) }, result: "{}" }) },
+  };
+  const channel = new HostedChannel(owner as unknown as ConstructorParameters<typeof HostedChannel>[0]);
+  vi.spyOn(ChainReader.prototype, "payment").mockResolvedValue({} as Awaited<ReturnType<ChainReader["payment"]>>);
+  const result = await channel.advancePayment(channel.checkpoint!, channel.payment!, "digest",
+    async () => ({ protected_until: until, operation, binding: point.binding }));
+  expect(result).toEqual({ advanced: false, protectedUntil: balanced ? until : undefined });
 });
 
 it.each(["ChainConflict", "ScopeMismatch", "SlowDown"] as const)(

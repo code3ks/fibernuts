@@ -255,7 +255,17 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
       if (outages) window.proposalOutages = outages;
       else window.losePayment = "open_channel_with_external_funding";
     }, method === "aborted" ? 5 : method === "interrupted" ? 2 : 0);
+    if (method === "interrupted") await page.evaluate(() => { window.proposalTimeout = true; });
     await press(page, "Request proposal");
+    if (method === "interrupted") {
+      await expect(page.getByText(/couldn’t prepare the funding transaction/)).toBeVisible();
+      await expect(page.getByText(/Check the CKB testnet network/)).toHaveCount(0);
+      expect(await page.evaluate(() => window.proposalOutages)).toBe(2);
+      expect(counts()).toMatchObject({ opens: 1, signatures: 0, submissions: 0 });
+      await press(page, "Resume proposal");
+      await title(page, "Checking your proposal");
+      await expect(page.getByText(/couldn’t prepare the funding transaction/)).toHaveCount(0);
+    }
     if (method === "aborted") {
       await expect(page.getByText(/Resume to check the same request/)).toBeVisible({ timeout: 15_000 });
       expect(await page.evaluate(() => window.proposalOutages)).toBe(1);

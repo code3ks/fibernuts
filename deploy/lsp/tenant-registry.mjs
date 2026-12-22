@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual as equal } from "node:util";
 
 import { asset, channel, Denied, digest, fields, genesis, hash, requireThat } from "./tenant-scope.mjs";
-import { channelMethods, channelLedger } from "./tenant-channels.mjs";
+import { channelMethods, channelLedger, openingAttempts } from "./tenant-channels.mjs";
 import { paymentMethods, paymentLedger } from "./tenant-payments.mjs";
 export { Denied };
 
@@ -159,6 +159,7 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
   const opening = channels === true ? channelLedger(db, approval, profile) : null;
+  const attempts = opening && openingAttempts(db, approval);
   const payments = opening && mintNode !== undefined ? paymentLedger(db, approval, mintNode) : null;
   const get = db.prepare("SELECT * FROM device WHERE id=1");
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
@@ -208,6 +209,7 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
     try {
       const result = await rpc(method, params, token, guard);
       requireThat(Date.now() < state.bearer_expires, 401);
+      if (attempts && method === "list_channels" && params.only_pending) return attempts.pending(result);
       return result;
     } catch (error) {
       if (error instanceof Denied && error.status === 401 && Date.now() < state.bearer_expires &&
@@ -220,6 +222,7 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
 
   return {
     close: () => db.close(),
+    noteAcceptance: attempts?.record,
     watchedTransaction(operation, id) {
       const row = db.prepare("SELECT proposal FROM openings WHERE operation=? AND channel=?").get(operation, id);
       requireThat(row?.proposal, 409);

@@ -31,6 +31,7 @@ function reader(reply: (method: string, param: unknown) => unknown) {
     const body = JSON.parse(raw);
     const respond = ({ method, id, params }: { method: string; id: number; params: unknown[] }) => {
       const result = reply(method, params[0]) ?? (method === "get_tip_block_number" ? "0x13" :
+        method === "get_tip_header" ? { number: "0x13", hash: "0x" + "4".repeat(64) } :
         method === "get_block_hash" ? params[0] === "0x0" ? PUDGE : "0x" + "4".repeat(64) : null);
       return { jsonrpc: "2.0", id, result };
     };
@@ -177,9 +178,10 @@ describe("commitment withdrawal", () => {
       spend.transaction.outputs = [commitment];
       const parent = mined(child, point(origin));
       parent.transaction.outputs = [commitment];
-      let tips = 0, searches = 0;
+      let searches = 0;
       const chain = reader((method, param) => {
-        if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+        if (method === "get_tip_header") return { number: "0x13", hash: id("5") };
+        if (method === "get_block_hash" && param === "0x13") return id(state === "reorg" ? "6" : "5");
         if (method === "get_transaction") {
           if (param === funding) return mined(funding, coin.out_point);
           if (state === "unmined") return { ...spend, tx_status: { status: "pending" } };
@@ -238,6 +240,7 @@ describe("wallet cell discovery", () => {
     let tips = 0, genesis = 0;
     const chain = reader((method, param) => {
       if (method === "get_block_hash" && param === "0x0") genesis++;
+      if (method === "get_tip_header") { tips++; return { number: "0x13", hash: id("5") }; }
       if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
       if (method === "get_cells") return { objects: [code] };
       if (method === "get_live_cell") {
@@ -301,7 +304,7 @@ describe("independent CKB observations", () => {
   it("retries one interrupted read at the same provider and checks the original tip", async () => {
     let attempts = 0, tips = 0;
     const chain = reader((method, param) => {
-      if (method === "get_block_hash" && param === "0x13") tips++;
+      if (method === "get_tip_header" || (method === "get_block_hash" && param === "0x13")) tips++;
       if (method === "get_live_cell") {
         if (!attempts++) throw new TypeError("Disconnected");
         return { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
@@ -324,22 +327,18 @@ describe("independent CKB observations", () => {
   });
 
   it("checks inputs in bounded groups and preserves transaction order despite out-of-order replies", async () => {
-    const cells = Array.from({ length: 7 }, (_, i) => ({ ...coin, out_point: point(id(String(i))) }));
+    const cells = Array.from({ length: 7 }, (_, i) => ({ ...coin, out_point: point(id(String(i))), data: "0x0" + i }));
     const tx = { ...transaction(coin.out_point), inputs: cells.map(c => ({ since: "0x0", previous_output: c.out_point })) };
-    const chain = reader(method => method === "get_live_cell"
-      ? { status: "live", cell: { output: coin.output, data: { content: coin.data } } } : undefined);
-    const original = fetch;
-    let active = 0, peak = 0;
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      const { method, params } = JSON.parse(String(init.body));
-      if (method !== "get_live_cell") return original(url, init);
-      peak = Math.max(peak, ++active);
-      await new Promise(resolve => setTimeout(resolve, params[0].tx_hash === id("0") ? 15 : 1));
-      active--;
-      return original(url, init);
+    const chain = reader((method, param) => {
+      if (method !== "get_live_cell") return;
+      const cell = cells.find(c => c.out_point.tx_hash === (param as OutPoint).tx_hash)!;
+      return { status: "live", cell: { output: cell.output, data: { content: cell.data } } };
     });
     expect((await chain.inputs(tx, cells)).inputs).toEqual(cells);
-    expect(peak).toBe(4);
+    const batches = vi.mocked(fetch).mock.calls.map(([, init]) =>
+      JSON.parse(String(init?.body)).map((q: { method: string }) => q.method));
+    expect(batches).toEqual([["get_block_hash", "get_tip_header"], Array(4).fill("get_live_cell"),
+      Array(3).fill("get_live_cell"), ["get_block_hash", "get_tip_block_number"]]);
   });
 
   it("checks the genesis before sending any public outpoints", async () => {
@@ -410,12 +409,11 @@ describe("independent CKB observations", () => {
   });
 
   it.each(["block", "tip", "hash"])("rejects inconsistent %s evidence", async change => {
-    let calls = 0;
     const chain = reader((method, param) => {
       if (method === "get_transaction") return mined(id(change === "hash" ? "b" : "a"), coin.out_point);
       if (method === "get_live_cell") return { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
       if (method === "get_block_hash" && param !== "0x0" && change === "block") return id("7");
-      if (method === "get_tip_block_number" && ++calls === 2 && change === "tip") return "0x10";
+      if (method === "get_tip_block_number" && change === "tip") return "0x10";
     });
     await expect(chain.scan(binding, [coin])).rejects.toMatchObject({ reason: "ChainConflict" });
   });

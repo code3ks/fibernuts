@@ -116,34 +116,40 @@ export class ChainReader {
   }
 
   private async anchorTip() {
-    const genesis = await this.rpc<string>("get_block_hash", "0x0");
+    // Both queries are public. Verify the network before sending a wallet
+    // script or outpoint, and pin the height and hash from the same header.
+    const [genesis, header] = await this.read<[string, Header]>(["get_block_hash", "0x0"], ["get_tip_header"]);
     check(genesis === PUDGE, "ScopeMismatch");
-    const height = await this.rpc<string>("get_tip_block_number");
-    this.tip = quantity(height);
+    this.tip = quantity(header?.number);
     check(this.tip > 0, "ChainConflict");
-    // Live inputs have no mined transaction to anchor. Recheck the original
-    // tip at its height even if the chain grows during the scan.
-    const block = await this.rpc<string>("get_block_hash", height);
-    hash(block);
+    hash(header.hash);
     this.anchors.clear();
-    this.anchors.set(height, block);
+    this.anchors.set(header.number, header.hash);
     return genesis;
   }
 
   private async verifyAnchors() {
     const anchors = [...this.anchors];
-    for (let i = 0; i < anchors.length; i += 2) {
-      await Promise.all(anchors.slice(i, i + 2).map(async ([height, block]) => {
-        check(await this.rpc("get_block_hash", height) === block, "ChainConflict");
-      }));
+    check(anchors.length > 0, "ChainConflict");
+    for (let i = 0; i < anchors.length; i += 4) {
+      const group = anchors.slice(i, i + 4);
+      const queries = group.map(([height]): Query => ["get_block_hash", height]);
+      const last = i + group.length === anchors.length;
+      if (last) queries.push(["get_tip_block_number"]);
+      const replies = await this.read<string[]>(...queries);
+      check(group.every(([, block], j) => replies[j] === block), "ChainConflict");
+      if (last) check(quantity(replies[group.length]) >= this.tip, "ChainConflict");
     }
-    check(quantity(await this.rpc("get_tip_block_number")) >= this.tip, "ChainConflict");
+  }
+
+  private liveQuery(point: OutPoint, pool: boolean): Query {
+    hash(point?.tx_hash);
+    check(quantity(point.index) <= 0xffffffff, "UnknownData");
+    return ["get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true, pool];
   }
 
   private async live(point: OutPoint, pool = false): Promise<Cell | null> {
-    hash(point?.tx_hash);
-    check(quantity(point.index) <= 0xffffffff, "UnknownData");
-    const result = await this.rpc<LiveCell>("get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true, pool);
+    const [result] = await this.read<[LiveCell]>(this.liveQuery(point, pool));
     return this.cell(point, result);
   }
 
@@ -156,7 +162,10 @@ export class ChainReader {
   private async liveInputs(points: OutPoint[]) {
     const cells: (Cell | null)[] = [];
     for (let i = 0; i < points.length; i += 4) {
-      cells.push(...await Promise.all(points.slice(i, i + 4).map(point => this.live(point, true))));
+      const group = points.slice(i, i + 4);
+      const queries = group.map(point => this.liveQuery(point, true));
+      const replies = await this.read<LiveCell[]>(...queries);
+      cells.push(...group.map((point, j) => this.cell(point, replies[j])));
     }
     return cells;
   }

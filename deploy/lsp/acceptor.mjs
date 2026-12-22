@@ -51,7 +51,7 @@ export function acceptor({ registered, rpc, limit, script = rusd }) {
         // Only reserve CKB. The account supplies all of the channel's RUSD.
         const result = await rpc("accept_channel", { temporary_channel_id: id, funding_amount: "0x0" });
         requireThat(channel(result.channel_id), 502);
-        return;
+        return result.channel_id;
       }
     } finally { waiting.delete(peer); }
   };
@@ -86,8 +86,9 @@ if (import.meta.main) {
         !req.headers.origin && req.socket.remoteAddress === "127.0.0.1");
       let body = "";
       for await (const part of req) { body += part; requireThat(body.length < 512); }
-      await accept(JSON.parse(body), stop.signal);
-      res.writeHead(204).end();
+      const id = await accept(JSON.parse(body), stop.signal);
+      if (id) res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ channel_id: id }));
+      else res.writeHead(204).end();
     } catch { res.writeHead(503).end(); }
   });
   server.listen(8096, "127.0.0.1");

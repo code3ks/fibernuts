@@ -137,14 +137,21 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
         }
         if (name === "open_channel_with_external_funding" && accept) {
           const stop = new AbortController();
-          const pending = accept({ tenant, operation: params.intent.operation,
-            key: request.external_channel_signer.base_public_keys.tlc_base_key, amount: request.funding_amount },
-            stop.signal).catch(() => {});
-          try { return await rpc(name, request, credential, guard); }
-          finally {
-            stop.abort();
-            await pending;
-          }
+          const binding = { tenant, operation: params.intent.operation,
+            key: request.external_channel_signer.base_public_keys.tlc_base_key, amount: request.funding_amount };
+          // Acceptance precedes CKB construction. Record it immediately, even
+          // if the unsigned proposal times out or the browser disconnects.
+          const acceptance = accept(binding, stop.signal).catch(() => undefined).then(id => {
+            if (id !== undefined) client.noteAcceptance(binding, id);
+            return id;
+          });
+          const proposal = Promise.resolve().then(() => rpc(name, request, credential, guard))
+            .finally(() => stop.abort());
+          const [accepted, opened] = await Promise.allSettled([acceptance, proposal]);
+          if (accepted.status === "rejected") throw accepted.reason;
+          if (opened.status === "rejected") throw opened.reason;
+          requireThat(!accepted.value || accepted.value === opened.value.channel_id, 409);
+          return opened.value;
         }
         return rpc(name, request, credential, guard);
       };

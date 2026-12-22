@@ -225,6 +225,10 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           throw new Error("Synthetic disconnect before dispatch");
         }
         const response = await send(url, init);
+        if (method === "open_channel_with_external_funding" && response.ok && window.proposalTimeout) {
+          window.proposalTimeout = false;
+          return Response.json({}, { status: 504 });
+        }
         if (method === "open_channel_with_external_funding" && response.ok && window.proposalOutages > 0) {
           window.proposalOutages--;
           return Response.json({}, { status: 503 });
