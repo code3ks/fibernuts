@@ -68,7 +68,7 @@ export function MintScreen({
           <div><dt>Public key</dt><dd className="mono detail-list__clip">{profile?.pubkey || "Unavailable"}</dd></div>
         </dl>
         {connectionError ? <Notice tone="recoverable" title={status === "incompatible" ? "Mint is incompatible" : "Mint could not be reached"}>{connectionError}</Notice> : null}
-        <Button variant="secondary" icon={RefreshCw} onClick={onRetry}>Check connection</Button>
+        <Button variant="secondary" icon={RefreshCw} busy={status === "connecting"} disabled={!navigator.onLine} onClick={onRetry}>Check connection</Button>
       </div>
 
       <aside className="mint-layout__aside">

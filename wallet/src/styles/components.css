@@ -284,6 +284,11 @@
   opacity: 0.48;
 }
 
+.button[aria-busy="true"] {
+  cursor: progress;
+  opacity: 1;
+}
+
 .button--accent {
   background: var(--accent);
 }
@@ -332,6 +337,10 @@
 .button__spinner,
 .processing-state__spinner {
   animation: spin 900ms linear infinite;
+}
+
+:is(.mobile-nav__item, .desktop-nav__item, .sidebar-mint, .desktop-mint-chip, .back-button, .quick-amounts button):disabled {
+  opacity: 0.55;
 }
 
 @keyframes spin {

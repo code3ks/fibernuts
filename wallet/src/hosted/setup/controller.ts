@@ -9,7 +9,7 @@ import { check, sha256, SignerError, type HostedProfile } from "../profile";
 import { Settlement } from "../settlement";
 import { Vault } from "../vault";
 import { walletOptions, type SetupConfig, type WalletId } from "./config";
-import { needsAccess, parsePrincipal, permitted, terminal, type Action, type Progress, type SetupFault } from "./progress";
+import { needsAccess, parsePrincipal, permitted, terminal, type Action, type PaymentAction, type Progress, type SetupFault } from "./progress";
 
 export interface WalletAccount {
   selection: symbol;
@@ -191,17 +191,17 @@ export class ChannelSetup {
     account?.disconnect();
   }
 
-  async payment<T>(view: Progress, run: (service: Settlement) => Promise<T>) {
+  async payment<T>(view: Progress, action: PaymentAction, run: (service: Settlement) => Promise<T>) {
     const config = this.#config;
     const channel = this.#client?.channel;
     check(view === this.#state && channel && config?.mintNode && !view.busy && !view.paying && !view.exit, "Busy");
-    this.#publish({ paying: true, fault: undefined });
+    this.#publish({ paying: action, fault: undefined });
     try {
       return await run(new Settlement(channel, config.mintNode, config.monitor, () => this.#publish({}),
         () => routeLiquidity(config.profile.funding!.monitor!)));
     } finally {
       if (this.#switchPending) this.#applyAccount();
-      else this.#publish({ paying: false });
+      else this.#publish({ paying: undefined });
     }
   }
 
@@ -429,6 +429,7 @@ export class ChannelSetup {
         const signed = channel.checkpoint;
         check(signed?.stage === "FundingDispatchRecorded" && signed.operation === point.operation &&
           generation === this.#generation && this.#wallet === wallet, "SignerConflict");
+        this.#publish({ busy: "submit" });
         return this.#observe(client, signed, true);
       }
       case "check":

@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button, Notice } from "./Primitives";
 
-export function QrScanner({ label, onResult }: { label: string; onResult: (value: string) => void }) {
+export function QrScanner({ label, onResult, disabled }: {
+  label: string; onResult: (value: string) => void; disabled?: boolean;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const deliveredRef = useRef(false);
@@ -13,6 +15,10 @@ export function QrScanner({ label, onResult }: { label: string; onResult: (value
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (disabled) {
+      setStarted(false);
+      return;
+    }
     if (!started || !videoRef.current) return;
     let cancelled = false;
     deliveredRef.current = false;
@@ -55,7 +61,7 @@ export function QrScanner({ label, onResult }: { label: string; onResult: (value
       controlsRef.current?.stop();
       controlsRef.current = null;
     };
-  }, [onResult, started]);
+  }, [onResult, started, disabled]);
 
   const stop = () => {
     controlsRef.current?.stop();
@@ -70,7 +76,7 @@ export function QrScanner({ label, onResult }: { label: string; onResult: (value
         <ScanLine size={30} aria-hidden="true" />
         <strong>{label}</strong>
         <p>The camera starts only after you choose to scan. You can always paste the code instead.</p>
-        <Button icon={Camera} onClick={() => setStarted(true)}>
+        <Button icon={Camera} disabled={disabled} onClick={() => setStarted(true)}>
           Start camera
         </Button>
         {status === "blocked" && error ? (

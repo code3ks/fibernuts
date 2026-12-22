@@ -168,7 +168,7 @@ function credit(account: Account, op: Transfer, next: WalletOperation, proofs: P
   account.save(next, combined);
 }
 
-function completed(op: Transfer, payment: PaymentView) {
+export function completed(op: Transfer, payment: PaymentView) {
   return payment.balanced && (payment.status === "Failed" ? op.state === "failed" && !payment.released :
     op.kind === "add" ? payment.status === "Success" && op.state === "settled" :
       payment.status === "Paid" && payment.released && op.state === "paid");

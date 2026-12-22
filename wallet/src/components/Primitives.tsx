@@ -134,11 +134,13 @@ export function AmountInput({
   );
 }
 
-export function QuickAmounts({ values, onSelect }: { values: string[]; onSelect: (value: string) => void }) {
+export function QuickAmounts({ values, onSelect, disabled }: {
+  values: string[]; onSelect: (value: string) => void; disabled?: boolean;
+}) {
   return (
     <div className="quick-amounts" aria-label="Suggested amounts">
       {values.map((value) => (
-        <button type="button" key={value} onClick={() => onSelect(value)}>
+        <button type="button" key={value} disabled={disabled} onClick={() => onSelect(value)}>
           {value}
         </button>
       ))}
@@ -292,6 +294,7 @@ export function OperationGlyph({ operation }: { operation: WalletOperation }) {
 
 export function FormTextarea({
   id,
+  disabled,
   label,
   value,
   placeholder,
@@ -301,6 +304,7 @@ export function FormTextarea({
   hint,
 }: {
   id?: string;
+  disabled?: boolean;
   label: string;
   value: string;
   placeholder: string;
@@ -319,6 +323,7 @@ export function FormTextarea({
       </label>
       <textarea
         id={inputId}
+        disabled={disabled}
         rows={rows}
         value={value}
         placeholder={placeholder}

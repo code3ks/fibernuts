@@ -17,7 +17,7 @@ describe("operation presentation", () => {
 
     expect(presentOperation(detected).tone).toBe("pending");
     expect(presentOperation(detected).phase).toBe("pending");
-    expect(presentOperation(detected).stateLabel).toBe("Token detected");
+    expect(presentOperation(detected)).toMatchObject({ title: "Receive payment", stateLabel: "Token detected" });
     expect(operationNeedsAttention(detected)).toBe(true);
   });
 
@@ -39,6 +39,7 @@ describe("operation presentation", () => {
     } satisfies WalletOperation;
 
     expect(presentOperation(cashout).tone).toBe("recoverable");
+    expect(presentOperation(cashout).title).toBe("Cash out");
     expect(presentOperation(cashout).phase).toBe("recoverable");
     expect(operationNeedsAttention(cashout)).toBe(true);
     expect(operationGuidance(cashout).valueStatus).toMatch(/remain reserved/i);

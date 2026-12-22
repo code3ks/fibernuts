@@ -31,6 +31,12 @@ test.afterEach(async ({ page }) => {
   expect(uncaughtErrors.get(page) ?? []).toEqual([]);
 });
 
+function holdResponse() {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  return { pending, release };
+}
+
 async function expectNoHorizontalOverflow(page: Page) {
   const dimensions = await page.evaluate(() => ({
     viewport: window.innerWidth,
@@ -64,6 +70,7 @@ async function expectPublicCaptureSafe(page: Page, sensitiveValues: string[]) {
 
 interface MockMintOptions {
   issuer?: string;
+  mintAmount?: number;
   unit?: "rusd" | "susd";
   quoteUnit?: "rusd" | "susd";
   otherActiveUnit?: boolean;
@@ -80,7 +87,7 @@ async function mockCompatibleMint(
   options: MockMintOptions = {},
 ) {
   const unit = options.unit ?? "rusd";
-  const mintAmount = unit === "susd" ? 100 : 1000;
+  const mintAmount = options.mintAmount ?? (unit === "susd" ? 100 : 1000);
   const privateKeys = new Map<string, Uint8Array>();
   const keys = Object.fromEntries(Array.from({ length: 20 }, (_, index) => {
     const amount = String(2 ** index);
@@ -362,6 +369,114 @@ test("compatible mint exposes online add-cash and cash-out review states", async
   await page.screenshot({ path: testInfo.outputPath("cashout-review-desktop.png"), fullPage: true });
 });
 
+test("one invoice stays visibly pending through checks, reconnect and issuance", async ({ page }) => {
+  await mockCompatibleMint(page);
+  let requests = 0;
+  let checks = 0;
+  let issues = 0;
+  const quote = holdResponse();
+  const checking = holdResponse();
+  const issuing = holdResponse();
+  await page.route("**/v1/mint/quote/fiber", async route => {
+    requests++;
+    await quote.pending;
+    await route.fallback();
+  });
+  await page.route("**/v1/mint/quote/fiber/*", async route => {
+    if (++checks === 1) {
+      await checking.pending;
+      return route.fulfill({ json: {
+        quote: "mint-quote-browser-test", request: "fibt1synthetic-browser-test-invoice",
+        state: "UNPAID", amount: 1000, unit: "rusd", expiry: Math.floor(Date.now() / 1000) + 3600,
+      } });
+    }
+    await route.fallback();
+  });
+  await page.route("**/v1/mint/fiber", async route => {
+    issues++;
+    await issuing.pending;
+    await route.fallback();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Add cash" }).click();
+  const create = page.getByRole("button", { name: "Create Fiber invoice" });
+  await create.press("Enter");
+  await expect(create).toHaveAttribute("aria-busy", "true");
+  await expect(page.getByRole("button", { name: "5.00", exact: true })).toBeDisabled();
+  quote.release();
+  const check = page.getByRole("button", { name: "Check now" });
+  const progress = page.getByRole("status").filter({ hasText: "Checking automatically" });
+  await expect(progress).toBeVisible();
+  const pending = await progress.elementHandle();
+  await check.press("Enter");
+  await expect(check).toHaveAttribute("aria-busy", "true");
+  await expect(check).toBeDisabled();
+  await expect(progress).toBeVisible();
+  checking.release();
+  await expect(check).toBeEnabled();
+  expect(await pending.evaluate(element => element.isConnected)).toBe(true);
+  await expect(page.getByText("Pay from a Fiber wallet")).toBeVisible();
+  await page.context().setOffline(true);
+  await expect(check).toBeDisabled();
+  await expect(progress).toHaveCount(0);
+  await expect(page.getByText("Checks paused")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect(checks).toBe(1);
+  await page.context().setOffline(false);
+  await expect(page.getByRole("heading", { name: "Issuing ecash" })).toBeVisible();
+  await expect(page.locator(".qr-panel__code")).toHaveCount(0);
+  await expect(check).toBeDisabled();
+  await expect(check).not.toHaveAttribute("aria-busy", "true");
+  await expect(progress).toBeVisible();
+  await expect(page.getByRole("button", { name: "Done" })).toHaveCount(0);
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await expectNoHorizontalOverflow(page);
+  }
+  issuing.release();
+  await expect(page.getByText("Cash added")).toBeVisible();
+  await expect(progress).toHaveCount(0);
+  await expect(check).toHaveCount(0);
+  expect({ requests, checks, issues }).toEqual({ requests: 1, checks: 2, issues: 1 });
+});
+
+test("only a confirmed unpaid reply can redisplay an interrupted invoice", async ({ page }) => {
+  await mockCompatibleMint(page);
+  let state: "interrupt" | "unpaid" | "paid" = "interrupt";
+  await page.route("**/v1/mint/quote/fiber/*", async route => {
+    if (state === "interrupt") return route.abort("connectionfailed");
+    if (state === "paid") return route.fallback();
+    return route.fulfill({ json: {
+      quote: "mint-quote-browser-test", request: "fibt1synthetic-browser-test-invoice",
+      amount_paid: 0, amount_issued: 0, amount: 1000, unit: "rusd",
+      expiry: Math.floor(Date.now() / 1000) + 3600,
+    } });
+  });
+  await page.route("**/v1/mint/fiber", route => route.abort("connectionfailed"));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Add cash" }).click();
+  await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+  const check = page.getByRole("button", { name: "Check now" });
+  const invoice = page.locator(".qr-panel__code");
+  await check.click();
+  await expect(page.getByText("Checking invoice status")).toBeVisible();
+  await expect(invoice).toHaveCount(0);
+  state = "unpaid";
+  await check.click();
+  await expect(invoice).toBeVisible();
+  await expect(page.getByText("Checking invoice status")).toHaveCount(0);
+  state = "paid";
+  await check.click();
+  await expect(page.getByRole("heading", { name: "Issuing ecash" })).toBeVisible();
+  await expect(check).toBeEnabled();
+  state = "unpaid";
+  await check.click();
+  await expect(check).toBeEnabled();
+  await expect(invoice).toHaveCount(0);
+  await expect(page.getByText(/Payment received. Waiting for ecash/)).toBeVisible();
+  await expect(page.getByText("Cash added")).toHaveCount(0);
+});
+
 test("paid Fiber quote credits balance only after blind-signature issuance", async ({ page }) => {
   await mockCompatibleMint(page);
   await page.goto("/");
@@ -438,7 +553,7 @@ test("payment review covers proof fees and blocks a repeated single-use request"
   await page.getByRole("button", { name: "Pay 10.23 RUSD" }).click();
   await expect(page.getByText("Awaiting claim")).toBeVisible();
 
-  await page.getByRole("button", { name: "Pay again" }).click();
+  await page.getByRole("button", { name: "New payment" }).click();
   await page.getByLabel("Cashu payment request").fill(request);
   await page.getByRole("button", { name: "Read request" }).click();
   await expect(page.getByText(/single-use request already has a payment operation/i)).toBeVisible();
@@ -594,6 +709,16 @@ test("incoming value reaches the balance only after fresh proofs are returned", 
       C: point,
     })),
   });
+  const checking = holdResponse();
+  const swapping = holdResponse();
+  await page.route("**/v1/checkstate", async route => {
+    await checking.pending;
+    await route.fallback();
+  });
+  await page.route("**/v1/swap", async route => {
+    await swapping.pending;
+    await route.fallback();
+  });
   let swapRequests = 0;
   page.on("request", (request) => {
     if (new URL(request.url()).pathname === "/v1/swap") swapRequests += 1;
@@ -606,7 +731,24 @@ test("incoming value reaches the balance only after fresh proofs are returned", 
   await page.getByLabel("Cashu token").fill(token);
   await page.getByRole("button", { name: "Secure payment" }).click();
 
+  await expect(page.getByRole("heading", { name: "Checking the token" })).toBeVisible();
+  checking.release();
+  const progress = page.getByRole("heading", { name: "Swapping for fresh proofs" });
+  await expect(progress).toBeVisible();
+  await expect(page.getByText("Payment settled")).toHaveCount(0);
+  await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
+  await expect(page.locator(".balance-receipt__amount strong")).toHaveText("0.00");
+  await page.locator(".desktop-nav").getByRole("button", { name: "Request" }).click();
+  await expect(progress).toBeVisible();
+  await expect(page.getByRole("button", { name: "Secure payment" })).toHaveCount(0);
+  await page.context().setOffline(true);
+  await expect(page.getByText("Checks paused")).toBeVisible();
+  await expect(progress).toHaveCount(0);
+  await page.context().setOffline(false);
+  await expect(progress).toBeVisible();
+  swapping.release();
   await expect(page.getByText("Payment settled")).toBeVisible();
+  await expect(progress).toHaveCount(0);
   expect(swapRequests).toBe(1);
   await page.getByRole("button", { name: "Done" }).click();
   await expect(page.locator(".balance-receipt__amount strong")).toHaveText("5.00");
@@ -723,6 +865,18 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
     meltStatus: "PENDING",
     meltStatusDelayMs: 250,
   });
+  const quote = holdResponse();
+  const melt = holdResponse();
+  let submissions = 0;
+  await page.route("**/v1/melt/quote/fiber", async route => {
+    await quote.pending;
+    await route.fallback();
+  });
+  await page.route("**/v1/melt/fiber", async route => {
+    submissions++;
+    await melt.pending;
+    await route.fallback();
+  });
   await page.addInitScript((activeKeysetId) => {
     const mintUrl = location.origin;
     const key = `fibernuts:wallet:v2:${mintUrl}`;
@@ -744,15 +898,29 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
   await page.getByRole("button", { name: "Cash out" }).click();
   await page.getByLabel("External Fiber invoice").fill("fibt1external-synthetic-invoice");
   await page.getByRole("button", { name: "Review quote" }).click();
+  await expect(page.getByLabel("External Fiber invoice")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Start camera" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Review quote" })).toHaveAttribute("aria-busy", "true");
+  quote.release();
   await expect(page.getByText("Cash-out settlement")).toBeVisible();
   await expect(page.getByText(`0x${"11".repeat(32)}`)).toBeVisible();
   await page.getByRole("button", { name: "Confirm cash-out" }).click();
+  await expect(page.getByText("Waiting for the mint", { exact: true })).toBeVisible();
+  await expect(page.locator(".progress-step--active strong")).toHaveText(["Mint request"]);
+  await expect(page.getByRole("button", { name: "Confirm cash-out" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Check status" })).toBeDisabled();
+  await expect(page.getByText("Checking automatically")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => submissions).toBe(1);
+  melt.release();
   await expect(page.getByText("Status unknown")).toBeVisible();
+  await expect(page.locator(".progress-step--active strong")).toHaveText(["Mint request"]);
   await expect(page.getByText(/reserved proofs remain stored/i)).toBeVisible();
-
-  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByText("Checking automatically")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Done" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Return to wallet" }).click();
   await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
-  await page.getByRole("button", { name: /Cashed out/i }).click();
+  await page.getByRole("button", { name: /Cash out/i }).click();
   await expect(page.getByText("Status unknown - recoverable")).toBeVisible();
   await expect(page.getByText(/selected proofs remain reserved and excluded/i)).toBeVisible();
   await expect(page.getByText("Reserved proof value")).toBeVisible();
@@ -761,7 +929,7 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
 
   await page.reload();
   await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
-  await page.getByRole("button", { name: /Cashed out/i }).click();
+  await page.getByRole("button", { name: /Cash out/i }).click();
   await expect(page.getByText("Payment pending")).toBeVisible();
   await expect(page.getByText(/selected proofs remain reserved and excluded/i)).toBeVisible();
 
@@ -782,6 +950,8 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
   for (const viewport of viewports) {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await expectNoHorizontalOverflow(page);
+    await expect(page.getByText("Checking automatically")).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole("button", { name: "Check status" })).toBeInViewport({ ratio: 1 });
     await expectPublicCaptureSafe(page, screenshotCanaries);
     await page.screenshot({ path: testInfo.outputPath(`cashout-recovery-${viewport.name}.png`), fullPage: true });
   }
@@ -798,15 +968,24 @@ test("an interrupted cash-out preserves provenance and reserved value across rel
     button.click();
   });
   await expect(checkButton).toBeDisabled();
+  await expect(checkButton).toHaveAttribute("aria-busy", "true");
+  await expect(page.getByText("Checking automatically")).toBeVisible();
   await expect.poll(() => statusRequests).toBe(1);
   await expect(checkButton).toBeEnabled();
+  await expect(page.getByText("Checking automatically")).toBeVisible();
   await checkButton.focus();
   await page.keyboard.press("Enter");
   await expect.poll(() => statusRequests).toBe(2);
+  expect(submissions).toBe(1);
 });
 
 test("pending outgoing proofs stay non-spendable after reload", async ({ page }) => {
   const keysetId = await mockCompatibleMint(page, 0, "PENDING");
+  const automatic = holdResponse();
+  await page.route("**/v1/checkstate", async route => {
+    await automatic.pending;
+    await route.fallback();
+  });
   const mintUrl = walletUrl;
   const point = `02${"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`;
   const token = getEncodedToken({
@@ -841,15 +1020,19 @@ test("pending outgoing proofs stay non-spendable after reload", async ({ page })
   await page.goto("/");
   await expect(page.getByText("Mint compatible")).toBeVisible();
   await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
-  await expect(page.getByText("Pending", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /Sent payment/i }).click();
+  await page.getByRole("button", { name: /Send payment/i }).click();
+  await expect(page.getByText("Checking automatically")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Check status" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Reclaim if unspent" })).toBeDisabled();
+  await expect(page.locator("button[aria-busy=true]")).toHaveCount(0);
+  automatic.release();
   await expect(page.getByText("Claim in progress")).toBeVisible();
   await expect(page.getByText(/token value is not spendable and cannot be safely reclaimed/i)).toBeVisible();
   await expect(page.getByRole("button", { name: "Reclaim if unspent" })).toHaveCount(0);
 
   await page.reload();
   await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
-  await page.getByRole("button", { name: /Sent payment/i }).click();
+  await page.getByRole("button", { name: /Send payment/i }).click();
   await expect(page.getByText("Claim in progress")).toBeVisible();
   const storedState = await page.evaluate(() => {
     const stored = JSON.parse(localStorage.getItem(`fibernuts:wallet:v2:${location.origin}`) ?? "{}");
@@ -1043,7 +1226,7 @@ test.describe("optional SUSD mint", () => {
     await expect.poll(result).toEqual(["pending", "PAID", true, true]);
     await expect(page.locator(".balance-receipt__amount")).toContainText("0.00");
     await page.locator(".desktop-nav").getByRole("button", { name: "Activity" }).click();
-    await page.getByRole("button", { name: /Cashed out/i }).click();
+    await page.getByRole("button", { name: /Cash out/i }).click();
     await expect(page.getByText("Invoice paid, change pending")).toBeVisible();
     complete = true;
     await page.reload();
@@ -1058,10 +1241,12 @@ test.describe("optional SUSD mint", () => {
   });
 
   test("switching waits for a pending quote and never stores it at the other issuer", async ({ page }) => {
-    await mockIssuers(page);
+    await mockIssuers(page, { mintAmount: 125 });
+    let requests = 0;
     let finish!: () => void;
     const reply = new Promise<void>((resolve) => { finish = resolve; });
     await page.route(`${susdMintUrl}/v1/mint/quote/fiber`, async (route) => {
+      requests++;
       await reply;
       await route.fallback();
     });
@@ -1069,12 +1254,27 @@ test.describe("optional SUSD mint", () => {
     await choose(page, "SUSD").click();
     await page.getByRole("button", { name: "Add cash" }).click();
     const request = page.waitForRequest(`${susdMintUrl}/v1/mint/quote/fiber`);
-    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await page.getByLabel("Amount to add").fill("1.25");
+    const create = page.getByRole("button", { name: "Create Fiber invoice" });
+    await create.evaluate(button => {
+      const form = button.closest("form")!;
+      form.requestSubmit();
+      form.requestSubmit();
+    });
     await request;
+    await expect(create).toHaveAttribute("aria-busy", "true");
     await page.locator(".desktop-nav").getByRole("button", { name: "Home" }).click();
     await expect(choose(page, "RUSD")).toBeDisabled();
     await expect(page.getByText(/finish the current operation/i)).toBeVisible();
+    await page.getByRole("button", { name: "Add cash" }).click();
+    await expect(create).toHaveAttribute("aria-busy", "true");
+    await expect(create).toBeDisabled();
+    await expect(page.getByLabel("Amount to add")).toHaveValue("1.25");
     finish();
+    await expect(page.getByRole("heading", { name: "Pay from a Fiber wallet" })).toBeVisible();
+    await expect(page.locator(".invoice-ticket__amount strong")).toHaveText("1.25");
+    expect(requests).toBe(1);
+    await page.getByRole("button", { name: "Return to wallet" }).click();
     await choose(page, "RUSD").click();
     await expect(page.locator(".balance-receipt")).toContainText("CKB Meetup Test Mint");
     const counts = await page.evaluate((other) => [location.origin, other].map((url) => {

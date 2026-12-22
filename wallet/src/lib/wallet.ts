@@ -209,6 +209,13 @@ export function sumProofs(proofs: Proof[]): number {
   return proofs.reduce((total, p) => total + units(p.amount), 0);
 }
 
+/** An uncertain or partially funded quote must not be offered for payment again. */
+export function mintQuoteIsUnpaid(quote: MintQuote): boolean {
+  return (quote.state === "UNPAID" || (quote.state === undefined && quote.amount_paid !== undefined)) &&
+    (quote.amount_paid === undefined || units(quote.amount_paid) === 0) &&
+    (quote.amount_issued === undefined || units(quote.amount_issued) === 0);
+}
+
 /** A custom mint quote is funded only after its state is final or its full amount was observed. */
 export function mintQuoteIsPaid(quote: MintQuote): boolean {
   return quote.state === "PAID" || quote.state === "ISSUED" || (

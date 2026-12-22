@@ -165,47 +165,47 @@ export interface OperationPresentation {
 
 const PRESENTATION: Record<WalletOperation["kind"], Record<string, Omit<OperationPresentation, "direction">>> = {
   add: {
-    awaiting_payment: { title: "Added cash", stateLabel: "Awaiting Fiber payment", stateShort: "Awaiting", tone: "pending", phase: "pending" },
-    payment_observed: { title: "Added cash", stateLabel: "Payment observed", stateShort: "Processing", tone: "processing", phase: "processing" },
-    issuing: { title: "Added cash", stateLabel: "Issuing ecash", stateShort: "Processing", tone: "processing", phase: "processing" },
+    awaiting_payment: { title: "Add cash", stateLabel: "Awaiting Fiber payment", stateShort: "Awaiting", tone: "pending", phase: "pending" },
+    payment_observed: { title: "Add cash", stateLabel: "Payment observed", stateShort: "Processing", tone: "processing", phase: "processing" },
+    issuing: { title: "Add cash", stateLabel: "Issuing ecash", stateShort: "Processing", tone: "processing", phase: "processing" },
     settled: { title: "Added cash", stateLabel: "Added", stateShort: "Added", tone: "settled", phase: "settled" },
-    expired: { title: "Added cash", stateLabel: "Invoice expired", stateShort: "Expired", tone: "failed", phase: "stopped" },
-    recoverable: { title: "Added cash", stateLabel: "Status unknown - recoverable", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
-    failed: { title: "Added cash", stateLabel: "Not added", stateShort: "Failed", tone: "failed", phase: "failed" },
+    expired: { title: "Add cash", stateLabel: "Invoice expired", stateShort: "Expired", tone: "failed", phase: "stopped" },
+    recoverable: { title: "Add cash", stateLabel: "Status unknown - recoverable", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
+    failed: { title: "Add cash", stateLabel: "Not added", stateShort: "Failed", tone: "failed", phase: "failed" },
   },
   send: {
-    preparing: { title: "Sent payment", stateLabel: "Preparing token", stateShort: "Processing", tone: "processing", phase: "processing" },
-    awaiting_acceptance: { title: "Sent payment", stateLabel: "Awaiting claim", stateShort: "Awaiting", tone: "pending", phase: "pending" },
-    acceptance_pending: { title: "Sent payment", stateLabel: "Claim in progress", stateShort: "Pending", tone: "pending", phase: "pending" },
+    preparing: { title: "Send payment", stateLabel: "Preparing token", stateShort: "Processing", tone: "processing", phase: "processing" },
+    awaiting_acceptance: { title: "Send payment", stateLabel: "Awaiting claim", stateShort: "Awaiting", tone: "pending", phase: "pending" },
+    acceptance_pending: { title: "Send payment", stateLabel: "Claim in progress", stateShort: "Pending", tone: "pending", phase: "pending" },
     accepted: { title: "Sent payment", stateLabel: "Token spent", stateShort: "Spent", tone: "settled", phase: "settled" },
-    reclaiming: { title: "Sent payment", stateLabel: "Reclaiming", stateShort: "Processing", tone: "processing", phase: "processing" },
+    reclaiming: { title: "Send payment", stateLabel: "Reclaiming", stateShort: "Processing", tone: "processing", phase: "processing" },
     reclaimed: { title: "Sent payment", stateLabel: "Value reclaimed", stateShort: "Reclaimed", tone: "settled", phase: "settled" },
-    recovery_required: { title: "Sent payment", stateLabel: "Status unknown - recoverable", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
+    recovery_required: { title: "Send payment", stateLabel: "Status unknown - recoverable", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
   },
   receive: {
-    detected: { title: "Received payment", stateLabel: "Token detected", stateShort: "Awaiting", tone: "pending", phase: "pending" },
-    checking: { title: "Received payment", stateLabel: "Checking issuer", stateShort: "Processing", tone: "processing", phase: "processing" },
-    securing: { title: "Received payment", stateLabel: "Securing payment", stateShort: "Processing", tone: "processing", phase: "processing" },
+    detected: { title: "Receive payment", stateLabel: "Token detected", stateShort: "Awaiting", tone: "pending", phase: "pending" },
+    checking: { title: "Receive payment", stateLabel: "Checking issuer", stateShort: "Processing", tone: "processing", phase: "processing" },
+    securing: { title: "Receive payment", stateLabel: "Securing payment", stateShort: "Processing", tone: "processing", phase: "processing" },
     settled: { title: "Received payment", stateLabel: "Settled with fresh proofs", stateShort: "Settled", tone: "settled", phase: "settled" },
-    recoverable: { title: "Received payment", stateLabel: "Status unknown - token stored", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
-    rejected: { title: "Received payment", stateLabel: "Token rejected", stateShort: "Rejected", tone: "failed", phase: "failed" },
-    spent: { title: "Received payment", stateLabel: "Already spent", stateShort: "Spent", tone: "failed", phase: "failed" },
-    discarded: { title: "Received payment", stateLabel: "Removed from device", stateShort: "Removed", tone: "neutral", phase: "stopped" },
-    failed: { title: "Received payment", stateLabel: "Not settled", stateShort: "Failed", tone: "failed", phase: "failed" },
+    recoverable: { title: "Receive payment", stateLabel: "Status unknown - token stored", stateShort: "Recoverable", tone: "recoverable", phase: "recoverable" },
+    rejected: { title: "Receive payment", stateLabel: "Token rejected", stateShort: "Rejected", tone: "failed", phase: "failed" },
+    spent: { title: "Receive payment", stateLabel: "Already spent", stateShort: "Spent", tone: "failed", phase: "failed" },
+    discarded: { title: "Receive payment", stateLabel: "Removed from device", stateShort: "Removed", tone: "neutral", phase: "stopped" },
+    failed: { title: "Receive payment", stateLabel: "Not settled", stateShort: "Failed", tone: "failed", phase: "failed" },
   },
   cashout: {
-    dispatching: { title: "Cashed out", stateLabel: "Dispatching payment", stateShort: "Processing", tone: "processing", phase: "processing" },
-    pending: { title: "Cashed out", stateLabel: "Payment pending", stateShort: "Pending", tone: "pending", phase: "pending" },
+    dispatching: { title: "Cash out", stateLabel: "Dispatching payment", stateShort: "Processing", tone: "processing", phase: "processing" },
+    pending: { title: "Cash out", stateLabel: "Payment pending", stateShort: "Pending", tone: "pending", phase: "pending" },
     paid: { title: "Cashed out", stateLabel: "Fiber payment paid", stateShort: "Paid", tone: "settled", phase: "settled" },
-    failed: { title: "Cashed out", stateLabel: "Authoritatively failed", stateShort: "Failed", tone: "failed", phase: "failed" },
-    unknown: { title: "Cashed out", stateLabel: "Status unknown - recoverable", stateShort: "Unknown", tone: "recoverable", phase: "recoverable" },
+    failed: { title: "Cash out", stateLabel: "Authoritatively failed", stateShort: "Failed", tone: "failed", phase: "failed" },
+    unknown: { title: "Cash out", stateLabel: "Status unknown - recoverable", stateShort: "Unknown", tone: "recoverable", phase: "recoverable" },
   },
 };
 
 export function presentOperation(operation: WalletOperation): OperationPresentation {
   if (operation.kind === "cashout" && isChangePending(operation)) {
     return {
-      title: "Cashed out", stateLabel: "Invoice paid, change pending", stateShort: "Change pending",
+      title: "Cash out", stateLabel: "Invoice paid, change pending", stateShort: "Change pending",
       tone: "recoverable", phase: "recoverable", direction: "out",
     };
   }
@@ -232,6 +232,18 @@ export function operationNeedsAttention(operation: WalletOperation): boolean {
     return ["detected", "checking", "securing", "recoverable"].includes(operation.state);
   }
   return ["dispatching", "pending", "unknown"].includes(operation.state);
+}
+
+// Hosted transfers must resume through their bound channel signer.
+export function canCheckAtMint(operation: WalletOperation) {
+  return !("hosted" in operation) && operationNeedsAttention(operation);
+}
+
+export function addPaymentObserved(operation: AddCashOperation) {
+  // Hosted reviews prepare outputs before dispatch. In the external invoice
+  // flow only a paid quote can have prepared issuance outputs.
+  return ["payment_observed", "issuing", "settled"].includes(operation.state) ||
+    (!operation.hosted && !!operation.outputData?.length);
 }
 
 export function operationHasBearerSecret(operation: WalletOperation): operation is SendOperation | ReceiveOperation {

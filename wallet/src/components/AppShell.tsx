@@ -30,6 +30,7 @@ export function AppShell({
   network,
   ticker,
   status,
+  navigationLocked,
   onNavigate,
   onBack,
   children,
@@ -41,6 +42,7 @@ export function AppShell({
   network: string;
   ticker: string;
   status: MintConnectionStatus;
+  navigationLocked?: boolean;
   onNavigate: (screen: AppScreen) => void;
   onBack: () => void;
   children: ReactNode;
@@ -70,6 +72,7 @@ export function AppShell({
                   type="button"
                   key={item.screen}
                   className={active === item.screen ? "desktop-nav__item desktop-nav__item--active" : "desktop-nav__item"}
+                  disabled={navigationLocked}
                   aria-current={active === item.screen ? "page" : undefined}
                   onClick={() => onNavigate(item.screen)}
                 >
@@ -80,7 +83,7 @@ export function AppShell({
             })}
           </nav>
 
-          <button type="button" className="sidebar-mint" onClick={() => onNavigate("mint")}>
+          <button type="button" className="sidebar-mint" disabled={navigationLocked} onClick={() => onNavigate("mint")}>
             <span className={`connection-dot connection-dot--${status}`} aria-hidden="true" />
             <span className="sidebar-mint__copy">
               <strong>{mintName}</strong>
@@ -107,7 +110,7 @@ export function AppShell({
               </>
             ) : (
               <>
-                <button type="button" className="back-button" onClick={onBack} aria-label="Go back" title="Go back">
+                <button type="button" className="back-button" disabled={navigationLocked} onClick={onBack} aria-label="Go back" title="Go back">
                   <ArrowLeft size={19} aria-hidden="true" />
                 </button>
                 <div className="mobile-header__title">
@@ -124,7 +127,7 @@ export function AppShell({
               <span className="eyebrow">FiberNuts wallet</span>
               <h1>{SCREEN_TITLES[screen]}</h1>
             </div>
-            <button type="button" className="desktop-mint-chip" onClick={() => onNavigate("mint")}>
+            <button type="button" className="desktop-mint-chip" disabled={navigationLocked} onClick={() => onNavigate("mint")}>
               <span className={`connection-dot connection-dot--${status}`} aria-hidden="true" />
               <span>{mintName}</span>
               <span className="mono">{mintHost}</span>
@@ -141,6 +144,7 @@ export function AppShell({
                   type="button"
                   key={item.screen}
                   className={active === item.screen ? "mobile-nav__item mobile-nav__item--active" : "mobile-nav__item"}
+                  disabled={navigationLocked}
                   aria-current={active === item.screen ? "page" : undefined}
                   onClick={() => onNavigate(item.screen)}
                 >

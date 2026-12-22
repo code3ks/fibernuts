@@ -5,8 +5,8 @@ import { script } from "../chain";
 import type { Checkpoint, FundingReview } from "../channel";
 import { PUDGE, RUSD } from "../profile";
 import { protectionMonitor, supportsSetup } from "./config";
-import { guidance, problemMessage } from "./guidance";
-import { exact, nextAction, parsePrincipal, permitted, ready, type Progress } from "./progress";
+import { actionLabel, guidance, problemMessage } from "./guidance";
+import { exact, nextAction, parsePrincipal, permitted, ready, watchingChannel, type Progress } from "./progress";
 
 const binding = { funding_tx_hash: "funding", channel_id: "channel" };
 const point: Checkpoint = { stage: "ProposalVerified", operation: "operation", binding,
@@ -122,6 +122,30 @@ describe("hosted setup", () => {
     expect(ready({ ...observed, expiry: 100 }, 100)).toBe(false);
     expect(ready({ ...observed, point: { ...observed.point!, problem: {
       status: "Recoverable", reason: "ProtectionUnavailable" } } }, 100)).toBe(false);
+  });
+
+  it("tracks automatic channel checks across request gaps and stops at a decision or fault", () => {
+    for (const stage of ["FundingSubmitted", "ChannelPending", "Closing", "ChannelReady"] as const) {
+      const pending: Progress = { ...view, point: { ...point, stage } };
+      expect(watchingChannel(pending, 100)).toBe(true);
+      expect(watchingChannel({ ...pending, busy: "check" }, 100)).toBe(true);
+      expect(watchingChannel({ ...pending, busy: "reviewClose" }, 100)).toBe(false);
+      expect(watchingChannel({ ...pending, fault: "Unavailable" }, 100)).toBe(false);
+      expect(watchingChannel({ ...pending, paying: "check" }, 100)).toBe(false);
+      expect(watchingChannel(pending, 300)).toBe(false);
+    }
+    expect(watchingChannel({ ...view, point: { ...point, stage: "ChannelReady" }, readyUntil: 150 }, 100)).toBe(false);
+    expect(watchingChannel({ ...view, point: { ...point, stage: "FundingDispatchRecorded" } }, 100)).toBe(false);
+    expect(watchingChannel(view, 100)).toBe(false);
+  });
+
+  it("describes the active task even when its one-use wallet approval has already been cleared", () => {
+    expect(guidance({ ...view, busy: "wallet" }, "review", false)[0]).toMatch(/Waiting for JoyID/);
+    const signed: Progress = { ...view, busy: "submit", point: { ...point, stage: "FundingDispatchRecorded" } };
+    expect(guidance(signed, "check", false)[0]).toBe("Submitting funding");
+    expect(actionLabel("submit", signed)).toBe("Submitting funding");
+    expect(permitted(signed, "submit", 100)).toBe(false);
+    expect(guidance({ ...view, busy: "confirmClose" }, "check", false)[0]).toBe("Closing the channel");
   });
 
   it("keeps a closed channel's unfinished transfer accessible across credential expiry", () => {

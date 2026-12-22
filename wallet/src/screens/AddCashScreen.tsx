@@ -1,10 +1,17 @@
 import { CheckCircle2, ExternalLink, Plus, RefreshCw, RotateCcw } from "lucide-react";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 
+import { MintProgress } from "../components/MintProgress";
 import { AmountInput, Button, Notice, ProgressSteps, QrPanel, QuickAmounts, StatusBadge } from "../components/Primitives";
+import { usePendingAction } from "../components/usePendingAction";
 import { safeErrorMessage } from "../domain/errors";
-import type { AddCashOperation, WalletOperation } from "../domain/operations";
+import { addPaymentObserved, type AddCashOperation, type WalletOperation } from "../domain/operations";
 import { fmt, parseAmount, type MintProfile } from "../lib/wallet";
+
+export type InvoiceRequest =
+  | { state: "creating"; amount: number }
+  | { state: "ready"; operationId: string }
+  | { state: "failed"; amount: number; message: string };
 
 export function AddCashScreen({
   ticker,
@@ -13,6 +20,9 @@ export function AddCashScreen({
   testHubUrl,
   online,
   operations,
+  checking,
+  invoice,
+  onClear,
   onRequest,
   onRefresh,
   onDone,
@@ -23,77 +33,85 @@ export function AddCashScreen({
   testHubUrl?: string;
   online: boolean;
   operations: WalletOperation[];
-  onRequest: (amount: number) => Promise<AddCashOperation>;
+  checking: ReadonlySet<string>;
+  invoice?: InvoiceRequest;
+  onClear: () => void;
+  onRequest: (amount: number) => Promise<void>;
   onRefresh: (operation: AddCashOperation) => Promise<void>;
   onDone: () => void;
 }) {
   const quickAmounts = ticker === "SUSD" ? ["0.50", "1.00", "2.50", "5.00"] : ["5.00", "10.00", "25.00", "50.00"];
-  const [amount, setAmount] = useState(testHubUrl ? "2.50" : quickAmounts[1]);
-  const [operationId, setOperationId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [amount, setAmount] = useState(() => invoice && invoice.state !== "ready"
+    ? fmt(invoice.amount) : testHubUrl ? "2.50" : quickAmounts[1]);
+  const operationId = invoice?.state === "ready" ? invoice.operationId : undefined;
+  const [action, run] = usePendingAction<"refresh">();
+  const creating = invoice?.state === "creating";
+  const busy = creating || !!action;
   const [error, setError] = useState<string | null>(null);
   const operation = useMemo(
     () => operations.find((item): item is AddCashOperation => item.kind === "add" && item.id === operationId),
     [operationId, operations],
   );
+  useEffect(() => {
+    if (operation && !operation.error) setError(null);
+  }, [operation]);
 
-  const request = async (event: FormEvent) => {
+  const changeAmount = (value: string) => {
+    if (invoice?.state === "failed") onClear();
+    setAmount(value);
+    setError(null);
+  };
+
+  const request = (event: FormEvent) => {
     event.preventDefault();
+    if (busy || !online) return;
     const parsed = parseAmount(amount);
     if (parsed === null) {
       setError("Enter an amount with no more than two decimal places.");
       return;
     }
-    setBusy(true);
     setError(null);
-    try {
-      const created = await onRequest(parsed);
-      setOperationId(created.id);
-    } catch (reason) {
-      setError(safeErrorMessage(reason, "The mint invoice could not be created."));
-    } finally {
-      setBusy(false);
-    }
+    void onRequest(parsed);
   };
 
   const refresh = async () => {
-    if (!operation) return;
-    setBusy(true);
+    if (!operation || busy || !online || checking.has(operation.id)) return;
     setError(null);
     try {
-      await onRefresh(operation);
+      await run("refresh", () => onRefresh(operation));
     } catch (reason) {
       setError(safeErrorMessage(reason, "The quote could not be checked."));
-    } finally {
-      setBusy(false);
     }
   };
 
   const restart = () => {
-    setOperationId(null);
+    onClear();
     setError(null);
   };
 
   if (operation) {
     const settled = operation.state === "settled";
     const failed = operation.state === "failed" || operation.state === "expired";
-    const observed = ["payment_observed", "issuing", "settled"].includes(operation.state);
+    const observed = addPaymentObserved(operation);
+    const awaiting = operation.state === "awaiting_payment" && !observed;
+    const heading = settled ? "Cash added" : operation.state === "expired" ? "Invoice expired" : failed ? "Cash not added"
+      : observed ? "Issuing ecash" : awaiting ? "Pay from a Fiber wallet" : "Checking invoice status";
     return (
       <div className="flow-column flow-enter">
         <section className="invoice-ticket">
           <div className="invoice-ticket__heading">
             <div>
               <span className="eyebrow">Fiber invoice</span>
-              <h2>{settled ? "Cash added" : "Pay from a Fiber wallet"}</h2>
+              <h2>{heading}</h2>
             </div>
             <StatusBadge tone={settled ? "settled" : failed ? "failed" : operation.state === "recoverable" ? "recoverable" : "pending"}>
-              {settled ? "Settled" : failed ? "Stopped" : operation.state === "recoverable" ? "Recovery required" : "Waiting"}
+              {settled ? "Settled" : failed ? "Stopped" : operation.state === "recoverable" ? "Recoverable" : observed ? "Processing" : "Waiting"}
             </StatusBadge>
           </div>
           <div className="invoice-ticket__amount"><strong>{fmt(operation.amount)}</strong><span>{ticker}</span></div>
-          {!settled && !failed ? <QrPanel value={operation.invoice} label="Fiber invoice" size={196} /> : null}
+          {awaiting ? <QrPanel value={operation.invoice} label="Fiber invoice" size={196} /> : null}
         </section>
-        {testHubUrl && operation.state === "awaiting_payment" ? (
+        {testHubUrl && awaiting ? (
           <Notice
             title="Need test SUSD?"
             action={
@@ -103,42 +121,42 @@ export function AddCashScreen({
             }
           >
             Copy the invoice into <strong>Test Receive</strong> on the hub. Choose <strong>Pay test invoice</strong> once,
-            then return here and select <strong>Check now</strong>.
+            then return here to follow the payment.
           </Notice>
         ) : null}
-        <ProgressSteps
-          steps={[
-            { label: "Invoice created", detail: `${mintName} created a Fiber invoice.`, state: "done" },
-            { label: "Fiber payment", detail: observed ? "The mint observed payment." : "Waiting for payment to reach the mint.", state: failed ? "failed" : observed ? "done" : "active" },
-            { label: "Ecash issued", detail: settled ? "Fresh proofs are in your balance." : "The mint issues proofs after payment settles.", state: settled ? "done" : operation.state === "issuing" ? "active" : failed ? "failed" : "todo" },
-          ]}
-        />
         {settled ? (
           <Notice tone="settled">The balance changed only after the new proofs were issued and stored.</Notice>
-        ) : operation.state === "recoverable" ? (
-          <Notice tone="recoverable" title="Payment may have settled">
-            The quote is retained. Check it again before creating another invoice.
-          </Notice>
         ) : failed ? (
           <Notice tone="failed">No ecash was added. Create a new invoice to try again.</Notice>
         ) : (
-          <Notice tone="pending">Keep this screen open or return later. The operation is stored in Activity.</Notice>
+          <MintProgress operation={operation} online={online}>
+            {observed ? "Payment received. Waiting for ecash. Do not pay again."
+              : awaiting ? "Pay this invoice once. You can check the result later in Activity."
+              : "The payment status is uncertain. Keep this invoice in Activity and do not pay again."}
+          </MintProgress>
         )}
-        {error ? <Notice tone="failed">{error}</Notice> : null}
+        {error && !settled && !failed ? <Notice tone="recoverable">{error}</Notice> : null}
         <div className="split-actions">
           {settled || failed ? (
             <Button variant="secondary" icon={RotateCcw} onClick={restart}>Add more</Button>
           ) : (
-            <Button variant="secondary" icon={RefreshCw} busy={busy} disabled={!online} onClick={() => void refresh()}>Check now</Button>
+            <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} disabled={!online || checking.has(operation.id)} onClick={() => void refresh()}>Check now</Button>
           )}
-          <Button icon={settled ? CheckCircle2 : Plus} onClick={onDone}>{settled ? "Done" : "Return to wallet"}</Button>
+          <Button icon={settled ? CheckCircle2 : undefined} onClick={onDone}>{settled ? "Done" : "Return to wallet"}</Button>
         </div>
+        <ProgressSteps
+          steps={[
+            { label: "Invoice created", detail: `${mintName} created a Fiber invoice.`, state: "done" },
+            { label: "Fiber payment", detail: observed ? "The mint observed payment." : failed ? "Payment was not confirmed." : "Waiting for payment to reach the mint.", state: failed ? "failed" : observed ? "done" : "active" },
+            { label: "Ecash issued", detail: settled ? "Fresh proofs are in your balance." : "The mint issues proofs after payment settles.", state: settled ? "done" : failed ? "failed" : observed ? "active" : "todo" },
+          ]}
+        />
       </div>
     );
   }
 
   return (
-    <form className="flow-column" onSubmit={(event) => void request(event)} noValidate>
+    <form className="flow-column" onSubmit={request} noValidate>
       <div className="intro-copy">
         <h2>Turn a Fiber payment into ecash</h2>
         <p>{testHubUrl
@@ -149,11 +167,11 @@ export function AddCashScreen({
       <AmountInput
         id="add-amount" label="Amount to add" value={amount} unit={ticker}
         hint={mintRange ? `This mint accepts ${fmt(mintRange.min)} to ${fmt(mintRange.max)} ${ticker} per invoice.` : undefined}
-        onChange={(value) => { setAmount(value); setError(null); }} error={error ?? undefined} disabled={busy}
+        onChange={changeAmount} error={error ?? (invoice?.state === "failed" ? invoice.message : undefined)} disabled={busy}
       />
-      <QuickAmounts values={quickAmounts} onSelect={(value) => { setAmount(value); setError(null); }} />
+      <QuickAmounts values={quickAmounts} disabled={busy} onSelect={changeAmount} />
       <Notice tone="neutral">The mint controls issuance and redemption. Its unit label is not independent proof of the backing asset or reserves.</Notice>
-      <Button type="submit" icon={Plus} busy={busy} disabled={!online}>Create Fiber invoice</Button>
+      <Button type="submit" icon={Plus} busy={creating} disabled={!online}>Create Fiber invoice</Button>
     </form>
   );
 }

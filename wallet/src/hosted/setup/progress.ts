@@ -7,6 +7,8 @@ import type { SetupConfig, WalletId } from "./config";
 
 export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" | "InvalidAmount";
 
+export type PaymentAction = "review" | "resume" | "refresh" | "confirm" | "change" | "cancel" | "check" | "auto";
+
 export interface Progress {
   unavailableService?: "chain" | "lsp";
   config?: Omit<SetupConfig, "monitor">;
@@ -34,8 +36,8 @@ export interface Progress {
   fundingCheckAt?: number;
   stopped?: boolean;
   readyUntil?: number;
-  busy?: Action;
-  paying?: boolean;
+  busy?: Exclude<Action, "connect">;
+  paying?: PaymentAction;
   payment?: PaymentView | null;
   balances?: { local: string; remote: string } | null;
   fault?: SetupFault;
@@ -83,6 +85,13 @@ export function afterSigning(point?: Checkpoint | null) {
 export function ready(view: Progress, now: number) {
   return view.phase === "SignerReady" && view.point?.stage === "ChannelReady" && !view.point.problem && !view.fault && !view.busy &&
     (view.readyUntil ?? 0) > now && (view.expiry ?? 0) > now;
+}
+
+export function watchingChannel(view: Progress, now: number) {
+  if (view.fault || (view.busy && view.busy !== "check") || view.paying ||
+      (view.payment && !view.payment.finished) || !view.point?.binding || nextAction(view, now) !== "check") return false;
+  return view.point.stage === "ChannelReady" ? !ready(view, now)
+    : ["FundingSubmitted", "ChannelPending", "Closing"].includes(view.point.stage);
 }
 
 export function needsAccess(view: Progress, now: number) {
