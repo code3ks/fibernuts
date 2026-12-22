@@ -9,7 +9,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
   const counts = { probes: 0, sent: 0, issued: 0, issueLookups: 0, invoices: 0, melts: 0, released: 0, restored: 0, signed: 0 };
   const mintNode = Buffer.from(getPubKeyFromPrivKey(new Uint8Array(32).fill(11))).toString("hex");
   let data, step, receiving, held, protect, issuance, change, restore;
-  let delayed = true, heldReads = 0;
+  let delayed = true, heldReads = 0, unavailableRestores = 0;
   const vectors = async hash => {
     step = 0;
     receiving = !!hash;
@@ -133,9 +133,12 @@ export function simulatedPayments(wallet, refund, benchmark) {
             if (counts.issueLookups === 1) return route.fulfill({ status: 503 });
             return route.fulfill({ json: { outputs: issuance, signatures: sign(issuance) } });
           }
-          counts.restored++;
           if (JSON.stringify(req.postDataJSON().outputs) !== JSON.stringify(change)) throw new Error("Different blanks");
-          if (!restore) return route.fulfill({ status: 503 });
+          if (!restore) {
+            unavailableRestores++;
+            return route.fulfill({ status: 503 });
+          }
+          counts.restored++;
           const outputs = [{ ...change[0], amount: 1 }];
           return route.fulfill({ json: { outputs, signatures: sign(outputs) } });
         }
@@ -332,7 +335,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await press(page, "Check transfer");
       await expect.poll(() => counts.released).toBe(1);
       await reload(true);
-      await expect.poll(() => counts.restored, { timeout: 20_000 }).toBe(1);
+      await expect.poll(() => unavailableRestores, { timeout: 20_000 }).toBeGreaterThan(0);
       await check("Paid · checking change");
       await layouts(page, "hosted missing change");
       if (!close) {
@@ -367,9 +370,14 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await press(page, /Change pending/);
         await check("Channel closed");
         await check("Paid · checking change");
+        // The mint can stay unavailable across any number of automatic checks.
+        const beforeRetry = unavailableRestores;
+        await expect.poll(() => unavailableRestores, { timeout: 20_000 }).toBeGreaterThan(beforeRetry);
+        await expect(page.getByRole("button", { name: "Check transfer" })).toBeEnabled();
         expect(await read()).toEqual(pending);
       }
-      restore = true;
+      expect(counts.restored).toBe(0);
+      page.once("domcontentloaded", () => { restore = true; });
       await reload(!!close);
       if (close) await check("Channel closed");
       await check("Cash out complete");
@@ -383,7 +391,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await check("Ecash debit");
       expect(await read()).toMatchObject({ states: ["paid", "settled"], balance: 1, reserved: 0 });
       expect(counts).toEqual({ probes: close ? 2 : 1, sent: 1, issued: 1, issueLookups: 2,
-        invoices: close ? 1 : 2, melts: 1, released: 1, restored: 2, signed: 16 });
+        invoices: close ? 1 : 2, melts: 1, released: 1, restored: 1, signed: 16 });
       expect(wrongIssuer).toBe(0);
       await layouts(page, "hosted cash out confirmed");
     },
