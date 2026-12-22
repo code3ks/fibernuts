@@ -66,6 +66,7 @@ function fixture(t, onRead, channels = false, mintNode, waitForSigning) {
       counterparty: node, amount: "1000000", expires: Date.now() + 60_000 }, fingerprint: hash() },
   });
   return { path, approval, calls, token, message, reserve,
+    noteAcceptance: (binding, id) => db.noteAcceptance(binding, id),
     send: (p, auth = null) => db.handle(signBody(p), auth),
     restart({ legacy = false } = {}) {
       db.close();
@@ -91,6 +92,23 @@ test("registration credential failures belong to the provider, tenant failures t
     await assert.rejects(fiberRpc("lsp_register_tenant", {}, null, "synthetic"), denied(503));
     await assert.rejects(fiberRpc("list_channels", {}, "synthetic", null), denied(401));
     fetch.mock.restore();
+  }
+});
+
+test("unsigned funding work is distinguished from wallet scope and authentication errors", async t => {
+  let error;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ jsonrpc: "2.0", id: 1, error }));
+  for (const [message, status] of [
+    ["Failed to build unsigned funding tx: CkbRpcError(Http(TimedOut))", 504],
+    ["Timeout waiting for unsigned funding tx", 504],
+    ["tenant opening interrupted; retry the same request: timeout", 503],
+    ["tenant already has a different channel opening for this signer", 403],
+  ]) {
+    error = { code: -32000, message };
+    await assert.rejects(fiberRpc("open_channel_with_external_funding", {}, "synthetic"), denied(status));
+    await assert.rejects(fiberRpc("submit_signed_funding_tx", {}, "synthetic"), denied(403));
+    error.code = -32999;
+    await assert.rejects(fiberRpc("open_channel_with_external_funding", {}, "synthetic"), denied(401));
   }
 });
 
@@ -499,6 +517,74 @@ test("an expired opening can read a cached proposal but needs fresh approval for
   await dispatch("renew_opening", renewal);
   await assert.rejects(dispatch("renew_opening", { ...renewal, expires: now + 6000 }), denied(409));
   assert.equal(calls.filter(m => m === "open_channel_with_external_funding").length, 1);
+});
+
+test("two unsigned failures leave only the bound proposal in pending status across restarts", async t => {
+  const ids = Array.from({ length: 3 }, () => "0x" + hash());
+  const channel_id = ids[2];
+  const amount = "0xf4240";
+  let pending = [], bound = [], count = 0;
+  const { approval, message, reserve, send, token, restart, noteAcceptance } = fixture(t, async (method, params) => {
+    if (method === "list_channels") return { channels: params.only_pending ? pending : bound };
+    assert.equal(method, "open_channel_with_external_funding");
+    const id = ids[count++];
+    const binding = { tenant: approval.tenant, operation: intent.operation, amount,
+      key: request.external_channel_signer.base_public_keys.tlc_base_key };
+    assert.throws(() => noteAcceptance({ ...binding, key: "03" + hash() }, id), denied(409));
+    assert.throws(() => noteAcceptance({ ...binding, tenant: hash() }, id), denied(502));
+    noteAcceptance(binding, id);
+    noteAcceptance(binding, id);
+    assert.throws(() => noteAcceptance({ ...binding, amount: "0x1" }, id), denied(409));
+    if (id !== channel_id) throw new Denied(504);
+    return { channel_id, opening_context: { local_amount: amount, remote_amount: "0x0" }, unsigned_funding_tx: {} };
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params) => {
+    const call = message(head, { method, params, bearer: digest(token) });
+    head = call.id;
+    return send(call, token);
+  };
+  const { intent } = reserve(head).params;
+  const request = syntheticRequest(approval.node, { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" },
+    { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args });
+  const open = () => dispatch("open_channel_with_external_funding", { intent, request, supersedes: null });
+  const read = async () => JSON.parse((await dispatch("list_channels", { only_pending: true })).result).channels;
+  const aborted = id => ({ channel_id: id, pubkey: approval.node, is_public: false, is_one_way: false,
+    is_acceptor: false, channel_features: "0x1", channel_outpoint: null, funding_udt_type_script: null,
+    state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" }, local_balance: amount, remote_balance: "0x0",
+    offered_tlc_balance: "0x0", received_tlc_balance: "0x0", pending_tlcs: [], latest_commitment_transaction_hash: null,
+    created_at: "0x123", enabled: false, tlc_expiry_delta: "0x0", tlc_fee_proportional_millionths: "0x0",
+    shutdown_transaction_hash: null, failure_detail: "test timeout" });
+  for (const id of ids.slice(0, 2)) {
+    await assert.rejects(open(), denied(504));
+    pending.push(aborted(id));
+    restart();
+    assert.deepEqual(await read(), pending);
+  }
+  await open();
+  restart();
+  bound = [{ channel_id, state: { state_name: "SigningCommitment" } }];
+  pending.push(...bound);
+  assert.deepEqual(await read(), bound);
+  const status = JSON.parse((await dispatch("get_opening_status",
+    { operation: intent.operation, channel_id, signing: false })).result);
+  assert.deepEqual(status.pending.channels, bound);
+  assert.deepEqual(status.all.channels, bound);
+  const unknown = aborted("0x" + hash());
+  pending = [aborted(channel_id), unknown, ...ids.slice(0, 2).map(aborted)];
+  assert.deepEqual(await read(), [aborted(channel_id), unknown]);
+  for (const change of [{ pubkey: "03" + hash() }, { channel_outpoint: "0x" + hash() + "00000000" },
+    { shutdown_transaction_hash: "0x" + hash() }, { latest_commitment_transaction_hash: "0x" + hash() },
+    { local_balance: "0x1" }, { enabled: true }, { pending_tlcs: [{}] }, { remote_balance: "0x1" },
+    { funding_udt_type_script: {} }, { state: { state_name: "ChannelReady" } }, { new_field: true }]) {
+    pending = [{ ...aborted(ids[0]), ...change }];
+    await assert.rejects(read(), denied(409));
+  }
+  pending = [aborted(ids[0]), aborted(ids[0])];
+  await assert.rejects(read(), denied(409));
+  assert.equal(count, 3);
 });
 
 test("channel opt-in binds exact attempts and scopes status without exposing operator data", async t => {

@@ -138,6 +138,8 @@ export function Payments({ setup, view, account, ready, online }: {
   const settled = finished && matches && completed(op, p);
   const running = view.paying;
   const busy = !!running || !!view.busy;
+  // A background readiness check can block submission without interrupting typing.
+  const lockDraft = !!running || (!!view.busy && view.busy !== "check");
   const accessNeeded = needsAccess(view, Date.now());
   const disabled = busy || !online || accessNeeded || (!!finished && !settled);
   const units = parseAmount(amount);
@@ -302,14 +304,14 @@ export function Payments({ setup, view, account, ready, online }: {
         </> : <>
           {mode ? <>
             <AmountInput id="transfer-amount" unit="RUSD" label="Transfer amount" value={amount} onChange={setAmount}
-              hint="Use up to two decimal places." disabled={busy} />
+              hint="Use up to two decimal places." disabled={lockDraft} />
             <Button busy={running === "review"} disabled={disabled || !account.wallet || !ready || !units}
               onClick={() => void run("review", s => s.review(account, { inbound: true, amount: units! }))}>Review transfer</Button>
-          </> : view.balances ? <AddCashAmount local={view.balances.local} busy={busy} reviewing={running === "review"}
+          </> : view.balances ? <AddCashAmount local={view.balances.local} busy={lockDraft} reviewing={running === "review"}
             disabled={disabled || !account.wallet || !ready}
             review={budget => void run("review", s => s.review(account, { inbound: false, budget }))} />
             : <p>Check the channel balance before adding cash.</p>}
-          <Button variant="secondary" disabled={busy} onClick={() => { choose(null); setError(""); }}>Cancel</Button>
+          <Button variant="secondary" disabled={lockDraft} onClick={() => { choose(null); setError(""); }}>Cancel</Button>
         </>}
       </div>}
     </section>

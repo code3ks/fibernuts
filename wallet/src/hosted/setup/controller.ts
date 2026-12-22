@@ -195,10 +195,17 @@ export class ChannelSetup {
     const config = this.#config;
     const channel = this.#client?.channel;
     check(view === this.#state && channel && config?.mintNode && !view.busy && !view.paying && !view.exit, "Busy");
+    const generation = this.#generation;
     this.#publish({ paying: action, fault: undefined });
     try {
-      return await run(new Settlement(channel, config.mintNode, config.monitor, () => this.#publish({}),
-        () => routeLiquidity(config.profile.funding!.monitor!)));
+      return await run(new Settlement(channel, config.mintNode, config.monitor, protectedUntil => {
+        // The last signed balance check also verifies readiness. Its lease
+        // never survives logout, leaving this view, or an account change.
+        const fresh = protectedUntil && generation === this.#generation && channel === this.#client?.channel &&
+          channel.checkpoint?.operation === view.point?.operation && channel.checkpoint?.stage === "ChannelReady" &&
+          channel.payment?.balanced && navigator.onLine;
+        this.#publish(fresh ? { readyUntil: Math.min(Date.now() + 30_000, protectedUntil) } : {});
+      }, () => routeLiquidity(config.profile.funding!.monitor!)));
     } finally {
       if (this.#switchPending) this.#applyAccount();
       else this.#publish({ paying: undefined });
@@ -462,7 +469,10 @@ export class ChannelSetup {
       } catch (error) {
         // Fiber can retain the request across several 503s. Only resume the
         // original journal entry. Discovery alone cannot authorize a retry.
-        if (!delay || fault(error) !== "Unavailable" || !current()) throw error;
+        // RC2 keeps a failed negotiation until its own timeout. A rapid
+        // retry cannot restart that actor and only holds the review open.
+        if (!delay || fault(error) !== "Unavailable" || !current() ||
+            (error instanceof SignerError && error.service === "proposal")) throw error;
         await wait(delay);
         const saved = channel.checkpoint;
         if (!current() || saved?.stage !== "FundingReview" || saved.operation !== start.operation) throw error;

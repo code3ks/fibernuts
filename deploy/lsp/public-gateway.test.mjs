@@ -142,6 +142,7 @@ test("only a matching private RUSD offer can receive a zero-RUSD acceptance", as
     pubkey: peer, channel_outpoint: null, funding_udt_type_script: rusd, local_balance: "0x0",
     remote_balance: binding.amount, state: { state_name: "NegotiatingFunding" }, pending_tlcs: [] };
   let change = {}, active = [], dispatched = 0;
+  const accepted = "0x" + random();
   const accept = acceptor({
     limit: 1, registered: () => ({ peer, expires: Date.now() + 5000 }),
     async rpc(method, params) {
@@ -149,7 +150,7 @@ test("only a matching private RUSD offer can receive a zero-RUSD acceptance", as
       assert.equal(method, "accept_channel");
       assert.deepEqual(params, { temporary_channel_id: row.channel_id, funding_amount: "0x0" });
       dispatched++;
-      return { channel_id: "0x" + random() };
+      return { channel_id: accepted };
     },
   });
   const run = () => accept(binding, AbortSignal.timeout(2500));
@@ -160,7 +161,7 @@ test("only a matching private RUSD offer can receive a zero-RUSD acceptance", as
   await assert.rejects(run(), { status: 503 });
   assert.equal(dispatched, 0);
   active = [];
-  await run();
+  assert.equal(await run(), accepted);
   assert.equal(dispatched, 1);
 });
 

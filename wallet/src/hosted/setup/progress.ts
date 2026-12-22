@@ -2,7 +2,7 @@ import type { Checkpoint, CloseReview, FundingReview, PaymentView, PayoutReview 
 import { matches, script } from "../chain";
 import type { Phase } from "../client";
 import type { WalletError, fundingPlan } from "../funding-wallet";
-import type { OpeningIntent, SignerFault } from "../profile";
+import type { OpeningIntent, SignerError, SignerFault } from "../profile";
 import type { SetupConfig, WalletId } from "./config";
 
 export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" | "InvalidAmount";
@@ -10,7 +10,7 @@ export type SetupFault = SignerFault | WalletError["reason"] | "WalletMismatch" 
 export type PaymentAction = "review" | "resume" | "refresh" | "confirm" | "change" | "cancel" | "check" | "auto";
 
 export interface Progress {
-  unavailableService?: "chain" | "lsp";
+  unavailableService?: SignerError["service"];
   config?: Omit<SetupConfig, "monitor">;
   selecting?: boolean;
   saved?: { profile: string; address: string }[];

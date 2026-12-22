@@ -5,7 +5,7 @@ import { script } from "../chain";
 import type { Checkpoint, FundingReview } from "../channel";
 import { PUDGE, RUSD } from "../profile";
 import { protectionMonitor, supportsSetup } from "./config";
-import { actionLabel, guidance, problemMessage } from "./guidance";
+import { actionLabel, currentIssue, guidance, problemMessage } from "./guidance";
 import { exact, nextAction, parsePrincipal, permitted, ready, watchingChannel, type Progress } from "./progress";
 
 const binding = { funding_tx_hash: "funding", channel_id: "channel" };
@@ -63,8 +63,30 @@ describe("hosted setup", () => {
     expect(nextAction(attempted, 199)).toBe("resume");
     expect(problemMessage("Unavailable", attempted)).toMatch(/Resume to check the same request/);
     expect(problemMessage("Unavailable", { ...attempted, unavailableService: "chain" })).toMatch(/verify the inputs/);
+    expect(problemMessage("Unavailable", { ...attempted, unavailableService: "proposal" }))
+      .toMatch(/prepare the funding transaction.*5 minutes.*same request/);
     expect(guidance({ ...view, busy: "review" }, "review", false)[0]).toBe("Preparing wallet approval");
     expect(nextAction({ ...view, pendingReturn: true }, 100)).toBe("retryReturn");
+  });
+
+  it("shows the current opening step instead of a stale warning while rechecking", () => {
+    const saved: Progress = { ...view, point: { ...point, problem: { status: "Recoverable", reason: "ScopeMismatch" } } };
+    expect(currentIssue(saved)).toBe("ScopeMismatch");
+    for (const busy of ["resume", "propose", "renew", "sync", "review"] as const) {
+      expect(currentIssue({ ...saved, busy })).toBeUndefined();
+      expect(currentIssue({ ...saved, busy, fault: "ChainConflict" })).toBe("ChainConflict");
+    }
+    expect(guidance({ ...saved, busy: "propose" }, "resume", false)[0]).toBe("Preparing your proposal");
+    expect(guidance({ ...saved, busy: "renew" }, "renew", false)[0]).toBe("Checking the saved opening");
+    expect(guidance({ ...saved, busy: "estimate" }, "estimate", false)[0]).toBe("Checking your funds");
+  });
+
+  it("keeps a quote and an automatic channel refresh distinct from a manual status check", () => {
+    const funded: Progress = { ...view, point: { ...point, stage: "ChannelReady" } };
+    expect(guidance({ ...funded, paying: "review" }, "check", false)[0]).toBe("Reviewing transfer");
+    expect(guidance(funded, "check", false, true)[0]).toBe("Refreshing channel status");
+    expect(guidance(funded, "check", false)[0]).toBe("Check channel readiness");
+    expect(guidance(funded, "check", true)[0]).toBe("Channel ready");
   });
 
   it("keeps a shallow or conflicting closing payout unverified", () => {

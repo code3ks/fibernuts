@@ -14,7 +14,7 @@ import { ChannelSetup } from "./controller";
 import { FundingDetails } from "./FundingDetails";
 import { ExitDetails } from "./ExitDetails";
 import { Payments } from "./Payments";
-import { actionLabel, guidance, problemMessage, problems } from "./guidance";
+import { actionLabel, currentIssue, guidance, problemMessage, problems } from "./guidance";
 import { afterSigning, exact, nextAction, permitted, ready, watchingChannel, type Action, type Progress } from "./progress";
 import "./setup.css";
 
@@ -94,10 +94,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const action = nextAction(view, now);
   const done = online && ready(view, now);
   const watching = online && compatible && watchingChannel(view, now);
-  const [title, detail] = guidance(view, action, done);
+  const [title, detail] = guidance(view, action, done, watching);
   const busy = view.busy;
   const problem = view.point?.problem;
-  const issue = view.fault ?? (problem?.status === "Recoverable" && problem.reason !== "UnknownOutcome" ? problem.reason : null);
+  const issue = currentIssue(view);
   const pending = afterSigning(view.point) && view.point?.stage !== "FundingDispatchRecorded" && !view.another;
   const choosing = action === "connect" || action === "signIn" || action === "load";
   const rejected = action === "another" && (problem?.reason === "OpeningRejected" ||
@@ -121,10 +121,10 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   }, [compatible, online, view, busy, action, signInOnConnect, canStart]);
 
   useEffect(() => {
-    if (busy || activePayment || focusedStep.current === title) return;
+    if (busy || watching || view.paying || activePayment || focusedStep.current === title) return;
     focusedStep.current = title;
-    if (!watching) heading.current?.focus({ preventScroll: true });
-  }, [title, busy, activePayment, watching]);
+    heading.current?.focus({ preventScroll: true });
+  }, [title, busy, activePayment, watching, view.paying]);
 
   useEffect(() => {
     if (!online || !compatible || busy || view.fault || !view.fundingCheckAt ||
@@ -184,7 +184,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {watching ? <Notice tone="processing" title="Checking automatically">
         This step is saved. Keep the tab open for updates, or return here to check later.
       </Notice> : online && busy && <Notice tone="processing" title="In progress">
-        {(busy === "propose" || busy === "resume") && "Fiber is preparing the same proposal. This can take a minute. "}
+        {(busy === "propose" || busy === "resume") && "This can take a minute. "}
         Keep this tab open until the step finishes.</Notice>}
       {issue && (!activePayment || view.fault || action === "register") &&
         <Notice tone="recoverable" title={view.config ? "Check before continuing" : "Cannot load this device"}>

@@ -172,6 +172,26 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await expect(page.getByText(/needs at least 0.01005 RUSD/)).toBeVisible();
       await budget.fill("0.01005");
       await expect(review).toBeEnabled();
+      if (interruptProbe) {
+        const resume = Promise.withResolvers();
+        await page.route("**/v1/protection", async route => {
+          await resume.promise;
+          await route.fallback();
+        }, { times: 1 });
+        try {
+          // Let the 30-second lease expire with both clocks in sync.
+          await page.waitForRequest("**/v1/protection", { timeout: 45_000 });
+          await check("Refreshing channel status");
+          await expect(budget).toBeFocused();
+          await budget.fill("0.011");
+          await expect(review).toBeDisabled();
+        } finally {
+          resume.resolve();
+        }
+        await expect(review).toBeEnabled();
+        await expect(budget).toBeFocused();
+        await expect(budget).toHaveValue("0.011");
+      }
       await budget.fill("0.01400001");
       await expect(review).toBeDisabled();
       await press(page, "Use full balance");

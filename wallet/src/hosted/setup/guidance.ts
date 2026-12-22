@@ -58,11 +58,21 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   ProtectionUnavailable: "Independent protection is unavailable. Check that you still have 200 CKB in one plain cell for recovery, then try again.",
 };
 
+export function currentIssue(view: Progress): Problem | undefined {
+  if (view.fault) return view.fault;
+  if (view.busy && ["propose", "resume", "renew", "sync", "review", "wallet", "redirect"].includes(view.busy)) return;
+  const problem = view.point?.problem;
+  if (problem?.status === "Recoverable" && problem.reason !== "UnknownOutcome") return problem.reason;
+}
+
 export function problemMessage(issue: Problem, view: Progress) {
   if (issue === "ChainConflict" && view.point?.stage === "Closing") {
     return "The closing payout is unverified. It may need more confirmations or the chain data may have changed. Keep this browser data and check again.";
   }
   if (issue === "Unavailable" && view.point?.stage === "FundingReview" && view.attempted) {
+    if (view.unavailableService === "proposal") {
+      return "Fiber couldn’t prepare the funding transaction. You haven’t signed it. The previous attempt can take up to 5 minutes to clear. Resume the same request here.";
+    }
     return view.unavailableService === "chain"
       ? "The CKB testnet check was interrupted. Resume to verify the inputs for your saved proposal."
       : "Fiber hasn’t returned your proposal yet. Resume to check the same request. You haven’t signed the funding transaction.";
@@ -88,11 +98,15 @@ export function problemMessage(issue: Problem, view: Progress) {
   return problems[issue];
 }
 
-export function guidance(view: Progress, action: Action, isReady: boolean): [string, string] {
+export function guidance(view: Progress, action: Action, isReady: boolean, watching = false): [string, string] {
   const stage = view.point?.stage;
   // The controller clears the last approval as soon as it starts using it.
   // Keep the current step visible until the new checkpoint is available.
   switch (view.busy) {
+    case "estimate": return ["Checking your funds", "Checking RUSD, the CKB reserve and fees on Pudge."];
+    case "propose": return ["Preparing your proposal", "Checking the funding inputs and requesting your channel terms from Fiber."];
+    case "resume": return ["Checking your proposal", "Looking up the same opening with Fiber. Your amount and wallet stay the same."];
+    case "renew": case "sync": return ["Checking the saved opening", "Checking whether Fiber still has this proposal before renewing approval."];
     case "wallet":
     case "redirect": return ["Waiting for " + provider(view), "Approve the funding transaction in your wallet or cancel there to return."];
     case "submit": return ["Submitting funding", "Waiting for Fiber to confirm the saved transaction. Do not sign a replacement."];
@@ -115,6 +129,9 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
       default: return ["Opening cancelled", "The device stopped before sending an opening request."];
     }
   }
+  if (view.paying === "review" && stage === "ChannelReady") {
+    return ["Reviewing transfer", "Checking the mint route and the fee for this amount."];
+  }
   if (view.payment && !view.payment.finished && action !== "register") {
     return ["Fiber channel", "Keep this browser data until your channel and mint both confirm the result."];
   }
@@ -124,6 +141,9 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
   if (action === "check" && (stage === "ChannelPending" || stage === "ChannelReady") &&
       view.point?.problem?.reason === "ProtectionUnavailable") {
     return ["Waiting for protection", "Funding was confirmed. Recheck the monitor before relying on this channel."];
+  }
+  if (stage === "ChannelReady" && watching && !view.point?.problem) {
+    return ["Refreshing channel status", "Checking the peer and protection before your next transfer."];
   }
   switch (action) {
     case "confirmClose": return ["Return funds to your wallet", "Confirm to close this channel with the peer. Keep this tab open while both sides sign."];
@@ -160,7 +180,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean): [str
         case "FundingDispatchRecorded": return ["Signed funding saved", view.stopped
           ? "Fiber cancelled the opening, but this browser can’t rule out an earlier submission. Keep the saved transaction and check its status here. Avoid signing a replacement."
           : "Check whether Fiber received the transaction. Keep this browser and avoid signing a replacement."];
-        case "FundingSubmitted": return ["Waiting for confirmations", "Funding was submitted. Check again for confirmation on CKB testnet."];
+        case "FundingSubmitted": return ["Waiting for confirmations", "Funding was submitted. The channel needs confirmation on CKB testnet before it can be used."];
         case "ChannelPending": return ["Waiting for the peer", "Funding is confirmed. The peer, signer and protection must all be available before the channel is ready."];
         case "Closing": return ["Waiting for settlement", "A close is in progress. Keep monitoring until your wallet payout is confirmed."];
         default: return ["Check channel readiness", "Recheck the funding output, peer connection and independent protection. A saved status can be out of date."];

@@ -25,6 +25,13 @@ export async function fiberRpc(method, params, token, operator) {
   const data = JSON.parse(raw);
   if (JSON.stringify(data) !== raw || data.id !== 1 || data.jsonrpc !== "2.0") throw new Denied(502);
   if (data.error?.code === -32999) throw new Denied(privileged ? 503 : 401);
+  if (method === "open_channel_with_external_funding" && data.error?.code === -32000 &&
+      typeof data.error.message === "string") {
+    const message = data.error.message;
+    if (message.startsWith("Failed to build unsigned funding tx: ") ||
+        message === "Timeout waiting for unsigned funding tx") throw new Denied(504);
+    if (message.startsWith("tenant opening interrupted; retry the same request: ")) throw new Denied(503);
+  }
   const empty = method === "create_watch_channel" || method === "shutdown_channel";
   if (data.error || (empty ? data.result !== null : !data.result)) throw new Denied(403);
   return data.result;
