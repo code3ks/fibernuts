@@ -7,11 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { WebSocketServer } from "ws";
 import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
 import { provider } from "../../wallet/src/hosted/provider.ts";
 import { acceptor, temporaryId } from "./acceptor.mjs";
 import { independentChain, liquidity, monitor, observe } from "./protection.mjs";
 import { publicGateway } from "./public-gateway.mjs";
+import { waitForSigning } from "./signing-events.mjs";
 import { initialize, selfService } from "./self-service.mjs";
 import { asset, genesis } from "./tenant-scope.mjs";
 
@@ -19,6 +21,40 @@ const random = (bytes = 32) => randomBytes(bytes).toString("hex");
 const site = "https://fibernuts.xyz";
 const rusd = { code_hash: asset.codeHash, hash_type: asset.hashType, args: asset.args };
 const wallet = { code_hash: "0x" + random(), hash_type: "type", args: "0x" + random(20) };
+
+test("a loopback signing subscription only wakes on this tenant channel and closes on loss or timeout", async t => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  t.after(() => server.close());
+  const token = random(), channel_id = "0x" + random();
+  for (const mode of ["pending", "disconnect", "other channel"]) {
+    const connection = once(server, "connection");
+    const event = waitForSigning(channel_id, token, server.address().port);
+    const [ws, request] = await connection;
+    assert.equal(request.url, "/");
+    assert.equal(request.headers.authorization, "Bearer " + token);
+    const [raw] = await once(ws, "message");
+    assert.deepEqual(JSON.parse(raw.toString()), {
+      jsonrpc: "2.0", id: 1, method: "subscribe", params: ["channel_signing", { channel_ids: [channel_id] }],
+    });
+    const closed = once(ws, "close");
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "sub" }));
+    ws.send(JSON.stringify({ jsonrpc: "2.0", method: "subscribe" }));
+    const notify = (id, subscription, type) => ws.send(JSON.stringify({
+      jsonrpc: "2.0", method: "subscribe", params: { subscription, result: {
+        type: "channel_signing", data: { channel_id: id, status: { type } },
+      } },
+    }));
+    notify(channel_id, "sub", "NoSignatureRequired");
+    notify(channel_id, "other", "SignatureRequired");
+    notify("0x" + random(), "sub", "SignatureRequired");
+    if (mode === "pending") notify(channel_id, "sub", "SignatureRequired");
+    if (mode === "disconnect") ws.terminate();
+    assert.equal(await event, mode === "pending");
+    await closed;
+  }
+});
+
 const directory = t => {
   const dir = mkdtempSync(join(tmpdir(), "hosted-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

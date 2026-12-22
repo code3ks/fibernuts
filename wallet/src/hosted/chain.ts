@@ -34,7 +34,12 @@ interface Receipt {
   transaction: (FundingTransaction & { hash: string }) | null;
   tx_status: { status: string; block_number?: string; block_hash?: string };
 }
+type LiveCell = { status: string; cell: { output: Cell["output"]; data: { content: string } } | null };
+type Query = [method: string, ...params: unknown[]];
+type Header = { number: string; hash: string };
 interface Mined { transaction: FundingTransaction; hash: string; confirmations: number; block_hash: string }
+interface PaymentScan { receipt: Receipt; funding: Mined; live: Cell; median: number }
+const NEXT_SCAN_MS = 4_000;
 type Observation =
   | { type: "absent"; inputs: Cell[] }
   | { type: "pending"; transaction: FundingTransaction }
@@ -60,30 +65,44 @@ export class ChainReader {
   private readonly deadline = Date.now() + 30_000;
   private readonly signal: AbortSignal;
   private retried = false;
+  private tipHeader?: { binding: Binding; at: number; header: Header; receipt: Receipt };
+  private early?: { binding: Binding; at: number; scan: PaymentScan };
 
   constructor(private readonly config: { rpc: string; policy?: Pick<ChannelConfig["policy"], "commitment_lock"> },
-    session: AbortSignal) {
+    private readonly session: AbortSignal) {
     this.signal = AbortSignal.any([session, AbortSignal.timeout(30_000)]);
   }
 
   private async rpc<T>(method: string, ...params: unknown[]): Promise<T> {
-    const id = ++this.id;
-    if (id > 256 || Date.now() >= this.deadline || this.signal.aborted) throw new SignerError("Unavailable", "chain");
+    const [result] = await this.read<[T]>([method, ...params]);
+    return result;
+  }
+
+  private async read<T extends unknown[]>(...queries: { [K in keyof T]: Query }): Promise<T> {
+    const calls = queries.map(([method, ...params]) => ({ jsonrpc: "2.0", id: ++this.id, method, params }));
+    if (this.id > 256 || Date.now() >= this.deadline || this.signal.aborted) throw new SignerError("Unavailable", "chain");
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(10_000)]);
     try {
       const response = await fetch(this.config.rpc, {
         method: "POST", headers: { "Content-Type": "application/json" },
         redirect: "error", cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
-        signal, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        signal, body: JSON.stringify(calls.length === 1 ? calls[0] : calls),
       });
       if (response.status === 429) throw new SignerError("SlowDown");
       if (response.status === 408 || response.status >= 500) throw new SignerError("Unavailable", "chain");
       check(response.ok, "UnknownData");
-      const body = await readJson(response) as { jsonrpc: string; id: number; result: T };
-      check(body?.jsonrpc === "2.0" && body.id === id && Object.keys(body).length === 3 &&
-        Object.hasOwn(body, "result"), "UnknownData");
+      const body = await readJson(response);
+      const replies = calls.length === 1 ? [body] : body;
+      check(Array.isArray(replies) && replies.length === calls.length, "UnknownData");
+      // Batch responses may be reordered. An omitted, repeated or foreign
+      // id must never substitute one block hash for another.
+      const results = calls.map(({ id }) => {
+        const item = replies.find(reply => reply?.id === id);
+        check(item?.jsonrpc === "2.0" && Object.keys(item).length === 3 && Object.hasOwn(item, "result"), "UnknownData");
+        return item.result;
+      });
       check(!signal.aborted && Date.now() < this.deadline, "Unavailable");
-      return body.result;
+      return results as T;
     } catch (error) {
       if (error instanceof SignerError && error.reason !== "Unavailable") throw error;
       // One extra read per scan, at the same RPC and within the original
@@ -92,7 +111,7 @@ export class ChainReader {
         throw new SignerError("Unavailable", "chain");
       }
       this.retried = true;
-      return this.rpc<T>(method, ...params);
+      return this.read<T>(...queries);
     }
   }
 
@@ -124,8 +143,11 @@ export class ChainReader {
   private async live(point: OutPoint, pool = false): Promise<Cell | null> {
     hash(point?.tx_hash);
     check(quantity(point.index) <= 0xffffffff, "UnknownData");
-    const result = await this.rpc<{ status: string; cell: { output: Cell["output"]; data: { content: string } } | null }>(
-      "get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true, pool);
+    const result = await this.rpc<LiveCell>("get_live_cell", { tx_hash: point.tx_hash, index: point.index }, true, pool);
+    return this.cell(point, result);
+  }
+
+  private cell(point: OutPoint, result: LiveCell): Cell | null {
     if ((result?.status === "dead" || result?.status === "unknown") && result.cell === null) return null;
     check(result?.status === "live" && result.cell?.output && typeof result.cell.data?.content === "string", "ChainConflict");
     return { out_point: point, output: result.cell.output, data: result.cell.data.content };
@@ -240,6 +262,10 @@ export class ChainReader {
   private async locate(id: string) {
     hash(id);
     const result = await this.rpc<Receipt | null>("get_transaction", id);
+    return this.located(id, result);
+  }
+
+  private located(id: string, result: Receipt | null) {
     if (result === null || (["unknown", "rejected"].includes(result?.tx_status?.status) &&
         result.transaction === null && result.tx_status.block_hash == null && result.tx_status.block_number == null)) {
       return null;
@@ -365,22 +391,88 @@ export class ChainReader {
     return { genesis, spend: view.spend, child: view.settlements[0] ?? null, live, mined_epoch, tip_epoch, median: quantity(time) };
   }
 
-  async payment(binding: Binding) {
-    const genesis = await this.anchorTip();
-    const block = this.anchors.values().next().value;
-    hash(block);
-    // Read these at the same anchored tip on every signing turn. Include
-    // pool spends so a funding cell being closed cannot protect a release.
-    const [funding, live, time] = await Promise.all([
-      this.locate(binding.funding_tx_hash),
-      this.live({ tx_hash: binding.funding_tx_hash, index: "0x0" }, true),
-      this.rpc("get_block_median_time", block),
-    ]);
-    check(funding?.hash && live, "ChainConflict");
+  // The final tip can start one more scan during the signing request
+  // recheck. A conflicting read must stop the current handoff as well.
+  async nextPayment(binding: Binding, signal: AbortSignal) {
+    const next = new ChainReader(this.config, signal);
+    const tip = this.tipHeader;
+    this.tipHeader = undefined;
+    check(tip && tip.binding.channel_id === binding.channel_id && tip.binding.funding_tx_hash === binding.funding_tx_hash,
+      "SignerConflict");
+    // A slow signer still needs the current pool and block checks. Only
+    // reusing this work on the next turn depends on the elapsed time.
+    next.early = { binding: tip.binding, at: tip.at,
+      scan: await next.paymentCells(binding, tip.header, tip.receipt) };
+    return next;
+  }
+
+  private async paymentCells(binding: Binding, header: Header, committed?: Receipt): Promise<PaymentScan> {
+    hash(binding.funding_tx_hash);
+    this.tip = quantity(header?.number);
+    check(this.tip > 0, "ChainConflict");
+    hash(header.hash);
+    this.anchors.clear();
+    this.anchors.set(header.number, header.hash);
+    const point = { tx_hash: binding.funding_tx_hash, index: "0x0" };
+    // The funding transaction is immutable at its block hash. Only carry it
+    // forward if the final canonicality check includes that block every time.
+    const heights = committed ? [...new Set([header.number, committed.tx_status.block_number!])] : [];
+    const [source, cell, time, ...blocks] = await this.read<[string | Receipt | null, LiveCell, string, ...string[]]>(
+      committed ? ["get_block_hash", "0x0"] : ["get_transaction", point.tx_hash],
+      ["get_live_cell", point, true, true], ["get_block_median_time", header.hash],
+      ...heights.map((height): Query => ["get_block_hash", height]));
+    if (committed) check(source === PUDGE, "ScopeMismatch");
+    const receipt = committed ?? source;
+    check(receipt && typeof receipt === "object", "ChainConflict");
+    const funding = this.located(point.tx_hash, receipt);
+    const live = this.cell(point, cell);
+    check(funding?.hash && live && heights.every((height, i) => blocks[i] === this.anchors.get(height)), "ChainConflict");
+    const output = funding.transaction.outputs?.[0];
+    check(output && live.data === funding.transaction.outputs_data?.[0] && live.output.capacity === output.capacity &&
+      matches(live.output.lock, output.lock) && matches(live.output.type, output.type), "ChainConflict");
     const median = quantity(time);
     check(median > 0, "ChainConflict");
-    await this.verifyAnchors();
+    return { receipt, funding, live, median };
+  }
+
+  async payment(binding: Binding) {
+    this.tipHeader = undefined;
+    const early = this.early;
+    this.early = undefined;
+    let scan: PaymentScan | undefined;
+    if (early) {
+      check(early.binding.channel_id === binding.channel_id && early.binding.funding_tx_hash === binding.funding_tx_hash,
+        "SignerConflict");
+      const age = Date.now() - early.at;
+      if (age >= 0 && age < NEXT_SCAN_MS) scan = early.scan;
+    }
+    // A suspended tab may outlive the entire speculative read. A new scan
+    // gets its own deadline while still respecting the original logout signal.
+    const reader = early && !scan ? new ChainReader(this.config, this.session) : this;
+    const { at, header, receipt, observation, median } = await reader.observePayment(binding, scan);
+    this.tipHeader = { binding: { ...binding }, at, header, receipt };
+    return { chain: { genesis: PUDGE, observation }, median };
+  }
+
+  private async observePayment(binding: Binding, scan?: PaymentScan) {
+    if (!scan) {
+      const [genesis, header] = await this.read<[string, Header]>(["get_block_hash", "0x0"], ["get_tip_header"]);
+      check(genesis === PUDGE, "ScopeMismatch");
+      scan = await this.paymentCells(binding, header);
+    }
+    const { receipt, funding, live, median } = scan;
+    const anchors = [...this.anchors];
+    const at = Date.now();
+    const [tip, cell, ...blocks] = await this.read<[Header, LiveCell, ...string[]]>(
+      ["get_tip_header"], ["get_live_cell", live.out_point, true, true],
+      ...anchors.map(([height]): Query => ["get_block_hash", height]));
+    hash(tip?.hash);
+    check(quantity(tip.number) >= this.tip && (!this.anchors.has(tip.number) || this.anchors.get(tip.number) === tip.hash) &&
+      anchors.every(([, block], i) => blocks[i] === block), "ChainConflict");
+    const final = this.cell(live.out_point, cell);
+    check(final && final.data === live.data && final.output.capacity === live.output.capacity &&
+      matches(final.output.lock, live.output.lock) && matches(final.output.type, live.output.type), "ChainConflict");
     const observation = { type: "confirmed", funding, live, spend: null, settlements: [] };
-    return { chain: { genesis, observation }, median };
+    return { at, header: tip, receipt, observation, median };
   }
 }

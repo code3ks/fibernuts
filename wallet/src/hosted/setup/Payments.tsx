@@ -9,7 +9,7 @@ import { addCashPlan, ADD_REVIEW_MARGIN_MS, CashOutShortfall, MIN_ADD_BUDGET, re
   type Account, type PaymentReview, type Settlement } from "../settlement";
 import type { ChannelSetup } from "./controller";
 import { problems } from "./guidance";
-import { checkDelay, retryFor, scheduleCheck, type Retry } from "./payment-recovery";
+import { checkDelay, retryFor, retryMessage, scheduleCheck, type Retry } from "./payment-recovery";
 import { exact, needsAccess, parsePrincipal, type Progress } from "./progress";
 
 function fiberProgress(p: PaymentView) {
@@ -114,6 +114,7 @@ export function Payments({ setup, view, account, ready, online }: {
   const [, refresh] = useState(0);
   const [error, setError] = useState<string | SignerError | CashOutShortfall>("");
   const [failure, setFailure] = useState<{ retry?: Retry; count: number }>();
+  const mintChecks = useRef({ id: "", count: 0 });
   const heading = useRef<HTMLHeadingElement>(null);
   const p = view.payment;
   // The signer publishes the replacement before React receives its review.
@@ -172,8 +173,11 @@ export function Payments({ setup, view, account, ready, online }: {
     (!failure || failure.retry) && !disabled;
   useEffect(() => {
     if (!polling) return;
-    return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? 0, p.balanced), () => {
-      if (view === setup.snapshot && !needsAccess(view, Date.now())) void resume();
+    const checks = mintChecks.current.id === p.id ? mintChecks.current.count : 0;
+    return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? checks, p.balanced), () => {
+      if (view !== setup.snapshot || needsAccess(view, Date.now())) return;
+      if (p.balanced) mintChecks.current = { id: p.id, count: checks + 1 };
+      void resume();
     });
   }, [polling, view, account.wallet, failure, op]);
   const draft = review?.operation ?? op;
@@ -227,9 +231,7 @@ export function Payments({ setup, view, account, ready, online }: {
               ? "The approval window ended. Checking whether the original payment settled or was cancelled."
               : "Keep this tab open while your browser signs the channel updates."} Do not pay again.</p>
           {!online ? <p>Checks will resume when you reconnect.</p>
-            : polling && <p>{failure?.retry === "network" ? "Connection interrupted. Retrying automatically."
-              : failure?.retry === "slow" ? "Too many requests. Retrying in a minute."
-              : "Checking automatically."}</p>}
+            : polling && <p>{retryMessage(failure?.retry)}</p>}
         </>}
       </>}
       {completed && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}

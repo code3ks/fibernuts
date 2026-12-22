@@ -1,7 +1,7 @@
 import { HttpResponseError, NetworkError } from "@cashu/cashu-ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SignerError } from "../profile";
-import { checkDelay, retryFor, scheduleCheck } from "./payment-recovery";
+import { checkDelay, retryFor, retryMessage, scheduleCheck } from "./payment-recovery";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -67,12 +67,22 @@ describe("automatic channel checks", () => {
     stop();
   });
 
+  it("checks a lagging mint promptly after balance confirmation without shortening rate limits", () => {
+    expect([0, 1, 2, 3, 4, 10].map(i => checkDelay(undefined, i, true)))
+      .toEqual([1000, 2000, 4000, 8000, 12000, 12000]);
+    expect(checkDelay(undefined, 0, false)).toBe(3000);
+    expect(checkDelay("slow", 0, true)).toBe(60_000);
+    expect(checkDelay("protection", 0, true)).toBe(15_000);
+  });
+
   it("backs off on transient failures and stops on invalid data or changed permission", () => {
     expect(retryFor(new SignerError("ProtectionUnavailable"))).toBe("protection");
     expect(retryFor(new SignerError("RecoveryRequired"))).toBe("pending");
     expect(retryFor(new SignerError("Unavailable"))).toBe("network");
-    expect(retryFor(new NetworkError("offline"))).toBe("network");
-    expect(retryFor(new HttpResponseError("busy", 503))).toBe("network");
+    expect(retryMessage(retryFor(new SignerError("Unavailable", "lsp")))).toContain("channel service");
+    expect(retryMessage(retryFor(new SignerError("Unavailable", "chain")))).toContain("CKB network");
+    expect(retryMessage(retryFor(new NetworkError("offline")))).toContain("the mint");
+    expect(retryFor(new HttpResponseError("busy", 503))).toBe("mint");
     expect(retryFor(new HttpResponseError("limit", 429))).toBe("slow");
     expect(checkDelay("slow", 1, false)).toBe(60_000);
     expect([1, 2, 3, 4, 5, 50].map(i => checkDelay("network", i, false)))

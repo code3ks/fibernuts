@@ -7,7 +7,7 @@ import { checkWalletSnapshot, type WalletSnapshot } from "../lib/storage";
 import { asMeltQuote, storeMeltQuote, sumProofs, units, type FibernutsWallet,
   type MeltExecution, type MintQuote } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView, ProtectionMonitor } from "./channel";
-import { check, sha256 } from "./profile";
+import { check, sha256, SignerError } from "./profile";
 import { supportsSetup } from "./setup/config";
 
 // The RC2 trampoline probe needs the full fee cap on the first hop.
@@ -422,14 +422,20 @@ export class Settlement {
     // Bound each check. A stalled peer, offline mint or suspended browser
     // leaves the operation available for the same status-only recovery.
     try {
+      const series = {};
       for (let i = 0, idle = 0; i < 16 && !payment.balanced && idle < 2; i++) {
-        const action = await channel.advancePayment(channel.checkpoint!, payment, digest, this.monitor);
+        const action = await channel.advancePayment(channel.checkpoint!, payment, digest, this.monitor, series);
         payment = this.#payment();
         this.progress?.();
         if (action) idle = 0;
         else if (!payment.balanced && ++idle < 2) await new Promise(resolve => setTimeout(resolve, 400));
       }
-    } catch (e) { error = e; }
+    } catch (e) {
+      // A mint outage must not turn a conflicting channel observation or a
+      // rate limit into a normal network retry.
+      if (e instanceof SignerError && !["Unavailable", "RecoveryRequired", "ProtectionUnavailable"].includes(e.reason)) throw e;
+      error = e;
+    }
     payment = this.#payment();
     check(stored(account, channel, payment) === op && payment.prepared === digest, "SignerConflict");
     if (account.wallet && operationNeedsAttention(op)) {

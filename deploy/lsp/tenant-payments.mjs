@@ -1,11 +1,11 @@
 // Private payment mode. The tenant can act only on the funded opening and
 // the exact RUSD invoice it registered. Never store payloads or secrets here.
 import { isDeepStrictEqual as equal } from "node:util";
-import { asset, channel, digest, fields, requireThat } from "./tenant-scope.mjs";
-import { checkSignature } from "./tenant-channels.mjs";
+import { asset, channel, digest, fields, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
+import { channelOnline, checkSignature } from "./tenant-channels.mjs";
 
 export const paymentMethods = new Set([
-  "new_invoice", "get_invoice", "settle_invoice", "send_payment", "get_payment", "submit_payment_signature",
+  "new_invoice", "get_invoice", "settle_invoice", "send_payment", "get_payment", "get_payment_status", "submit_payment_signature",
 ]);
 
 const script = { code_hash: asset.codeHash, hash_type: "type", args: asset.args };
@@ -38,6 +38,39 @@ function checkSend(req, hash, mintNode, provider) {
   return fingerprint(terms);
 }
 
+async function paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait) {
+  const read = async () => {
+    const signing = await rpc("get_channel_signing_status", { channel_id });
+    requireThat(signing?.channel_id === channel_id &&
+      ["SignatureRequired", "NoSignatureRequired"].includes(signing.status?.type), 502);
+    const result = transfer ? await rpc(transfer.inbound ? "get_invoice" : "get_payment", { payment_hash }) : undefined;
+    if (transfer) requireThat(transfer.inbound
+      ? result?.invoice?.data?.payment_hash === payment_hash &&
+        ["Open", "Received", "Paid", "Cancelled", "Expired"].includes(result.status)
+      : result?.payment_hash === payment_hash && ["Created", "Inflight", "Success", "Failed"].includes(result.status), 502);
+    const all = await rpc("list_channels", { include_closed: true });
+    requireThat(Array.isArray(all?.channels), 502);
+    const rows = all.channels.filter(row => row?.channel_id === channel_id);
+    requireThat(rows.length === 1, 409);
+    return { all, signing, result, row: rows[0] };
+  };
+  let { all, signing, result, row } = await read();
+  // RC2 can report Success or Paid before the last commitment clears.
+  // A held invoice needs the browser immediately to decide on release.
+  if (wait && transfer && row.state?.state_name === "ChannelReady" && signing.status.type === "NoSignatureRequired" &&
+      result.status !== "Received" && (["Created", "Inflight", "Open"].includes(result.status) ||
+        (Array.isArray(row.pending_tlcs) && row.pending_tlcs.some(t => t?.payment_hash === payment_hash) && !noLockedTransfers(row)))) {
+    await wait(channel_id);
+    // Notifications only wake the reader. Revalidate under the same guard, even on timeout.
+    ({ all, signing, result } = await read());
+  }
+  const pending = await rpc("list_channels", { only_pending: true });
+  const tower = await rpc("get_watchtower_signing_status", { channel_id });
+  requireThat(Array.isArray(pending?.channels) && tower?.channel_id === channel_id, 502);
+  const online = await channelOnline(approval, channel_id, all, status);
+  return { all, pending, signing, tower, online, result };
+}
+
 export function paymentLedger(db, approval, mintNode) {
   requireThat(typeof mintNode === "string" && /^0[23][0-9a-f]{64}$/.test(mintNode) && mintNode !== approval.node);
   db.exec(`CREATE TABLE IF NOT EXISTS transfers (
@@ -57,12 +90,16 @@ export function paymentLedger(db, approval, mintNode) {
   const balance = db.prepare(`INSERT INTO actions VALUES(?,?,?) ON CONFLICT(operation,kind) DO UPDATE
     SET fingerprint=excluded.fingerprint`);
 
-  return async ({ method, params }, guard, rpc) => {
-    fields(params, "operation channel_id payment payment_hash request");
+  return async ({ method, params }, guard, rpc, status, wait) => {
+    const snapshot = method === "get_payment_status";
+    const beforeDispatch = snapshot && params?.payment === undefined;
+    fields(params, beforeDispatch ? "operation channel_id" :
+      snapshot ? "operation channel_id payment payment_hash" : "operation channel_id payment payment_hash request");
     const { operation, channel_id, payment, payment_hash, request } = params;
     const current = opening.get();
-    requireThat(current && current.operation === operation && current.channel === channel_id &&
-      typeof payment === "string" && /^[0-9a-f]{32}$/.test(payment) && channel(payment_hash), 409);
+    requireThat(current && current.operation === operation && current.channel === channel_id, 409);
+    if (beforeDispatch) return paymentStatus(approval, channel_id, null, null, rpc, status);
+    requireThat(typeof payment === "string" && /^[0-9a-f]{32}$/.test(payment) && channel(payment_hash), 409);
     const hash = digest(payment_hash);
     const transfer = find.get(payment, operation, hash);
     if (method === "new_invoice" || method === "send_payment") {
@@ -88,6 +125,7 @@ export function paymentLedger(db, approval, mintNode) {
       return result;
     }
     requireThat(transfer?.sent === 1, 409);
+    if (snapshot) return paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait);
     if (method === "get_invoice" || method === "get_payment") {
       requireThat(!!transfer.inbound === (method === "get_invoice") && equal(request, { payment_hash }));
       return rpc(method, request);

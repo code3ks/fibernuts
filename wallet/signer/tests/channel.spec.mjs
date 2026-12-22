@@ -53,6 +53,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
   let channel_id = complete.channel_id;
   pending.opening.expires = pending.channel.terms.expires = Date.now() + 100_000;
   const setup = { invoice: pending.invoice, node, policy: config(policy), mintNode: payments?.mintNode,
+    mobile: payments?.mobile,
     lock: { codeHash: policy.wallet.code_hash, hashType: policy.wallet.hash_type, args: policy.wallet.args },
     seed: (page, origin) => enrollDevice
       ? enrollDevice(page, { origin, node, policy: setup.policy, lock: setup.lock }, installChain)
@@ -163,9 +164,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
       window.signed = structuredClone(proposal.unsigned_funding_tx);
       signed.witnesses[0] = "0xaabb";
       window.fetch = async (url, init) => {
-        if (url === "https://chain.invalid") {
-          if (window.chainUnavailable) throw new Error("Synthetic chain outage");
-          const { id, method, params } = JSON.parse(init.body);
+        function chainResult({ id, method, params }) {
           if (method === "get_cells" && window.changeDuringEstimate) {
             window.changeDuringEstimate = false;
             window.replaceWallet("accountsChanged");
@@ -189,6 +188,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
               ({ ...cell, tx_index: "0x1", block_number: "0xc", output_data: cell.data })),
           };
           else if (method === "get_tip_block_number") result = "0x10";
+          else if (method === "get_tip_header") result = { number: "0x10", hash: block };
           else if (method === "get_block_median_time") result = "0x" + (Date.now() - 5000).toString(16);
           else if (method === "get_transaction" && params[0] === window.payout?.hash) result = {
             transaction: window.payout, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
@@ -206,7 +206,12 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
             const output = window.altered ? { ...cell.output, capacity: "0x1" } : cell.output;
             result = { status: "live", cell: { output, data: { content: cell.data } } };
           } else throw new Error("Unexpected chain query");
-          return Response.json({ id, jsonrpc: "2.0", result });
+          return { id, jsonrpc: "2.0", result };
+        }
+        if (url === "https://chain.invalid") {
+          if (window.chainUnavailable) throw new Error("Synthetic chain outage");
+          const body = JSON.parse(init.body);
+          return Response.json(Array.isArray(body) ? body.map(chainResult) : chainResult(body));
         }
         if (typeof url !== "string" || !url.endsWith("/v1/tenant")) return send(url, init);
         if (window.unreachable) throw new Error("Synthetic provider outage");
@@ -257,6 +262,17 @@ for (const method of ["popup", "redirect"]) {
     test.setTimeout(90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
   });
+}
+
+if (process.env.SIGNER_BENCH_MS) {
+  const delay = Number(process.env.SIGNER_BENCH_MS);
+  if (!Number.isSafeInteger(delay) || delay < 0 || delay > 250) throw new Error("Invalid synthetic delay");
+  for (const width of [375, 1280]) {
+    test("synthetic add cash timing at " + width, async ({ baseURL }) => {
+      test.setTimeout(120_000);
+      await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { benchmark: { width, delay } });
+    });
+  }
 }
 
 for (const provider of ["rei", "utxoGlobal"]) {

@@ -60,7 +60,7 @@ export async function layouts(page, stage) {
   }
 }
 
-export async function exerciseSetup(baseURL, provider, withChannel, method, { closeWhileRecovering = false, refund = false } = {}) {
+export async function exerciseSetup(baseURL, provider, withChannel, method, { closeWhileRecovering = false, refund = false, benchmark } = {}) {
   const name = provider.name ?? "JoyID";
   const connect = "Connect wallet";
   const choice = provider.id === "rei" ? "Rei Wallet" : provider.id ? "UTXO Global Wallet" : "JoyID Passkey";
@@ -79,7 +79,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await expect(page.getByRole("dialog", { name: connect })).toHaveCount(0);
   };
   const sign = "Sign and fund with " + name;
-  const payments = method === "popup" ? simulatedPayments(provider.wallet, refund) : undefined;
+  const payments = method === "popup" ? simulatedPayments(provider.wallet, refund, benchmark) : undefined;
   let covered = false, changedMonitor = false, invalidProfile = null;
   const enroll = async (page, settings, install) => {
     await mint(page, "mint.fibernuts.xyz", "rusd");

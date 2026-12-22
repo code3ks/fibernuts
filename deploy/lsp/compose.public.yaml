@@ -54,6 +54,7 @@ services:
     environment:
       LSP_MAX_ACTIVE_TENANTS: "20"
       LSP_MAX_WATCH_CHANNELS: "48"
+      RPC_WS_LISTENING_ADDR: "127.0.0.1:8229"
 
   gateway:
     <<: *runtime

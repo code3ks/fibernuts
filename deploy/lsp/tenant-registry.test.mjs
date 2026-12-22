@@ -21,7 +21,7 @@ const asset = {
   args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
 };
 
-function fixture(t, onRead, channels = false, mintNode) {
+function fixture(t, onRead, channels = false, mintNode, waitForSigning) {
   const dir = mkdtempSync(join(tmpdir(), "fibernuts-device-"));
   const path = join(dir, "test.sqlite");
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -45,7 +45,8 @@ function fixture(t, onRead, channels = false, mintNode) {
     return result === undefined ? { channels: [] } : result;
   };
   enroll(path, approval);
-  let db = registry(path, approval, rpc, channels, mintNode);
+  const open = () => registry(path, approval, rpc, channels, mintNode, undefined, waitForSigning);
+  let db = open();
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   const signBody = p => {
     const input = header + "." + encode(p);
@@ -76,7 +77,7 @@ function fixture(t, onRead, channels = false, mintNode) {
           old.close();
         }
       }
-      db = registry(path, approval, rpc, channels, mintNode);
+      db = open();
     },
   };
 }
@@ -655,7 +656,7 @@ test("only reviewed unit-returning RPCs accept null success", async t => {
   await assert.rejects(fiberRpc("lsp_list_tenants", null, "synthetic", null), denied(403));
 });
 
-async function paymentFixture(t, read) {
+async function paymentFixture(t, read, waitForSigning) {
   const channel_id = "0x" + hash();
   const closed = [];
   const funding_tx_hash = "0x" + hash();
@@ -670,7 +671,7 @@ async function paymentFixture(t, read) {
     if (method === "submit_signed_funding_tx") return { channel_id, funding_tx_hash };
     if (method === "list_channels") return { channels: request.only_pending ? [] : closed };
     return read(method, request, guard);
-  }, true, mintNode);
+  }, true, mintNode, waitForSigning);
   const first = message();
   await send(first);
   let head = first.id;
@@ -695,9 +696,100 @@ async function paymentFixture(t, read) {
     return dispatch("open_channel_with_external_funding", { supersedes: channel_id,
       intent: reserve(head).params.intent, request: syntheticRequest(approval.node, lock, script) });
   };
-  return { ...rest, mintNode, provider: approval.node, script, lock, dispatch, fund, replace,
+  return { ...rest, approval, token, rows: closed, mintNode, provider: approval.node, script, lock, dispatch, fund, replace,
     scope: { channel_id, operation, payment: hash().slice(0, 32), payment_hash: "0x" + hash() } };
 }
+
+test("payment status is scoped to the funded opening and wakes only for an authorized transfer", async t => {
+  let idle = true, waits = 0, expire = false, wrongHash = false, malformed = false;
+  const { dispatch, scope, script, rows, fund, restart, approval, token, calls } = await paymentFixture(t, method => {
+    if (method === "get_channel_signing_status") return { channel_id, status: { type: idle ? "NoSignatureRequired" : "SignatureRequired" } };
+    if (method === "get_watchtower_signing_status") return { channel_id, status: { type: "NoSignatureRequired" } };
+    if (method === "lsp_list_tenants") return { tenants: malformed ? null : [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
+      channels: [{ channel_id, funding_udt_type_script: script, online: true }] }] };
+    if (method === "get_invoice") return { invoice: { data: { payment_hash: wrongHash && idle ? "0x" + hash() : payment_hash } },
+      status: idle ? "Open" : "Received" };
+    if (method === "new_invoice") return {};
+    throw new Error("Unexpected payment method");
+  }, async (id, credential) => {
+    assert.equal(id, channel_id);
+    assert.equal(credential, token);
+    waits++;
+    idle = false;
+    if (expire) {
+      const later = Date.now() + 5001;
+      t.mock.method(Date, "now", () => later);
+    }
+    return { status: "Paid" }; // Event data cannot authorize a release.
+  });
+  const { operation, channel_id, payment_hash } = scope;
+  const opening = { operation, channel_id };
+  const status = async params => JSON.parse((await dispatch("get_payment_status", params)).result);
+  await assert.rejects(status(opening), denied(409));
+  await fund();
+  rows.push({ channel_id, state: { state_name: "ChannelReady" } });
+  assert.deepEqual(Object.keys(await status(opening)).sort(), ["all", "online", "pending", "signing", "tower"]);
+  await assert.rejects(status(scope), denied(409));
+  await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+    hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  restart();
+  const previous = calls.length;
+  for (const edit of [{ channel_id: "0x" + hash() }, { operation: hash() }, { payment: hash().slice(0, 32) },
+    { payment_hash: "0x" + hash() }]) await assert.rejects(status({ ...scope, ...edit }), denied(409));
+  await assert.rejects(status({ ...scope, tenant: hash() }), denied(403));
+  assert.equal(calls.length, previous);
+  wrongHash = true;
+  await assert.rejects(status(scope), denied(502));
+  assert.equal(waits, 0);
+  wrongHash = false;
+  malformed = true;
+  await assert.rejects(status(opening), denied(502));
+  malformed = false;
+  const result = await status(scope);
+  assert.equal(result.online, true);
+  assert.equal(result.result.status, "Received");
+  assert.equal(result.signing.status.type, "SignatureRequired");
+  assert.equal(calls.filter(m => m === "get_invoice").length, 3);
+  await status(scope);
+  assert.equal(waits, 1);
+  idle = expire = true;
+  await assert.rejects(status(scope), denied(409));
+  assert.equal(waits, 2);
+  assert.equal(calls.filter(m => m === "get_invoice").length, 5);
+  assert.ok(!calls.includes("settle_invoice"));
+});
+
+test("a paid invoice waits for the final commitment, but a held or cleared invoice returns immediately", async t => {
+  let state = "Received", waits = 0;
+  const { dispatch, scope, script, rows, fund, approval } = await paymentFixture(t, method => {
+    if (method === "get_channel_signing_status" || method === "get_watchtower_signing_status") {
+      return { channel_id, status: { type: "NoSignatureRequired" } };
+    }
+    if (method === "lsp_list_tenants") return { tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
+      channels: [{ channel_id, funding_udt_type_script: script, online: true }] }] };
+    if (method === "get_invoice") return { invoice: { data: { payment_hash } }, status: state };
+    if (method === "new_invoice") return {};
+    throw new Error("Unexpected payment method");
+  }, async () => {
+    waits++;
+    rows[0] = { ...rows[0], pending_tlcs: [] };
+    return false; // The event can be lost after the peer clears the TLC.
+  });
+  const { channel_id, payment_hash } = scope;
+  await fund();
+  rows.push({ channel_id, state: { state_name: "ChannelReady" }, received_tlc_balance: "0x0", offered_tlc_balance: "0x0",
+    pending_tlcs: [{ payment_hash, amount: "0xf4240", id: "0x1", expiry: "0x2", status: { Inbound: "RemoveWaitAck" } }] });
+  await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+    hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  const status = async () => JSON.parse((await dispatch("get_payment_status", scope)).result);
+  assert.equal((await status()).result.status, "Received");
+  assert.equal(waits, 0);
+  state = "Paid";
+  assert.deepEqual((await status()).all.channels[0].pending_tlcs, []);
+  assert.equal(waits, 1);
+  await status();
+  assert.equal(waits, 1);
+});
 
 test("only a recorded cooperative shutdown permits the matching closing signature after restart", async t => {
   for (const force of [false, true]) {

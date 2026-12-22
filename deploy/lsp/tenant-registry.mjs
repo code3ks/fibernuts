@@ -154,7 +154,7 @@ export function setSuspended(path, approval, suspended) {
   }
 }
 
-export function registry(path, expected, rpc, channels = false, mintNode, profile) {
+export function registry(path, expected, rpc, channels = false, mintNode, profile, waitForSigning) {
   const approval = Object.freeze(structuredClone(expected));
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
@@ -269,7 +269,10 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
         }, () => {
           guard();
           return rpc("lsp_list_tenants", null, null);
-        }));
+        }, waitForSigning && (channel => {
+          guard();
+          return waitForSigning(channel, token);
+        })));
       } else {
         result = JSON.stringify(await read(p.method, p.params, token, p, state));
       }

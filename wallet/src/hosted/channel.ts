@@ -136,8 +136,21 @@ function reason(error: SignerError): Reason {
   }
 }
 
+// Both reads have finished. A network retry must not hide a conflicting
+// chain observation or bypass a rate limit from the other service.
+function gatewayResult<T>(gateway: PromiseSettledResult<T>, chain: PromiseSettledResult<unknown>): T {
+  if (gateway.status === "fulfilled") return gateway.value;
+  const error = gateway.reason;
+  if (error instanceof SignerError && ["Unavailable", "SlowDown"].includes(error.reason) &&
+      chain.status === "rejected" && chain.reason instanceof SignerError && chain.reason.reason !== "Unavailable") {
+    throw chain.reason;
+  }
+  throw error;
+}
+
 export class HostedChannel {
   readonly #owner: Owner;
+  readonly #scans = new WeakMap<object, { payment: string; signal: AbortSignal; reader: ChainReader }>();
   constructor(owner: Owner) { this.#owner = owner; }
 
   /** Local identity for reviews that must expire on logout or credential renewal. */
@@ -289,15 +302,41 @@ export class HostedChannel {
     return { all, pending, signing, tower, online, protection };
   }
 
-  async #evidence(signal: AbortSignal, monitor: ProtectionMonitor) {
-    const binding = this.checkpoint?.binding;
-    check(binding && this.checkpoint?.stage === "ChannelReady", "SignerConflict");
-    const node = await this.#node(signal, monitor);
-    check(node.protection && node.signing && node.online, "ProtectionUnavailable");
-    const funding = await new ChainReader(this.#config, signal).payment(binding);
+  async #evidence(signal: AbortSignal, monitor: ProtectionMonitor, payment?: PaymentView,
+    reader = new ChainReader(this.#config, signal)) {
+    const point = this.checkpoint;
+    check(point?.binding && point.stage === "ChannelReady", "SignerConflict");
+    const { operation, binding } = point;
+    const { rpc } = this.#owner;
+    const snapshot = async () => {
+      const params = payment && this.#params(payment);
+      const status = await rpc.paymentStatus(operation, binding.channel_id, signal, payment);
+      if (status) return status;
+      const node = await this.#node(signal);
+      const result = payment && await rpc.send(payment.inbound ? "get_invoice" : "get_payment", params, signal);
+      return { node, result };
+    };
+    // These sources are independent. Even on a chain or monitor outage, let
+    // the signed request finish updating the durable cursor before recovery.
+    const [status, coverage, funding] = await Promise.allSettled([
+      snapshot(), Promise.resolve().then(() => monitor(point, signal)), reader.payment(binding),
+    ]);
     signal.throwIfAborted();
-    check(node.protection.protected_until > Date.now(), "ProtectionUnavailable");
-    return { node, ...funding };
+    const { node, result } = gatewayResult(status, funding);
+    const protection = coverage.status === "fulfilled" && coverage.value;
+    if (funding.status === "fulfilled" && protection && node.signing && node.online &&
+        protection.protected_until > Date.now()) {
+      return { evidence: { node: { ...node, protection }, ...funding.value }, result };
+    }
+    const error = funding.status === "rejected" ? funding.reason : coverage.status === "rejected" ? coverage.reason :
+      new SignerError("ProtectionUnavailable");
+    // Keep the authenticated status even when independent checks fail. A
+    // status-only poll cannot sign or release a held invoice.
+    if (payment && result && error instanceof SignerError &&
+        ["ProtectionUnavailable", "ChainConflict", "Unavailable", "SlowDown"].includes(error.reason)) {
+      await this.#transfer<null>({ kind: "poll", id: payment.id, prepared: payment.prepared, result });
+    }
+    throw error;
   }
 
   #transfer<T>(command: object) {
@@ -313,11 +352,11 @@ export class HostedChannel {
 
   preparePayment(expected: Checkpoint, mintKey: string, amount: number, monitor: ProtectionMonitor, quote?: PaymentQuote) {
     return this.#run(expected, async signal => {
-      const evidence = await this.#evidence(signal, monitor);
+      const { evidence } = await this.#evidence(signal, monitor);
       const request = await this.#transfer({ kind: "start", amount, mint_key: mintKey, quote, evidence });
       const payment = this.payment!;
       const result = await this.#owner.rpc.send(payment.inbound ? "new_invoice" : "send_payment",
-        this.#params(payment, request), signal, Math.min(evidence.node.protection!.protected_until, payment.expires));
+        this.#params(payment, request), signal, Math.min(evidence.node.protection.protected_until, payment.expires));
       return this.#transfer<Offer>({ kind: "prepared", id: payment.id, lookup: false, result });
     });
   }
@@ -348,8 +387,8 @@ export class HostedChannel {
   dispatchPayment(expected: Checkpoint, payment: PaymentView, quote: PaymentQuote, prepared: string,
     monitor: ProtectionMonitor, reserve: () => boolean) {
     return this.#run(expected, async signal => {
-      const evidence = await this.#evidence(signal, monitor);
-      const until = Math.min(evidence.node.protection!.protected_until, payment.expires, quote.expires);
+      const { evidence } = await this.#evidence(signal, monitor);
+      const until = Math.min(evidence.node.protection.protected_until, payment.expires, quote.expires);
       // A suspended tab may have consumed the review window during the evidence read.
       // Commit the wallet reservation before the signer records a dispatch.
       if (!reserve()) return null;
@@ -365,26 +404,29 @@ export class HostedChannel {
     });
   }
 
-  advancePayment(expected: Checkpoint, payment: PaymentView, prepared: string, monitor: ProtectionMonitor) {
+  advancePayment(expected: Checkpoint, payment: PaymentView, prepared: string, monitor: ProtectionMonitor, series: object = {}) {
     return this.#run(expected, async signal => {
       const rpc = this.#owner.rpc;
-      const status = async () => ({ kind: "poll", id: payment.id, prepared,
-        result: await rpc.send(payment.inbound ? "get_invoice" : "get_payment", this.#params(payment), signal) });
-      const evidence = await this.#evidence(signal, monitor).catch(async error => {
-        if (!signal.aborted && error instanceof SignerError &&
-            ["ProtectionUnavailable", "ChainConflict", "Unavailable"].includes(error.reason) &&
-            !this.#owner.vault.cursor.pending) {
-          await this.#transfer<null>(await status());
-        }
-        throw error;
-      });
-      const action = await this.#transfer<Instruction | null>({ ...await status(), evidence });
-      const until = evidence.node.protection!.protected_until;
+      const saved = this.#scans.get(series);
+      this.#scans.delete(series);
+      const reader = saved?.signal === signal && saved.payment === payment.id
+        ? saved.reader : new ChainReader(this.#config, signal);
+      check(payment.prepared === prepared, "SignerConflict");
+      const { evidence, result } = await this.#evidence(signal, monitor, payment, reader);
+      check(result, "UnknownData");
+      const action = await this.#transfer<Instruction | null>({ kind: "poll", id: payment.id, prepared, result, evidence });
+      const until = evidence.node.protection.protected_until;
       if (action?.signature) {
         const { channel_id } = this.#params(payment);
-        check(await rpc.send("get_channel_signing_status", { channel_id }, signal) === evidence.node.signing, "SignerConflict");
+        const [current, next] = await Promise.allSettled([
+          rpc.send("get_channel_signing_status", { channel_id }, signal), reader.nextPayment(expected.binding!, signal),
+        ]);
+        signal.throwIfAborted();
+        check(gatewayResult(current, next) === evidence.node.signing, "SignerConflict");
+        if (next.status === "rejected") throw next.reason;
         const receipt = await rpc.send("submit_payment_signature", this.#params(payment, action.signature), signal, until);
         check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
+        this.#scans.set(series, { payment: payment.id, signal, reader: next.value });
       } else if (action?.settle) {
         check(action.until && payment.inbound, "SignerConflict");
         const receipt = await rpc.send("settle_invoice", this.#params(payment, action.settle), signal,

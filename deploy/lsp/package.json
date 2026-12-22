@@ -9,6 +9,7 @@
     "@biscuit-auth/biscuit-wasm": "0.7.0",
     "@ckb-ccc/core": "1.23.0",
     "@noble/curves": "2.5.0",
-    "@noble/hashes": "2.5.0"
+    "@noble/hashes": "2.5.0",
+    "ws": "8.23.4"
   }
 }
