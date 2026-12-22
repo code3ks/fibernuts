@@ -17,6 +17,20 @@ const fingerprint = value => digest(JSON.stringify(value));
 // Fiber's packed WitnessArgs has nonzero offsets even when the 65-byte lock is blank.
 const blankSignature = "0x5500000010000000550000005500000041000000" + "00".repeat(65);
 
+export async function channelOnline(approval, channelId, list, status) {
+  requireThat(Array.isArray(list?.channels), 502);
+  requireThat(list.channels.filter(c => c?.channel_id === channelId).length === 1, 409);
+  const tenants = (await status())?.tenants;
+  requireThat(Array.isArray(tenants), 502);
+  const matches = tenants.filter(t => t?.tenant_id === approval.tenant);
+  requireThat(matches.length === 1 && matches[0].root_signer_pubkey === approval.root &&
+    Array.isArray(matches[0].channels), 502);
+  const peers = matches[0].channels.filter(c => c?.channel_id === channelId);
+  requireThat(peers.length === 1 && equal(peers[0].funding_udt_type_script, rusd) &&
+    typeof peers[0].online === "boolean", 502);
+  return peers[0].online;
+}
+
 function checkOpen({ intent, request: req, supersedes }, approval, profile) {
   fields(intent, "tenant operation chain asset counterparty amount expires");
   requireThat(intent.tenant === approval.tenant && intent.chain === genesis && equal(intent.asset, asset) &&
@@ -329,13 +343,7 @@ export function channelLedger(db, approval, profile) {
       fields(params, "channel_id");
       requireThat(params.channel_id === saved.channel);
       const list = await rpc("list_channels", { include_closed: true });
-      requireThat(list.channels.filter(c => c.channel_id === saved.channel).length === 1, 409);
-      const matches = (await status()).tenants.filter(t => t.tenant_id === approval.tenant);
-      requireThat(matches.length === 1 && matches[0].root_signer_pubkey === approval.root, 502);
-      const peers = matches[0].channels.filter(c => c.channel_id === saved.channel);
-      requireThat(peers.length === 1 && equal(peers[0].funding_udt_type_script, rusd) &&
-        typeof peers[0].online === "boolean", 502);
-      return peers[0].online;
+      return channelOnline(approval, saved.channel, list, status);
     }
 
     const funding = method === "submit_signed_funding_tx";

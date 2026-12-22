@@ -6,6 +6,7 @@ import { parseJson, selfService } from "./self-service.mjs";
 import { fiberRpc } from "./tenant-gateway.mjs";
 import { checkProvider, Denied } from "./tenant-registry.mjs";
 import { requireThat } from "./tenant-scope.mjs";
+import { waitForSigning } from "./signing-events.mjs";
 
 const limits = { "/v1/challenge": 256, "/v1/sign-in": 16_384, "/v1/tenant": 262_144,
   "/v1/protection": 1024, "/internal/coverage": 512, "/v1/liquidity": 16 };
@@ -22,6 +23,9 @@ export function webService({ site, origin, routes, info }) {
         "Cache-Control": "no-store", "Content-Type": "application/json", "X-Content-Type-Options": "nosniff",
         "Access-Control-Allow-Origin": site, "Access-Control-Allow-Methods": "POST",
         "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        ...(req.url === "/v1/tenant" && status === 200 && {
+          "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
+        }),
       });
       res.end(JSON.stringify(value));
     };
@@ -94,9 +98,9 @@ export function webService({ site, origin, routes, info }) {
   return server;
 }
 
-export function publicGateway({ dir, site, identity, rpc, limit, coverage, accept }) {
+export function publicGateway({ dir, site, identity, rpc, limit, coverage, accept, waitForSigning }) {
   requireThat(typeof coverage === "function" && typeof accept === "function");
-  const service = selfService({ dir, site, rpc, limit, coverage, accept });
+  const service = selfService({ dir, site, rpc, limit, coverage, accept, waitForSigning });
   const server = webService({
     site, origin: provider.origin,
     routes: {
@@ -135,7 +139,7 @@ if (import.meta.main) {
     return info;
   };
   const server = publicGateway({
-    dir, site: "https://fibernuts.xyz", identity, limit: Number(process.env.ACCOUNT_LIMIT),
+    dir, site: "https://fibernuts.xyz", identity, limit: Number(process.env.ACCOUNT_LIMIT), waitForSigning,
     async accept(body, signal) {
       const response = await fetch("http://127.0.0.1:8096/accept", {
         method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),

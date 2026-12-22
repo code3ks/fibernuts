@@ -302,8 +302,18 @@ The website pins the RUSD mint node in the shared [provider policy](../src/hoste
 For a standalone operator drill, put the mint node public key in `PROVIDER_DIR/mint-node`
 and run `node deploy/lsp/tenant-gateway.mjs serve-payments` with the existing
 enrollment, ledger and channel credentials. The signer pins that key on first
-use. The independent chain RPC must also support `get_block_median_time` and
-pool-aware live-cell checks.
+use. The independent chain RPC must also support JSON-RPC batches, `get_tip_header`,
+`get_block_median_time` and pool-aware live-cell checks.
+
+For local timing, run the following from the wallet directory after building the
+signer. The synthetic peer and mint exercise the real browser signer. The test adds
+80 ms to each request after confirmation, checks persisted ecash, and reports
+elapsed time, request counts and signer writes. The mobile case uses touch
+emulation at 375 px and 4× CPU throttling. No public funds are involved.
+
+```sh
+SIGNER_BENCH_MS=80 npx --no-install playwright test --config signer/playwright.config.ts --grep "synthetic add cash timing"
+```
 
 - **Add cash from channel** verifies the signed mint invoice and routes
   through the approved public LSP node as the single trampoline. RC2 includes

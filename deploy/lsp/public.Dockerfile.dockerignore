@@ -11,5 +11,6 @@
 !deploy/lsp/acceptor.mjs
 !deploy/lsp/protection.mjs
 !deploy/lsp/public-gateway.mjs
+!deploy/lsp/signing-events.mjs
 !deploy/lsp/public-init.mjs
 !wallet/src/hosted/provider.ts

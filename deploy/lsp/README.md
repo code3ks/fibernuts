@@ -122,6 +122,19 @@ Blanket inbound acceptance stays off. The provider contributes CKB and zero RUSD
 these openings. The reference limits are 128 saved accounts, 20 active tenants and
 15 accepted channels. Capacity and network conditions can prevent new openings.
 
+The gateway advertises payment snapshots on authenticated replies. A wallet that
+receives this header can read the current transfer and both signing queues in one
+request. Older gateways and wallets continue to use individual reads. For a pending
+payment, the gateway can wait up to 700 ms for a tenant-scoped Fiber signing event
+on loopback port 8229. Keep this listener private. The gateway uses `ws` to send
+tenant authorization in a header and limit the message size. It always checks
+the current state by RPC before returning it, including after a lost subscription.
+The wallet independently checks the monitor and the Pudge chain. Its CKB endpoint
+must support JSON-RPC batches. The first scan takes three requests. Consecutive
+signing turns can reuse the confirmed funding transaction while its block is
+canonical. Each turn still checks the live cell, including pending spends, and
+rechecks the block hashes before signing.
+
 The separate read-only observer checks the provider channel, the exact funding
 transaction, recovery capacity and two Pudge RPCs. It shares the operator's host, so
 a host outage can interrupt both services. It cannot sign for the user or recover a

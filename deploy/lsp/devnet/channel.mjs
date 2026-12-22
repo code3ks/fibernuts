@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual as equal } from "node:util";
 import { acceptor } from "../acceptor.mjs";
+import { waitForSigning } from "../signing-events.mjs";
 
 const { DRILL_DIR: dir, DRILL_FORGE: forge, DRILL_AGENT: agent } = process.env;
 const wallet = createRequire(new URL("../../../wallet/package.json", import.meta.url));
@@ -154,6 +155,7 @@ async function fund(chain, provider) {
 
 async function open(chain, info, { endpoint, admin, args }) {
   const owner = await fund(chain, info.default_funding_lock_script);
+  writeFileSync(dir + "/shutdown", JSON.stringify(owner.lock), { flag: "wx" });
   stage = "SDK registration";
   const server = createServer();
   server.listen(0, "127.0.0.1");
@@ -271,7 +273,7 @@ async function compare(chain, { endpoint, admin, args }, expectedFunding) {
 
 try {
   const mode = process.argv[2];
-  check(["configure", "open", "check"].includes(mode));
+  check(["configure", "open", "check", "notify"].includes(mode));
   const chain = await chainFixture();
   if (mode === "configure") await configure(chain);
   else {
@@ -291,6 +293,19 @@ try {
     }
     check(read("node") === info.pubkey);
     await compare(chain, provider, read("funding"));
+    if (mode === "notify") {
+      // This is the disposable restored copy, immediately before teardown.
+      // A close creates a real pending request without another funded channel.
+      stage = "tenant signing subscription";
+      const { tenant_token, bound_channel_ids: [channel_id] } = JSON.parse(read("signer.json"));
+      const port = Number(new URL(local(compose("port", "lsp-node", "8229"))).port);
+      await rpc(endpoint, "shutdown_channel", [{ channel_id, force: false, fee_rate: "0x3e8",
+        close_script: JSON.parse(read("shutdown")) }], tenant_token);
+      check(await waitForSigning(channel_id, tenant_token, port));
+      const current = await rpc(endpoint, "get_channel_signing_status", [{ channel_id }], tenant_token);
+      check(current.status.type === "SignatureRequired" && current.status.transition === "SendClosingSigned");
+      console.log("Received a tenant-scoped signing event and confirmed the request by RPC.");
+    }
   }
 } catch {
   // SDK and RPC errors can include tenant credentials, witnesses and signing material.

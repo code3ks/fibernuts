@@ -54,7 +54,7 @@ export async function withProvider(baseURL, run, realNode = null, fixture = {}) 
     const spki = new X509Certificate(tls.cert).publicKey.export({ type: "spki", format: "der" });
     const pin = createHash("sha256").update(spki).digest("base64");
     browser = await chromium.launch({ channel: "chrome", args: ["--ignore-certificate-errors-spki-list=" + pin] });
-    const context = await browser.newContext();
+    const context = await browser.newContext(fixture.mobile ? { isMobile: true, hasTouch: true } : {});
     const page = await context.newPage();
     const node = realNode ?? fixture.node ?? localNode;
     const port = Number(process.env.SIGNER_TEST_PORT ?? 15180) + 1;

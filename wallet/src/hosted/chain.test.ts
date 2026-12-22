@@ -28,10 +28,13 @@ function reader(reply: (method: string, param: unknown) => unknown) {
     const raw = String(init.body);
     expect(raw).not.toContain("aabbccdd");
     expect(raw).not.toContain(binding.channel_id);
-    const { method, id, params } = JSON.parse(raw);
-    const result = reply(method, params[0]) ?? (method === "get_tip_block_number" ? "0x13" :
-      method === "get_block_hash" ? params[0] === "0x0" ? PUDGE : "0x" + "4".repeat(64) : null);
-    return Response.json({ jsonrpc: "2.0", id, result });
+    const body = JSON.parse(raw);
+    const respond = ({ method, id, params }: { method: string; id: number; params: unknown[] }) => {
+      const result = reply(method, params[0]) ?? (method === "get_tip_block_number" ? "0x13" :
+        method === "get_block_hash" ? params[0] === "0x0" ? PUDGE : "0x" + "4".repeat(64) : null);
+      return { jsonrpc: "2.0", id, result };
+    };
+    return Response.json(Array.isArray(body) ? body.map(respond).reverse() : respond(body));
   }));
   return new ChainReader(config, new AbortController().signal);
 }
@@ -39,10 +42,111 @@ function reader(reply: (method: string, param: unknown) => unknown) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("payment protection", () => {
-  it.each(["live", "spent", "reorg", "no median", "unconfirmed"])("checks the funding cell at a consistent tip (%s)", async state => {
-    let tips = 0;
+  it.each(["missing", "repeated", "foreign", "error", "single"])("rejects a %s batch reply without retry", async fault => {
+    const chain = reader(() => undefined);
+    const hash = { jsonrpc: "2.0", id: 1, result: PUDGE };
+    const header = { jsonrpc: "2.0", id: 2, result: { number: "0x13", hash: id("5") } };
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(fault === "single" ? hash :
+      fault === "missing" ? [hash] : fault === "repeated" ? [hash, hash] :
+      [hash, fault === "error" ? { ...header, error: {} } : { ...header, id: 3 }]));
+    await expect(chain.payment(binding)).rejects.toMatchObject({ reason: "UnknownData" });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["genesis", "regression", "funding reorg", "wrong receipt"])("rejects inconsistent %s evidence", async failure => {
+    let headers = 0;
     const chain = reader((method, param) => {
-      if (method === "get_block_hash" && param === "0x13") return id(++tips === 2 && state === "reorg" ? "6" : "5");
+      if (method === "get_tip_header") return { number: ++headers === 2 && failure === "regression" ? "0x12" : "0x13", hash: id("4") };
+      if (method === "get_block_hash" && param === "0x0" && failure === "genesis") return id("6");
+      if (method === "get_block_hash" && param === "0x10" && failure === "funding reorg") return id("7");
+      if (method === "get_transaction") return mined(failure === "wrong receipt" ? id("5") : binding.funding_tx_hash, coin.out_point);
+      if (method === "get_live_cell") return { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
+      if (method === "get_block_median_time") return "0x123";
+    });
+    await expect(chain.payment(binding)).rejects.toMatchObject({
+      reason: failure === "genesis" ? "ScopeMismatch" : "ChainConflict",
+    });
+  });
+
+  it.each(["wrong channel", "changed cell", "funding reorg", "tip reorg", "spend during delay"])(
+    "blocks the signature handoff if the overlapping scan sees a %s", async fault => {
+      let signing = false;
+      const chain = reader((method, param) => {
+        if (method === "get_tip_header") return { number: "0x13", hash: id("4") };
+        if (method === "get_transaction") return mined(binding.funding_tx_hash, coin.out_point);
+        if (method === "get_block_hash" && signing && ((param === "0x10" && fault === "funding reorg") ||
+            (param === "0x13" && fault === "tip reorg"))) return id("5");
+        if (method === "get_block_median_time") return "0x123";
+        if (method === "get_live_cell" && signing && fault === "spend during delay") return { status: "dead", cell: null };
+        if (method === "get_live_cell") return { status: "live", cell: { output: coin.output,
+          data: { content: signing && fault === "changed cell" ? "0x11" : coin.data } } };
+      });
+      await chain.payment(binding);
+      signing = true;
+      const target = fault === "wrong channel" ? { ...binding, channel_id: id("d") } : binding;
+      const now = Date.now();
+      if (fault === "spend during delay") vi.spyOn(Date, "now").mockReturnValue(now + 5_000);
+      try {
+        await expect(chain.nextPayment(target, new AbortController().signal)).rejects.toMatchObject({
+          reason: fault === "wrong channel" ? "SignerConflict" : "ChainConflict",
+        });
+      } finally { vi.restoreAllMocks(); }
+    });
+
+  it.each(["live", "spent", "changed", "reorg", "wrong channel", "delayed", "suspended", "signed out"])(
+    "rechecks an overlapping read after the signature receipt (%s)", async state => {
+      let ack = false, receipts = 0, poolReads = 0;
+      const chain = reader((method, param) => {
+        if (method === "get_tip_header") return { number: "0x13", hash: id("4") };
+        if (method === "get_transaction") {
+          receipts++;
+          return mined(binding.funding_tx_hash, coin.out_point);
+        }
+        if (method === "get_block_hash" && param === "0x10" && ack && state === "reorg") return id("5");
+        if (method === "get_block_median_time") return "0x123";
+        if (method === "get_live_cell") {
+          poolReads++;
+          if (ack && state === "spent") return { status: "dead", cell: null };
+          return { status: "live", cell: { output: coin.output, data: { content: ack && state === "changed" ? "0x11" : coin.data } } };
+        }
+      });
+      await chain.payment(binding);
+      const session = new AbortController();
+      const next = await chain.nextPayment(binding, session.signal);
+      expect(receipts).toBe(1);
+      expect(poolReads).toBe(3);
+      ack = true;
+      if (state === "wrong channel") {
+        await expect(next.payment({ ...binding, channel_id: id("d") })).rejects.toMatchObject({ reason: "SignerConflict" });
+        return;
+      }
+      const stale = state === "delayed" || state === "suspended" || state === "signed out";
+      if (stale) {
+        const now = Date.now();
+        vi.spyOn(Date, "now").mockReturnValue(now + (state === "delayed" ? 5_000 : 31_000));
+      }
+      try {
+        if (state === "signed out") {
+          session.abort();
+          await expect(next.payment(binding)).rejects.toMatchObject({ reason: "Unavailable" });
+          expect(fetch).toHaveBeenCalledTimes(4);
+          return;
+        }
+        if (state === "live" || stale) {
+          await expect(next.payment(binding)).resolves.toMatchObject({ median: 0x123 });
+        } else {
+          await expect(next.payment(binding)).rejects.toMatchObject({ reason: "ChainConflict" });
+        }
+        expect(receipts).toBe(stale ? 2 : 1);
+        expect(poolReads).toBe(stale ? 5 : 4);
+        if (stale) await expect(next.nextPayment(binding, session.signal)).resolves.toBeInstanceOf(ChainReader);
+      } finally { vi.restoreAllMocks(); }
+    });
+
+  it.each(["live", "spent", "reorg", "no median", "unconfirmed"])("checks the funding cell at a consistent tip (%s)", async state => {
+    const chain = reader((method, param) => {
+      if (method === "get_tip_header") return { number: "0x13", hash: id("5") };
+      if (method === "get_block_hash" && param === "0x13") return id(state === "reorg" ? "6" : "5");
       if (method === "get_transaction" && state !== "unconfirmed") return mined(binding.funding_tx_hash, coin.out_point);
       if (method === "get_live_cell") return state === "spent" ? { status: "dead", cell: null }
         : { status: "live", cell: { output: coin.output, data: { content: coin.data } } };
@@ -58,7 +162,8 @@ describe("payment protection", () => {
     const result = await chain.payment(binding);
     expect(result.median).toBe(0x123);
     expect(result.chain.observation.funding.confirmations).toBe(4);
-    const queries = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const queries = vi.mocked(fetch).mock.calls.flatMap(([, init]) => JSON.parse(String(init?.body)));
     expect(queries.find(q => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
   });
 });

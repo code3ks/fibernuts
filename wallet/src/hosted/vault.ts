@@ -6,6 +6,7 @@ interface Cursor {
   pending: string | null;
   checkedAt: number | null;
 }
+type Command = { type: string; [key: string]: unknown };
 
 interface Device {
   id: string;
@@ -231,7 +232,24 @@ export class Vault {
     return { head, pending, checkedAt };
   }
 
-  async step<T>(command: { type: string; [key: string]: unknown }, update?: Partial<Cursor>): Promise<T> {
+  step<T>(command: Command, update?: Partial<Cursor>): Promise<T> {
+    return this.write<T>(command, update);
+  }
+
+  // A transport read or acknowledgement changes only the authenticated
+  // cursor. Keep both strict commits and the original encrypted state format,
+  // without restoring and serializing the entire SDK session a second time.
+  moveCursor(update: { pending: string; checkedAt: null } | { pending: null; head: string | null }) {
+    const { head, pending } = this.cursor;
+    if (update.pending === null) {
+      check(pending && (update.head === pending || update.head === head), "SignerConflict");
+      return this.write<void>(null, { head: update.head, pending: null });
+    }
+    check(pending === null && digest(update.pending) && update.pending !== head, "SignerConflict");
+    return this.write<void>(null, { pending: update.pending, checkedAt: null });
+  }
+
+  private async write<T>(command: Command | null, update?: Partial<Cursor>): Promise<T> {
     const old = this.current;
     const device = this.device;
     const fault = new SignerError("StorageFailure");
@@ -248,9 +266,15 @@ export class Vault {
           { name: "AES-GCM", iv: latest.iv, additionalData: aad(device, latest) }, device.seal, latest.ciphertext,
         ));
       }
-      result = await transition(plain ?? new Uint8Array(), device.context, this.node,
-        JSON.stringify(command), BigInt(Date.now()));
-      const reply = JSON.parse(result.take_reply()) as T;
+      let reply: T;
+      if (command) {
+        result = await transition(plain ?? new Uint8Array(), device.context, this.node,
+          JSON.stringify(command), BigInt(Date.now()));
+        reply = JSON.parse(result.take_reply()) as T;
+      } else {
+        check(plain && update && !this.staged, "SignerConflict");
+        reply = undefined as T;
+      }
       if (update) {
         const header: RecordHeader = {
           head: old?.head ?? null, pending: old?.pending ?? null, checkedAt: old?.checkedAt ?? null, ...update,
@@ -258,7 +282,7 @@ export class Vault {
         };
         check(Number.isSafeInteger(header.revision), "SignerConflict");
         const iv = crypto.getRandomValues(new Uint8Array(12));
-        const nextState = result.take_state();
+        const nextState = result ? result.take_state() : plain!;
         let ciphertext: ArrayBuffer;
         try {
           ciphertext = await crypto.subtle.encrypt(
@@ -268,11 +292,11 @@ export class Vault {
           nextState.fill(0);
         }
         const next: Stored = { ...header, device, iv, ciphertext };
-        if (this.staged) check(!old && command.type === "create", "SignerConflict");
+        if (this.staged) check(!old && command?.type === "create", "SignerConflict");
         else await access(this.db, device.context, { previous: old, next });
         this.current = next;
       } else {
-        check(["inspect", "access", "channels", "prove_device"].includes(command.type), "SignerConflict");
+        check(command && ["inspect", "access", "channels", "prove_device"].includes(command.type), "SignerConflict");
       }
       return reply;
     } catch (error) {

@@ -40,7 +40,7 @@ export function parseJson(body) {
   } catch { throw new Denied(400); }
 }
 
-export function selfService({ dir, site, rpc, limit = 128, coverage, accept }) {
+export function selfService({ dir, site, rpc, limit = 128, coverage, accept, waitForSigning }) {
   requireThat(Number.isSafeInteger(limit) && limit > 0);
   closeSync(openSync(index(dir), "r+"));
   const db = new DatabaseSync(index(dir));
@@ -148,7 +148,7 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept }) {
         }
         return rpc(name, request, credential, guard);
       };
-      client = registry(ledger(dir, tenant), parseJson(row.approval), scoped, true, provider.mintNode, profile);
+      client = registry(ledger(dir, tenant), parseJson(row.approval), scoped, true, provider.mintNode, profile, waitForSigning);
       const result = await client.handle(body, token);
       if (method === "create_watch_channel") {
         const { operation, request } = params;

@@ -92,6 +92,37 @@ test("signing out aborts a delayed response, rejects duplicate work and retains 
   });
 });
 
+test("a failed cursor write stops the request or recovers its receipt on reload", async ({ baseURL }) => {
+  await withProvider(baseURL, async ({ page, restore, approval, control }) => {
+    await page.evaluate(() => window.client.register());
+    for (const afterSend of [false, true]) {
+      const result = await page.evaluate(async afterSend => {
+        const send = window.fetch, put = IDBObjectStore.prototype.put;
+        let requests = 0;
+        window.fetch = (...args) => { requests++; return send(...args); };
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (this.name === "profiles" && (value.pending === null) === afterSend) {
+            return this.transaction.abort();
+          }
+          return put.call(this, value, key);
+        };
+        try {
+          const fault = await window.client.resume().then(() => "accepted", e => e.reason);
+          return { fault, requests };
+        } finally {
+          window.fetch = send;
+          IDBObjectStore.prototype.put = put;
+        }
+      }, afterSend);
+      expect(result).toEqual({ fault: "StorageFailure", requests: Number(afterSend) });
+      expect(await restore()).toEqual(approval);
+      await page.evaluate(() => window.client.resume());
+      expect(await page.evaluate(() => window.client.status.phase)).toBe("SignerReady");
+      expect(control.registered).toBe(1);
+    }
+  });
+});
+
 test("a rolled-back browser record cannot acquire signing authority after reload", async ({ baseURL }) => {
   await withProvider(baseURL, async ({ page, restore }) => {
     await page.evaluate(async () => {

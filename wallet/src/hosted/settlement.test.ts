@@ -1,4 +1,4 @@
-import { Amount, type Proof } from "@cashu/cashu-ts";
+import { Amount, NetworkError, type Proof } from "@cashu/cashu-ts";
 import { describe, expect, it, vi } from "vitest";
 import { presentOperation, type CashOutOperation } from "../domain/operations";
 import { createSettlementContext, type FiberAssetIdentity } from "../domain/settlement-context";
@@ -6,7 +6,7 @@ import { PUBLIC_RUSD_MINT, SUSD_TESTNET_SCRIPT } from "../lib/mint-profiles";
 import { emptyWalletSnapshot } from "../lib/storage";
 import { sumProofs, type FibernutsWallet } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView } from "./channel";
-import { PUDGE, RUSD } from "./profile";
+import { PUDGE, RUSD, SignerError } from "./profile";
 import { ADD_REVIEW_MARGIN_MS, addCashPlan, Settlement, type Account } from "./settlement";
 
 const mint = PUBLIC_RUSD_MINT;
@@ -416,6 +416,20 @@ describe("hosted settlement", () => {
       expect(channel.dispatchPayment).toHaveBeenCalledOnce();
       expect(wallet.executeMelt).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("keeps chain conflicts visible even when the mint is offline (inbound %s)", async inbound => {
+    const { account, channel, interrupt, service, wallet } = fixture(inbound);
+    await interrupt();
+    const original = account.snapshot();
+    const lookup = inbound ? wallet.checkMeltQuote : wallet.checkMintQuote;
+    lookup.mockClear().mockRejectedValue(new NetworkError("synthetic mint outage"));
+    channel.advancePayment.mockRejectedValueOnce(new SignerError("ChainConflict"));
+    await expect(service().reconcile(account)).rejects.toMatchObject({ reason: "ChainConflict" });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(account.snapshot()).toBe(original);
+    expect(channel.dispatchPayment).toHaveBeenCalledOnce();
+    expect(channel.finishPayment).not.toHaveBeenCalled();
   });
 
   it("checks a held invoice even while the mint is offline, then restores change once without paying again", async () => {

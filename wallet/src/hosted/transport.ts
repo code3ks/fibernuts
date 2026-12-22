@@ -1,9 +1,9 @@
 import { check, type Approval, type HostedProfile, randomId, sha256, SignerError, utf8 } from "./profile";
 import type { Vault } from "./vault";
-import type { Binding } from "./channel";
+import type { Binding, PaymentView } from "./channel";
 
 type Method = "register" | "head" | "list_channels" | "get_opening_status" | "confirm_unfunded_opening" | "get_channel_signing_status"
-  | "send_payment" | "get_payment" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
+  | "send_payment" | "get_payment" | "get_payment_status" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
   | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
@@ -52,9 +52,32 @@ export async function readJson(response: Response): Promise<unknown> {
 }
 
 export class Transport {
+  private snapshots = false;
+
   constructor(
     private readonly vault: Vault, private readonly profile: HostedProfile, private readonly approval: Approval,
   ) {}
+
+  // Negotiate on an ordinary authenticated reply. Older gateways keep the
+  // original read sequence without probing an unsupported method or retrying
+  // a failed snapshot as a legacy request.
+  async paymentStatus(operation: string, channel_id: string, signal: AbortSignal, payment?: PaymentView) {
+    if (!this.snapshots) return null;
+    const raw = await this.send("get_payment_status", { operation, channel_id,
+      ...(payment && { payment: payment.id, payment_hash: payment.hash }) }, signal);
+    const data = JSON.parse(raw);
+    const { all, pending, signing, tower, online, result } = data ?? {};
+    check(Array.isArray(all?.channels) && Array.isArray(pending?.channels), "UnknownData");
+    const matching = all.channels.filter((row: { channel_id: string }) => row?.channel_id === channel_id);
+    check(matching.length === 1 &&
+      signing?.channel_id === channel_id && tower?.channel_id === channel_id && typeof online === "boolean" &&
+      Object.keys(data).length === (payment ? 6 : 5) && (payment
+        ? (payment.inbound ? result?.invoice?.data?.payment_hash : result?.payment_hash) === payment.hash
+        : result === undefined), "UnknownData");
+    return { node: { all: JSON.stringify(all), pending: JSON.stringify(pending), signing: JSON.stringify(signing),
+      tower: JSON.stringify(tower), online: online && matching[0].state?.state_name === "ChannelReady" },
+      result: payment ? JSON.stringify(result) : undefined };
+  }
 
   // After a lost reply only the two already recorded cursor values may be adopted.
   // An older database must never learn a new head and continue signing.
@@ -63,7 +86,7 @@ export class Transport {
     if (pending === null) return;
     const match = await this.send("head", { pending }, signal);
     check(match === "before" || match === "after", "SignerConflict");
-    await this.vault.step({ type: "inspect" }, { head: match === "after" ? pending : head, pending: null });
+    await this.vault.moveCursor({ head: match === "after" ? pending : head, pending: null });
   }
 
   async openingStatus(operation: string, channel_id: string, signing: boolean, signal: AbortSignal): Promise<OpeningStatus> {
@@ -142,9 +165,12 @@ export class Transport {
       { name: "ECDSA", hash: "SHA-256" }, vault.device.signer, utf8.encode(signingInput),
     );
     const envelope = signingInput + "." + base64url(new Uint8Array(signature));
-    if (method !== "head") await vault.step(signedPayment
-      ? { type: "record_request", payment: (params as { payment: string }).payment, envelope }
-      : { type: "inspect" }, { pending: id, checkedAt: null });
+    if (signedPayment) {
+      await vault.step({ type: "record_request", payment: (params as { payment: string }).payment, envelope },
+        { pending: id, checkedAt: null });
+    } else if (method !== "head") {
+      await vault.moveCursor({ pending: id, checkedAt: null });
+    }
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
     try {
@@ -186,8 +212,9 @@ export class Transport {
         check(JSON.stringify(decoded) === result, "UnknownData");
       }
       fresh();
-      if (method !== "head") await vault.step({ type: "inspect" }, { head: id, pending: null });
+      if (method !== "head") await vault.moveCursor({ head: id, pending: null });
       fresh();
+      this.snapshots = response.headers.get("FiberNuts-Payment-Status") === "1";
       return result;
     } catch (error) {
       if (signal.aborted) throw new SignerError("SignedOut");

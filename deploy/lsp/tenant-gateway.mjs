@@ -45,6 +45,9 @@ export function gateway({ tls, wallet, ledger, approval, rpc, channels = false, 
         "Cache-Control": "no-store", "Content-Type": "application/json",
         "Access-Control-Allow-Origin": wallet, "Access-Control-Allow-Headers": "Authorization, Content-Type",
         "Access-Control-Allow-Methods": "POST", "X-Content-Type-Options": "nosniff",
+        ...(channels && mintNode && status === 200 && {
+          "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
+        }),
       });
       res.end(JSON.stringify(data));
     };

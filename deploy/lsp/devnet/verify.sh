@@ -84,5 +84,5 @@ offline '
 '
 export COMPOSE_FILE=compose.yaml:devnet/compose.yaml
 start
-node devnet/channel.mjs check
+node devnet/channel.mjs notify
 echo "Restored the RC2 tenant, private channel and signing state on a synthetic UDT devnet."
