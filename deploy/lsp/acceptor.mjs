@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "./tenant-registry.mjs";
 import { setTimeout as pause } from "node:timers/promises";
 import { isDeepStrictEqual as equal } from "node:util";
 import { blake2b } from "@noble/hashes/blake2.js";
@@ -22,18 +22,19 @@ export function temporaryId(key) {
 export function acceptor({ registered, rpc, limit, script = rusd }) {
   requireThat(Number.isSafeInteger(limit) && limit > 0);
   const waiting = new Set();
+  const accepting = new Map();
   return async (binding, signal) => {
     fields(binding, "tenant operation key amount");
     const { tenant, operation, key, amount } = binding;
     requireThat(hash(tenant) && /^[a-f0-9]{32}$/.test(operation) && typeof amount === "string" &&
       /^0x[1-9a-f][0-9a-f]{0,31}$/.test(amount));
     const id = temporaryId(key);
-    const { peer, expires } = await registered(tenant, operation, key);
+    const { peer, expires } = await registered(tenant, operation, key) ?? {};
     requireThat(typeof peer === "string" && /^0[23][0-9a-f]{64}$/.test(peer) &&
       Number.isSafeInteger(expires) && expires > Date.now() && !waiting.has(peer), 409);
     waiting.add(peer);
     try {
-      const end = Math.min(expires, Date.now() + 16_000);
+      const end = Math.min(expires, Date.now() + 22_000);
       for (let delay = 60; Date.now() < end; delay = Math.min(delay * 2, 900)) {
         await pause(delay, null, { signal });
         const { channels } = await rpc("list_channels", { only_pending: true });
@@ -46,13 +47,22 @@ export function acceptor({ registered, rpc, limit, script = rusd }) {
           row.local_balance === "0x0" && row.remote_balance === amount && equal(row.pending_tlcs, []), 409);
         const all = await rpc("list_channels", { include_closed: false });
         const active = all.channels.filter(c => c.is_acceptor && c.state?.state_name !== "Closed");
-        requireThat(!active.some(c => c.pubkey === peer) && active.length + waiting.size <= limit, 503);
+        // Reserve a slot only for a validated offer. Another caller can be
+        // polling without an offer, or already visible in this same list.
+        for (const [owner, until] of accepting) {
+          if (until <= Date.now()) accepting.delete(owner);
+        }
+        const reserved = [...accepting.keys()].filter(owner => !active.some(c => c.pubkey === owner));
+        requireThat(!active.some(c => c.pubkey === peer) && !accepting.has(peer) &&
+          active.length + reserved.length < limit, 503);
         requireThat(Date.now() < end && !signal.aborted, 409);
         // Only reserve CKB. The account supplies all of the channel's RUSD.
+        accepting.set(peer, Date.now() + 30_000);
         const result = await rpc("accept_channel", { temporary_channel_id: id, funding_amount: "0x0" });
         requireThat(channel(result.channel_id), 502);
         return result.channel_id;
       }
+      requireThat(false, 504);
     } finally { waiting.delete(peer); }
   };
 }
@@ -60,20 +70,24 @@ export function acceptor({ registered, rpc, limit, script = rusd }) {
 if (import.meta.main) {
   const token = readFileSync("/acceptor/token", "utf8").trim();
   const status = readFileSync("/probe/token", "utf8").trim();
-  const index = new DatabaseSync("/accounts/accounts.sqlite", { readOnly: true });
+  const index = database("/accounts/accounts.sqlite", { readOnly: true });
   const account = index.prepare("SELECT approval FROM accounts WHERE tenant=?");
   const accept = acceptor({
     limit: Number(process.env.CHANNEL_LIMIT),
     rpc: (method, params) => fiberRpc(method, params, token),
     async registered(tenant, operation, key) {
-      const { root } = JSON.parse(account.get(tenant).approval);
+      const entry = account.get(tenant);
+      requireThat(entry, 409);
+      const { root } = JSON.parse(entry.approval);
       const { tenants } = await fiberRpc("lsp_list_tenants", null, null, status);
       const rows = tenants.filter(t => t.tenant_id === tenant && t.root_signer_pubkey === root);
       requireThat(rows.length === 1);
-      const db = new DatabaseSync("/accounts/" + tenant + ".sqlite", { readOnly: true });
+      const db = database("/accounts/" + tenant + ".sqlite", { readOnly: true });
       try {
-        const record = db.prepare("SELECT expires FROM openings WHERE operation=? AND signer=? AND channel IS NULL")
+        const record = db.prepare( `SELECT expires FROM openings o WHERE operation=? AND signer=? AND channel IS NULL
+          AND NOT EXISTS (SELECT 1 FROM abandoned WHERE operation=o.operation)`)
           .get(operation, key);
+        requireThat(record, 409);
         return { peer: rows[0].invoice_pubkey, expires: record.expires };
       } finally { db.close(); }
     },
@@ -87,8 +101,7 @@ if (import.meta.main) {
       let body = "";
       for await (const part of req) { body += part; requireThat(body.length < 512); }
       const id = await accept(JSON.parse(body), stop.signal);
-      if (id) res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ channel_id: id }));
-      else res.writeHead(204).end();
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ channel_id: id }));
     } catch { res.writeHead(503).end(); }
   });
   server.listen(8096, "127.0.0.1");

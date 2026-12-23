@@ -21,7 +21,9 @@ export function simulatedPayments(wallet, refund, benchmark) {
     status: refund && step === 8 ? "Failed" : !refund && step >= 4 ? "Success" : counts.sent ? "Inflight" : "Created",
     created_at: "0x1", last_updated_at: "0x1", custom_records: null,
     failed_error: refund && step === 8 ? "InvoiceExpired" : null,
-    fee: refund && step < 8 ? "0x1388" : "0x0",
+    // RC2 removes the unsuccessful attempt from the active fee before
+    // requesting the removal signatures, while still reporting Inflight.
+    fee: refund && step < 4 ? "0x1388" : "0x0",
   });
   const peer = {
     mintNode,
@@ -77,7 +79,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
         }
       }
     },
-    async run({ page, press, layouts, install, submitted, restart, coverage, close, saveOther }) {
+    async run({ page, press, layouts, install, submitted, restart, coverage, close, saveOther, disconnect }) {
       protect = coverage;
       await vectors();
       peer.started = true;
@@ -182,6 +184,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
           // Let the 30-second lease expire with both clocks in sync.
           await page.waitForRequest("**/v1/protection", { timeout: 45_000 });
           await check("Refreshing channel status");
+          await expect(page.getByRole("button", { name: "Home" })).toBeEnabled();
           await expect(budget).toBeFocused();
           await budget.fill("0.011");
           await expect(review).toBeDisabled();
@@ -284,7 +287,13 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await expect(transfer.getByRole("button", { name: "Confirm add cash" })).toHaveCount(0);
       expect(counts.sent).toBe(1);
       expect(await read()).toMatchObject({ balance: 0, outputs: 1 });
-      await reload(true);
+      if (disconnect) {
+        await disconnect();
+        await expect(transfer).toBeVisible();
+        await expect(checkTransfer).toBeVisible();
+      } else {
+        await reload(true);
+      }
       await expect(page.getByText(/Checking automatically/)).toBeVisible();
       await page.evaluate(() => { window.skipBeforeLoss = 2; window.losePayment = "submit_payment_signature"; });
       delayed = false;

@@ -10,6 +10,7 @@ const labels: Record<Exclude<Action, "connect" | "disconnect" | "wallet" | "sign
   check: "Check status", decline: "Cancel opening",
   retryReturn: "Check JoyID return again", another: "Start another setup",
   reviewClose: "Close channel", confirmClose: "Confirm close", cancelExit: "Cancel",
+  reviewForce: "Review force close", confirmForce: "Confirm force close",
   reviewPayout: "Check for a delayed payout", confirmPayout: "Confirm payout",
 };
 
@@ -19,7 +20,7 @@ function provider(view: Progress) {
 
 export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
-    case "signIn": return "Retry sign-in with " + provider(view);
+    case "signIn": return (view.fault ? "Retry sign-in with " : "Sign in with ") + provider(view);
     case "submit": return view.busy === "submit" ? "Submitting funding" : labels.submit;
     case "load": return view.signingUp ? "Refresh sign-in" : labels.load;
     case "wallet": return "Sign and fund with " + provider(view);
@@ -28,7 +29,7 @@ export function actionLabel(action: Exclude<Action, "connect">, view: Progress) 
   }
 }
 
-type Problem = SetupFault | "SignerUnavailable" | "UnknownOutcome";
+type Problem = "PeerClosing" | SetupFault | "SignerUnavailable" | "UnknownOutcome";
 export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "SignatureRejected">, string> = {
   ChallengeExpired: "That sign-in request expired. Refresh it here to get a new message.",
   SlowDown: "Too many requests. Wait a minute and try again.",
@@ -44,6 +45,7 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   InsufficientRecovery: "Keep at least 200 CKB in one plain CKB cell after funding. Add testnet CKB to this address and check again.",
   Unavailable: "The LSP or chain service is unreachable. Check your connection and retry here. A timeout can leave work pending.",
   ScopeMismatch: "Check the CKB testnet network, RUSD asset and selected wallet account.",
+  SelectAccount: "Choose a saved account or reconnect the wallet you used for this channel.",
   SignerConflict: "The device or channel records disagree. Keep browser data intact and check with the operator before retrying.",
   SignerUnavailable: "Return to the browser that holds your channel signer and check again.",
   StorageFailure: "Browser storage is unavailable. Use the original browser with storage enabled. Keep its data intact.",
@@ -54,6 +56,7 @@ export const problems: Record<Exclude<Problem, "ProviderDisconnected" | "Signatu
   UnknownData: "A reply could not be verified. Check your connection and retry the saved step.",
   RecoveryRequired: "The peer or signer still has work pending. Check again here and keep this device available.",
   UnknownOutcome: "The outcome is uncertain. Check the original transaction here. Never sign a replacement.",
+  PeerClosing: "The peer requested a close. Review the payout before you sign.",
   ChainConflict: "The chain data has changed. Keep this device and check the original transaction again before continuing.",
   ProtectionUnavailable: "Independent protection is unavailable. Check that you still have 200 CKB in one plain cell for recovery, then try again.",
 };
@@ -111,10 +114,14 @@ export function guidance(view: Progress, action: Action, isReady: boolean, watch
     case "redirect": return ["Waiting for " + provider(view), "Approve the funding transaction in your wallet or cancel there to return."];
     case "submit": return ["Submitting funding", "Waiting for Fiber to confirm the saved transaction. Do not sign a replacement."];
     case "reviewClose": return ["Checking the channel payout", "Review the return amount and closing fee before confirming."];
+    case "confirmForce": return ["Submitting force close", "Checking the latest commitment and waiting for Fiber to publish it."];
     case "confirmClose": return ["Closing the channel", "Waiting for both signatures and the closing transaction."];
     case "reviewPayout": return ["Checking the delayed payout", "Checking the original close and the payout to your funding account."];
     case "confirmPayout": return ["Submitting the payout", "Keep this browser available while the payout is recorded."];
   }
+  if (action === "confirmForce") return ["Force close this channel?", "This publishes the latest signed commitment on Pudge. You cannot undo it."];
+  if (action === "confirmClose") return ["Return funds to your wallet", "Confirm to close this channel with the peer. Keep this tab open while both sides sign."];
+  if (action === "confirmPayout") return ["Claim your delayed payout", "The browser can sign this payout to your original funding address."];
   if (view.payment && !view.payment.finished && (stage === "Closing" || stage === "Closed") && action !== "register") {
     return [stage === "Closing" ? "Waiting for settlement" : "Channel closed",
       "Check your saved transfer separately from the channel payout. Keep this browser data."];
@@ -146,8 +153,6 @@ export function guidance(view: Progress, action: Action, isReady: boolean, watch
     return ["Refreshing channel status", "Checking the peer and protection before your next transfer."];
   }
   switch (action) {
-    case "confirmClose": return ["Return funds to your wallet", "Confirm to close this channel with the peer. Keep this tab open while both sides sign."];
-    case "confirmPayout": return ["Claim your delayed payout", "The browser can sign this payout to your original funding address."];
     case "load": return view.busy ? ["Preparing sign-in", "Checking this browser for an existing channel."]
       : view.signingUp ? ["Refresh sign-in", "Get a fresh message for this account. This does not move funds."]
       : view.fault ? ["Setup unavailable", "Keep your original browser data and retry here."]
@@ -155,9 +160,10 @@ export function guidance(view: Progress, action: Action, isReady: boolean, watch
     case "connect": return ["Connect your wallet", view.config
       ? "Connect this account to continue, or choose another wallet to open its own channel."
       : "Choose a wallet to sign in for an RUSD channel on CKB testnet. Signing in is free."];
-    case "signIn": return view.fault || (!view.signInOnConnect && !view.busy)
-      ? ["Sign-in paused", "Retry with this account or disconnect to choose another wallet."]
-      : ["Check " + provider(view), "Approve the sign-in message in your wallet. It links this browser to your account and moves no funds."];
+    case "signIn": return view.busy === "signIn"
+      ? ["Check " + provider(view), "Approve the sign-in message in your wallet. It links this browser to your account and moves no funds."]
+      : view.fault ? ["Sign-in paused", "Retry with this account or disconnect to choose another wallet."]
+      : ["Sign in with " + provider(view), "Signing in links this browser to your account and moves no funds."];
     case "register": return ["Restore device access", "Reconnect this browser to your saved channel. Your funds stay linked to the original account."];
     case "estimate": return ["Choose channel funds", "How much on-chain RUSD do you want to put into your private Fiber channel?"];
     case "propose": return ["Review the estimate", "Request a proposal when you’re ready to sign. Fiber can cancel an unsigned proposal after 5 minutes."];

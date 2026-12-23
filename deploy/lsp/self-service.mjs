@@ -1,10 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, linkSync, openSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { provider } from "../../wallet/src/hosted/provider.ts";
-import { enroll, registry } from "./tenant-registry.mjs";
-import { Denied, fields, hash, requireThat } from "./tenant-scope.mjs";
+import { database, enroll, registry } from "./tenant-registry.mjs";
+import { channel, Denied, digest, fields, hash, requireThat } from "./tenant-scope.mjs";
 import { verifySignIn } from "./wallet-signin.mjs";
 
 const index = dir => join(dir, "accounts.sqlite");
@@ -16,7 +15,7 @@ const ledger = (dir, tenant) => {
 // Run once per installation. Never recreate a missing index at startup.
 export function initialize(dir) {
   closeSync(openSync(index(dir), "wx", 0o600));
-  const db = new DatabaseSync(index(dir));
+  const db = database(index(dir));
   try {
     db.exec(`CREATE TABLE accounts (
       tenant TEXT PRIMARY KEY, profile TEXT UNIQUE NOT NULL, binding TEXT UNIQUE NOT NULL,
@@ -40,34 +39,53 @@ export function parseJson(body) {
   } catch { throw new Denied(400); }
 }
 
-export function selfService({ dir, site, rpc, limit = 128, coverage, accept, waitForSigning }) {
+export function selfService({ dir, site, rpc, limit = 128, coverage, accept, waitForSigning, identity }) {
   requireThat(Number.isSafeInteger(limit) && limit > 0);
   closeSync(openSync(index(dir), "r+"));
-  const db = new DatabaseSync(index(dir));
+  const db = database(index(dir));
   db.exec("PRAGMA synchronous = FULL");
   const byTenant = db.prepare("SELECT * FROM accounts WHERE tenant=?");
   const registered = db.prepare("SELECT 1 FROM accounts WHERE binding=?");
   const available = () => db.prepare("SELECT count(*) n FROM accounts").get().n < limit;
-  const pending = new Set();
+  const pending = new Map();
   const touched = new Map();
   const started = Date.now();
 
-  // RC2 limits running tenants, not saved accounts. Release only unused
-  // sign-ins with no opened channel. Fiber also refuses a busy runtime.
+  // Never infer closure from an offline peer. Only terminal actor receipts
+  // and expired, never-bound proposals can become idle. RC2 independently
+  // vetoes eviction for active TLCs, deliveries and pending channel work.
   async function idle(now = Date.now()) {
+    await identity?.();
     const { tenants } = await rpc("lsp_list_tenants", null, null);
     for (const { tenant_id: id, root_signer_pubkey: root, channels, runtime_status } of tenants) {
-      if (runtime_status !== "active" || !hash(id) || !Array.isArray(channels) || channels.length ||
+      if (runtime_status !== "active" || !hash(id) || !Array.isArray(channels) ||
         pending.has(id) || now - (touched.get(id) ?? started) < 900_000) continue;
-      const row = byTenant.get(id);
-      if (!row || parseJson(row.approval).root !== root) continue;
-      const device = new DatabaseSync(ledger(dir, id), { readOnly: true });
+      pending.set(id, null);
       try {
-        if (device.prepare("SELECT 1 FROM openings LIMIT 1").get()) continue;
-      } finally { device.close(); }
-      pending.add(id);
-      try { await rpc("lsp_evict_tenant", { tenant_id: id }, null); }
-      finally { pending.delete(id); }
+        const row = byTenant.get(id);
+        if (!row || !root || parseJson(row.approval).root !== root) continue;
+        const device = database(ledger(dir, id), { readOnly: true });
+        try {
+          const modern = device.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_channels'").get();
+          if (!modern) {
+            if (channels.length || device.prepare("SELECT 1 FROM openings WHERE channel IS NOT NULL OR expires > ?").get(now)) continue;
+          } else {
+            const retired = device.prepare("SELECT 1 FROM retired_channels WHERE channel=?");
+            const stopped = device.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abandoned'").get()
+              ? "NOT EXISTS (SELECT 1 FROM abandoned b WHERE b.operation=o.operation) AND" : "";
+            if (channels.some(c => c.online !== false || !channel(c.channel_id) || !retired.get(c.channel_id)) ||
+                device.prepare(`SELECT 1 FROM openings o WHERE ${stopped}
+                  ((o.channel IS NULL AND o.expires > ?) OR
+                  (o.channel IS NOT NULL AND NOT EXISTS (SELECT 1 FROM retired_channels WHERE channel=o.channel)))
+                  LIMIT 1`).get(now)) continue;
+          }
+        } finally { device.close(); }
+        await rpc("lsp_evict_tenant", { tenant_id: id }, null);
+        touched.delete(id);
+      } catch {
+        // A busy actor or locked ledger must not starve the remaining tenants.
+        continue;
+      } finally { pending.delete(id); }
     }
   }
 
@@ -92,6 +110,24 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
     const { binding, profile } = verifySignIn(site, request, challenge);
     const { approval } = request;
     const path = ledger(dir, approval.tenant);
+    requireThat(available() && !byTenant.get(approval.tenant) && !registered.get(binding), 409);
+    // Finish all SQLite initialization before taking the shared writer lock.
+    // The exclusive link publishes a complete cursor and never replaces one.
+    const staged = path + "." + randomBytes(16).toString("hex");
+    enroll(staged, approval);
+    try {
+      try { linkSync(staged, path); }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        // Only resume our exact unused ledger after an interrupted enrollment.
+        const existing = database(path, { readOnly: true });
+        try {
+          requireThat(existing.prepare(`SELECT 1 FROM device WHERE id=1 AND approval=? AND head IS NULL
+            AND bearer IS NULL AND suspended=0 AND NOT EXISTS (SELECT 1 FROM requests)`)
+            .get(JSON.stringify(approval)), 409);
+        } finally { existing.close(); }
+      }
+    } finally { unlinkSync(staged); }
     db.exec("BEGIN IMMEDIATE");
     try {
       requireThat(db.prepare("DELETE FROM challenges WHERE nonce=? AND expires>?")
@@ -99,9 +135,6 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
       requireThat(available(), 503);
       requireThat(db.prepare("INSERT OR IGNORE INTO accounts VALUES(?,?,?,?,?)").run(approval.tenant,
         approval.profile, binding, JSON.stringify(approval), JSON.stringify(profile)).changes === 1, 409);
-      // No one can dispatch a request before this transaction commits. A
-      // crash may leave an unused file, never an account with a reset cursor.
-      enroll(path, approval);
       db.exec("COMMIT");
       return { binding, registered: true };
     } catch (error) {
@@ -119,12 +152,25 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
     requireThat(row, 403);
     // The lookup selects a verification key only. registry authenticates the
     // entire JWS, account and cursor before any RPC or ledger mutation.
-    requireThat(!pending.has(tenant), 429);
-    pending.add(tenant);
+    const key = digest(JSON.stringify([body, token]));
+    if (pending.has(tenant)) {
+      const current = pending.get(tenant);
+      // An overlapping recovery read needs the preceding cursor commit.
+      // A rate-limit response would delay it past RC2's signing window.
+      requireThat(current?.key === key, 503);
+      return current.result;
+    }
+    const result = Promise.resolve().then(() => dispatch(row, tenant, method, params, body, token));
+    pending.set(tenant, { key, result });
+    try { return await result; }
+    finally { pending.delete(tenant); }
+  }
+
+  async function dispatch(row, tenant, method, params, body, token) {
     let client;
     try {
       const profile = parseJson(row.policy);
-      const scoped = async (name, request, credential, guard) => {
+      const prepare = async (name, request) => {
         touched.set(tenant, Date.now());
         // Only authenticated operations reach this callback. Check coverage
         // again at dispatch, including when the client received a stale lease.
@@ -133,8 +179,13 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
           const watch = db.prepare("SELECT channel FROM watches WHERE tenant=? AND operation=?").get(tenant, params.operation);
           requireThat(watch && watch.channel === (params.channel_id ?? request.channel_id), 409);
           await coverage(watch.channel, params.operation, params.funding_tx_hash);
-          guard?.();
         }
+        await identity?.();
+      };
+      const scoped = async (name, request, credential, guard) => {
+        // A real send is prepared under the registry's final cursor guard.
+        if (name !== "send_payment" || request.dry_run) await prepare(name, request);
+        guard?.();
         if (name === "open_channel_with_external_funding" && accept) {
           const stop = new AbortController();
           const binding = { tenant, operation: params.intent.operation,
@@ -155,7 +206,7 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
         }
         return rpc(name, request, credential, guard);
       };
-      client = registry(ledger(dir, tenant), parseJson(row.approval), scoped, true, provider.mintNode, profile, waitForSigning);
+      client = registry(ledger(dir, tenant), parseJson(row.approval), scoped, true, provider.mintNode, profile, waitForSigning, prepare);
       const result = await client.handle(body, token);
       if (method === "create_watch_channel") {
         const { operation, request } = params;
@@ -169,7 +220,6 @@ export function selfService({ dir, site, rpc, limit = 128, coverage, accept, wai
       return result;
     } finally {
       client?.close();
-      pending.delete(tenant);
     }
   }
   return { challenge, signIn, handle, available, idle, close: () => db.close() };

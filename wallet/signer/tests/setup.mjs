@@ -79,7 +79,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await expect(page.getByRole("dialog", { name: connect })).toHaveCount(0);
   };
   const sign = "Sign and fund with " + name;
-  const payments = method === "popup" ? simulatedPayments(provider.wallet, refund, benchmark) : undefined;
+  const payments = method === "popup" || refund ? simulatedPayments(provider.wallet, refund, benchmark) : undefined;
   let covered = false, changedMonitor = false, invalidProfile = null;
   const enroll = async (page, settings, install) => {
     await mint(page, "mint.fibernuts.xyz", "rusd");
@@ -440,6 +440,8 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     }
     if (method === "redirect" || method === "late") {
       await saveOther();
+      // Another tab can change the stored mint while the passkey app is open.
+      await page.evaluate(() => localStorage.setItem("fibernuts:active-mint", "https://susd.fibernuts.xyz"));
       await press(page, "Sign in the same tab");
       await title(page, "Check the wallet reply");
       expect(page.url()).toBe(baseURL + "/hosted.html");
@@ -466,12 +468,14 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await expect(page.getByText(/LSP or chain service is unreachable/)).toBeVisible();
     expect(counts().submissions).toBe(1);
     await restart();
-    const requests = provider.requests;
+    let requests = provider.requests;
     if (provider.id) provider.mode = "unavailable";
     await press(page, "Home");
     await press(page, /^SUSD/);
     await expect(btn(page, /Fiber channel/)).toHaveCount(0);
     await expect(page.getByText("SUSD ecash - stored in this browser")).toBeVisible();
+    await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held
+      .filter(lock => lock.name.startsWith("fibernuts-signer:")).length)).toBe(0);
     await page.reload();
     await press(page, /^RUSD/);
     await reopen();
@@ -503,7 +507,20 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await title(page, "Channel ready");
     await expect(monitoring).toHaveCount(0);
     await layouts(page, "ready");
+    if (payments && provider.id) {
+      expect(provider.requests).toBe(requests);
+      provider.mode = "approve";
+      await chooseWallet(page);
+      await expect(btn(page, "Switch wallet")).toBeVisible();
+      await title(page, "Channel ready");
+      requests = provider.requests;
+    }
     if (payments) await payments.run({ page, press, layouts, install, submitted, restart, saveOther,
+      disconnect: provider.id ? async () => {
+        provider.mode = "unavailable";
+        await page.evaluate(() => window.replaceWallet("chainChanged"));
+        await expect(btn(page, connect)).toBeVisible();
+      } : undefined,
       close: closeWhileRecovering ? observeClose : undefined,
       coverage: value => { covered = value; } });
     await page.context().setOffline(true);

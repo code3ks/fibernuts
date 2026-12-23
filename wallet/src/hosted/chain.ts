@@ -1,6 +1,13 @@
 import { check, PUDGE, RUSD, SignerError, type HostedProfile } from "./profile";
 import { readJson } from "./transport";
+import { recoveryCapacity } from "./provider";
 import type { Binding, ChannelConfig } from "./channel";
+
+// A missing funding cell calls for a full spend scan. Other conflicts
+// (wrong block, wrong script or inconsistent data) must remain visible.
+export class MissingFundingCell extends SignerError {
+  constructor() { super("ChainConflict", "chain"); }
+}
 
 export interface Script { code_hash: string; hash_type: string; args: string }
 export interface OutPoint { tx_hash: string; index: string }
@@ -60,6 +67,7 @@ function quantity(value: unknown) {
 // hashes and public search scripts go to it, never a tenant token or wallet witness.
 export class ChainReader {
   private id = 0;
+  private requests = 0;
   private anchors = new Map<string, string>();
   private tip = 0;
   private readonly deadline = Date.now() + 30_000;
@@ -80,7 +88,7 @@ export class ChainReader {
 
   private async read<T extends unknown[]>(...queries: { [K in keyof T]: Query }): Promise<T> {
     const calls = queries.map(([method, ...params]) => ({ jsonrpc: "2.0", id: ++this.id, method, params }));
-    if (this.id > 256 || Date.now() >= this.deadline || this.signal.aborted) throw new SignerError("Unavailable", "chain");
+    if (++this.requests > 256 || this.id > 1536 || Date.now() >= this.deadline || this.signal.aborted) throw new SignerError("Unavailable", "chain");
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(10_000)]);
     try {
       const response = await fetch(this.config.rpc, {
@@ -159,10 +167,10 @@ export class ChainReader {
     return { out_point: point, output: result.cell.output, data: result.cell.data.content };
   }
 
-  private async liveInputs(points: OutPoint[]) {
+  private async liveInputs(points: OutPoint[], batch = 4) {
     const cells: (Cell | null)[] = [];
-    for (let i = 0; i < points.length; i += 4) {
-      const group = points.slice(i, i + 4);
+    for (let i = 0; i < points.length; i += batch) {
+      const group = points.slice(i, i + batch);
       const queries = group.map(point => this.liveQuery(point, true));
       const replies = await this.read<LiveCell[]>(...queries);
       cells.push(...group.map((point, j) => this.cell(point, replies[j])));
@@ -206,12 +214,16 @@ export class ChainReader {
 
   async fundingCells(wallet: Script) {
     await this.anchorTip();
-    const search = { script: wallet, script_type: "lock", script_search_mode: "exact", with_data: true };
+    // Restrict discovery at the indexer so a large unrelated DOB cannot
+    // exhaust the response budget. Only confirmed cells at our anchor count.
+    const search = { script: wallet, script_type: "lock", script_search_mode: "exact", with_data: true,
+      filter: { output_data_len_range: ["0x0", "0x11"], script_len_range: ["0x0", "0x100"],
+        block_range: ["0x0", "0x" + (this.tip + 1).toString(16)] } };
     const cells: Cell[] = [];
     const points = new Set<string>();
     const cursors = new Set<string>();
     let cursor: string | undefined;
-    for (let page = 0; page < 8; page++) {
+    for (let page = 0; page < 32; page++) {
       const result: { objects: IndexedCell[]; last_cursor: string } =
         await this.rpc("get_cells", search, "asc", "0x20", ...(cursor ? [cursor] : []));
       check(Array.isArray(result?.objects) && result.objects.length <= 32, "UnknownData");
@@ -221,8 +233,9 @@ export class ChainReader {
         hash(out_point?.tx_hash);
         const id = out_point.tx_hash + ":" + out_point.index;
         check(quantity(out_point.index) <= 0xffffffff && !points.has(id) &&
-          quantity(block_number) <= this.tip && matches(output?.lock, wallet), "ChainConflict");
+          matches(output?.lock, wallet), "ChainConflict");
         points.add(id);
+        if (quantity(block_number) > this.tip) continue;
         // Cellbase maturity, arbitrary data and other UDTs are out of scope.
         if (quantity(tx_index) === 0 || (output.type === null ? output_data !== "0x" :
           !matches(output.type, script(RUSD)))) continue;
@@ -230,10 +243,13 @@ export class ChainReader {
           typeof output.capacity === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(output.capacity), "UnknownData");
         selected.push(item);
       }
-      const liveCells = await this.liveInputs(selected.map(item => item.out_point));
+      const liveCells = await this.liveInputs(selected.map(item => item.out_point), 16);
       for (const [index, live] of liveCells.entries()) {
         const { output, output_data } = selected[index];
-        check(live && matches(live.output.lock, wallet) && matches(live.output.type, output.type) &&
+        // A pool spend can race discovery. Frozen inputs below still have
+        // to be present and byte-identical at every signing boundary.
+        if (!live) continue;
+        check(matches(live.output.lock, wallet) && matches(live.output.type, output.type) &&
           live.output.capacity === output.capacity && live.data === output_data, "ChainConflict");
         cells.push(live);
       }
@@ -298,26 +314,42 @@ export class ChainReader {
   // A missing cell cannot identify its spender. Indexer results only locate
   // candidates. The signer hashes each transaction and checks the actual input.
   private async spender(point: OutPoint, lock: Script): Promise<Mined | null> {
-    const search = { script: lock, script_type: "lock", script_search_mode: "exact", group_by_transaction: false };
-    const seen = new Set<string>();
+    const search = { script: lock, script_type: "lock", script_search_mode: "exact", group_by_transaction: true,
+      filter: { block_range: ["0x0", "0x" + (this.tip + 1).toString(16)] } };
+    const seen = new Set<string>(), cursors = new Set<string>();
     let cursor: string | undefined;
-    for (let page = 0; page < 4; page++) {
-      const result: { objects: { io_type: string; tx_hash: string }[]; last_cursor: string } =
+    for (let page = 0; page < 32; page++) {
+      const result: { objects: { cells: [string, string][]; tx_hash: string }[]; last_cursor: string } =
         await this.rpc("get_transactions", search, "desc", "0x20", ...(cursor ? [cursor] : []));
       check(Array.isArray(result?.objects) && result.objects.length <= 32, "UnknownData");
+      const candidates: string[] = [];
       for (const item of result.objects) {
-        if (item.io_type !== "input" || seen.has(item.tx_hash)) continue;
+        hash(item.tx_hash);
+        check(Array.isArray(item.cells) && item.cells.every(c => Array.isArray(c) && c.length === 2 &&
+          (c[0] === "input" || c[0] === "output") && quantity(c[1]) <= 0xffffffff), "UnknownData");
+        if (!item.cells.some(c => c[0] === "input") || seen.has(item.tx_hash)) continue;
         seen.add(item.tx_hash);
-        const tx = await this.locate(item.tx_hash);
-        if (tx?.hash && tx.transaction.inputs.some(i => i.previous_output.tx_hash === point.tx_hash &&
-            i.previous_output.index === point.index)) return tx;
+        candidates.push(item.tx_hash);
       }
-      if (result.objects.length < 32) break;
-      check(typeof result.last_cursor === "string" && /^0x([0-9a-f]{2})+$/.test(result.last_cursor) &&
-        result.last_cursor !== cursor, "UnknownData");
+      for (let i = 0; i < candidates.length; i += 8) {
+        const group = candidates.slice(i, i + 8);
+        const replies = await this.read<(Receipt | null)[]>(...group.map((id): Query => ["get_transaction", id]));
+        for (const [index, result] of replies.entries()) {
+          // Ignore unrelated receipts before anchoring them. The actual
+          // spender still needs a canonical block and a verified raw hash.
+          if (!result?.transaction?.inputs.some(input => input.previous_output.tx_hash === point.tx_hash &&
+              input.previous_output.index === point.index)) continue;
+          const tx = this.located(group[index], result);
+          if (tx?.hash) return tx;
+        }
+      }
+      if (result.objects.length < 32) return null;
+      check(typeof result.last_cursor === "string" && /^0x([0-9a-f]{2}){1,512}$/.test(result.last_cursor) &&
+        !cursors.has(result.last_cursor), "UnknownData");
       cursor = result.last_cursor;
+      cursors.add(cursor);
     }
-    return null;
+    throw new SignerError("Unavailable", "chain");
   }
 
   private async observe(binding: Binding, inputs: Cell[]): Promise<Observation> {
@@ -378,13 +410,13 @@ export class ChainReader {
 
   // Locate the commitment from the enrolled funding outpoint. An LSP
   // template alone cannot select an input or establish its relative age.
-  async payout(binding: Binding) {
+  async payout(binding: Binding, sponsor?: { wallet: Script; point?: OutPoint }) {
     const genesis = await this.anchorTip();
     const tip = this.anchors.values().next().value;
     hash(tip);
     const view = await this.observe(binding, []);
-    check(view.type === "confirmed" && view.spend && !view.live && view.settlements.length <= 1, "ChainConflict");
-    const parent = view.settlements[0] ?? view.spend;
+    check(view.type === "confirmed" && view.spend && !view.live && view.settlements.length <= 2, "ChainConflict");
+    const parent = view.settlements.at(-1) ?? view.spend;
     const epoch = async (block: string, number: number) => {
       const header = await this.rpc<{ hash: string; number: string; epoch: string }>("get_header", block);
       check(header?.hash === block && quantity(header.number) === number, "ChainConflict");
@@ -396,8 +428,25 @@ export class ChainReader {
       epoch(tip, this.tip), this.rpc("get_block_median_time", tip),
     ]);
     check(live && quantity(time) > 0, "ChainConflict");
+    let wallet_input: Cell | undefined;
+    if (sponsor) {
+      const eligible = (cell: Cell) => matches(cell.output.lock, sponsor.wallet) &&
+        cell.output.type === null && cell.data === "0x" && BigInt(cell.output.capacity) >= recoveryCapacity;
+      let point = sponsor.point;
+      if (!point) {
+        const cells = await new ChainReader(this.config, this.signal).fundingCells(sponsor.wallet);
+        const available = cells.filter(eligible).sort((a, b) =>
+          Number(BigInt(a.output.capacity) - BigInt(b.output.capacity)));
+        check(available.length, "InsufficientRecovery");
+        point = available[0].out_point;
+      }
+      const cell = await this.live(point, true);
+      check(cell && eligible(cell), "ChainConflict");
+      wallet_input = cell;
+    }
     await this.verifyAnchors();
-    return { genesis, spend: view.spend, child: view.settlements[0] ?? null, live, mined_epoch, tip_epoch, median: quantity(time) };
+    return { genesis, spend: view.spend, child: view.settlements[0] ?? null,
+      descendants: view.settlements.slice(1), wallet_input, live, mined_epoch, tip_epoch, median: quantity(time) };
   }
 
   // The final tip can start one more scan during the signing request
@@ -435,7 +484,8 @@ export class ChainReader {
     check(receipt && typeof receipt === "object", "ChainConflict");
     const funding = this.located(point.tx_hash, receipt);
     const live = this.cell(point, cell);
-    check(funding?.hash && live && heights.every((height, i) => blocks[i] === this.anchors.get(height)), "ChainConflict");
+    check(funding?.hash && heights.every((height, i) => blocks[i] === this.anchors.get(height)), "ChainConflict");
+    if (!live) throw new MissingFundingCell();
     const output = funding.transaction.outputs?.[0];
     check(output && live.data === funding.transaction.outputs_data?.[0] && live.output.capacity === output.capacity &&
       matches(live.output.lock, output.lock) && matches(live.output.type, output.type), "ChainConflict");
@@ -479,7 +529,8 @@ export class ChainReader {
     check(quantity(tip.number) >= this.tip && (!this.anchors.has(tip.number) || this.anchors.get(tip.number) === tip.hash) &&
       anchors.every(([, block], i) => blocks[i] === block), "ChainConflict");
     const final = this.cell(live.out_point, cell);
-    check(final && final.data === live.data && final.output.capacity === live.output.capacity &&
+    if (!final) throw new MissingFundingCell();
+    check(final.data === live.data && final.output.capacity === live.output.capacity &&
       matches(final.output.lock, live.output.lock) && matches(final.output.type, live.output.type), "ChainConflict");
     const observation = { type: "confirmed", funding, live, spend: null, settlements: [] };
     return { at, header: tip, receipt, observation, median };

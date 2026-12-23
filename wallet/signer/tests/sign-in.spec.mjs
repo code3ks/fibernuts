@@ -78,7 +78,7 @@ async function exercise(browser, baseURL, run) {
     server.close();
     server = selfService({ dir, site: baseURL, rpc });
   };
-  async function open(account, { loseReply = false, expired = false, others = [] } = {}) {
+  async function open(account, { loseReply = false, expired = false, others = [], offline = false, suffix = "" } = {}) {
     const context = await browser.newContext({ viewport: { width: 375, height: 850 } });
     contexts.push(context);
     const page = await context.newPage();
@@ -86,6 +86,8 @@ async function exercise(browser, baseURL, run) {
     await account.install(page);
     for (const other of others) await other.install(page);
     await mint(page, "mint.fibernuts.xyz", "rusd");
+    if (offline) await page.route("https://mint.fibernuts.xyz/v1/info", route =>
+      route.fulfill({ status: 503, json: {} }));
     await page.route("https://testnet.ckb.dev/**", route => route.abort());
     let failures = 0;
     await page.route(origin + "/**", async route => {
@@ -122,7 +124,7 @@ async function exercise(browser, baseURL, run) {
         return route.fulfill({ status: error.status ?? 503, json: {}, headers });
       }
     });
-    await page.goto(baseURL + "/hosted.html");
+    await page.goto(baseURL + "/hosted.html" + suffix);
     const choose = async (selected = account, action = "Connect wallet") => {
       const name = selected.name ?? "JoyID";
       await button(page, action).click();
@@ -143,6 +145,45 @@ async function exercise(browser, baseURL, run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("cancelling the keyboard picker preserves the connected channel and its draft", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices }) => {
+    const account = await simulatedExtension("rei");
+    const { page } = await open(account, { suffix: "?source=test#account" });
+    const input = page.getByLabel("Channel amount");
+    await input.fill("2.25");
+    const toggle = button(page, "Switch wallet");
+    await toggle.press("Enter");
+    const picker = page.getByRole("dialog", { name: "Connect wallet" });
+    const close = picker.getByRole("button", { name: "Close wallet picker" });
+    await expect(close).toBeVisible();
+    await expect(picker.getByRole("link", { name: "MetaMask" })).toBeVisible();
+    await page.keyboard.press("Shift+Tab");
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(picker.getByRole("button", { name: /JoyID Passkey/ })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(picker).toHaveCount(0);
+    await expect(toggle).toBeFocused();
+    await expect(input).toHaveValue("2.25");
+    expect(devices.size).toBe(1);
+    expect(account.signIns).toBe(1);
+  });
+});
+
+test("an offline mint can reconnect on the sign-in screen without a pending transfer", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open }) => {
+    const account = await simulatedExtension("rei");
+    const { page } = await open(account, { offline: true });
+    await expect(button(page, "Retry mint connection")).toBeVisible();
+    await expect(page.getByText(/Approve the sign-in message/)).toHaveCount(0);
+    expect(account.signIns ?? 0).toBe(0);
+    await page.unroute("https://mint.fibernuts.xyz/v1/info");
+    await button(page, "Retry mint connection").click();
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    expect(account.signIns).toBe(1);
+  });
+});
 
 test("switching wallets in one browser restores each account without another sign-in", async ({ browser, baseURL }) => {
   await exercise(browser, baseURL, async ({ open, devices, dispatches }) => {
@@ -230,13 +271,60 @@ test("Rei and UTXO Global reuse one signer for the same funding address", async 
   });
 });
 
+test("a stale wallet hint leaves unrelated, matching accounts available", async ({ browser, baseURL }) => {
+  await exercise(browser, baseURL, async ({ open, devices }) => {
+    const a = await simulatedJoyId(), b = await simulatedExtension("rei");
+    const { page, choose } = await open(a, { others: [b] });
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    await choose(b, "Switch wallet");
+    // The picker can show the new address before its signer is registered.
+    await expect(page.getByRole("region", { name: "Channel terms" }).getByText(b.address, { exact: true })).toHaveCount(1);
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
+    expect(devices.size).toBe(2);
+    await page.reload();
+    const changed = await page.evaluate(async args => {
+      let updated = false;
+      const db = await new Promise(resolve => {
+        const req = indexedDB.open("fibernuts.hosted-signer");
+        req.onsuccess = () => resolve(req.result);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("profiles", "readwrite");
+        tx.onabort = reject;
+        tx.oncomplete = resolve;
+        const req = tx.objectStore("profiles").openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const entry = cursor.value;
+          if (entry.device.wallet.args !== args) return cursor.continue();
+          entry.device.wallet.args = "0x" + "ab".repeat(20);
+          cursor.update(entry);
+          updated = true;
+        };
+      });
+      db.close();
+      return updated;
+    }, b.wallet.lock.args);
+    expect(changed).toBe(true);
+    await button(page, /Fiber channel setup/).click();
+    await expect(page.getByText(/device or channel records disagree/)).toBeVisible();
+    const saved = page.getByRole("region", { name: "Saved accounts" });
+    await expect(saved.getByRole("button")).toHaveCount(1);
+    await saved.getByRole("button", { name: new RegExp(a.address.slice(-12)) }).click();
+    await expect(page.getByText(new RegExp("Channel account.*" + a.address.slice(-12)))).toBeVisible();
+    expect(devices.size).toBe(2);
+  });
+});
+
 test("a busy saved account leaves the other account available in a second tab", async ({ browser, baseURL }) => {
   await exercise(browser, baseURL, async ({ open }) => {
     const a = await simulatedJoyId(), b = await simulatedExtension("rei");
     const { page, choose } = await open(a, { others: [b] });
     await expect(page.getByLabel("Channel amount")).toBeEditable();
     await choose(b, "Switch wallet");
-    await expect(page.getByText(b.address, { exact: true })).toHaveCount(1);
+    await expect(page.getByRole("region", { name: "Channel terms" }).getByText(b.address, { exact: true })).toHaveCount(1);
+    await expect(page.getByLabel("Channel amount")).toBeEditable();
     const tab = await page.context().newPage();
     await mint(tab, "mint.fibernuts.xyz", "rusd");
     await tab.route(origin + "/**", route => route.abort());

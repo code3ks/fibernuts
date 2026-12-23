@@ -25,7 +25,7 @@ export function protectionMonitor(origin: string): ProtectionMonitor {
     if (!binding) return null;
     const challenge = randomId();
     try {
-      const request = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      const request = AbortSignal.any([signal, AbortSignal.timeout(17_000)]);
       const response = await fetch(origin + "/v1/protection", {
         ...options, method: "POST", headers: { "Content-Type": "application/json" },
         signal: request, body: JSON.stringify({ operation, binding, challenge }),

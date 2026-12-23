@@ -13,6 +13,7 @@ import { checkDelay, retryFor, retryMessage, scheduleCheck, type Retry } from ".
 import { exact, needsAccess, parsePrincipal, type PaymentAction, type Progress } from "./progress";
 
 function fiberProgress(p: PaymentView) {
+  if (p.onchain) return "Channel closed";
   switch (p.status) {
     case "Success": return "Preimage verified";
     case "Paid": return "Invoice paid";
@@ -82,7 +83,8 @@ function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] })
         op.hosted.settledFee < 0 || op.hosted.settledFee > op.quote.feeReserve))) {
     return <Notice tone="recoverable">{problems.SignerConflict}</Notice>;
   }
-  const returned = !cashout && p.status === "Failed" && p.balanced && op.state === "failed";
+  const returned = !cashout && op.state === "failed" && (p.balanced || p.onchain === "Returned");
+  const quoted = !cashout && p.onchain === "Recovered";
   const route = cashout ? fmt(op.hosted.settledFee ?? op.quote.feeReserve) : exact(returned ? 0n : op.hosted.routeFee);
   const channelDebit = returned ? 0n : BigInt(op.amount) * 1_000_000n + BigInt(op.hosted.routeFee);
   const debit = cashout ? fmt(op.amount + (op.cashuFee ?? 0) + (op.hosted.settledFee ?? op.quote.feeReserve)) :
@@ -94,11 +96,12 @@ function Terms({ view, op }: { view: Progress; op: PaymentReview["operation"] })
       <div><dt>Destination</dt><dd>{cashout ? "Your Fiber channel" : "Browser ecash"} · Pudge testnet</dd></div>
       <div><dt>Mint input fee</dt><dd>{cashout ? fmt(op.cashuFee ?? 0) : "0.00"} RUSD</dd></div>
       <div><dt>LSP service fee</dt><dd>0.00 RUSD</dd></div>
-      <div><dt>{cashout ? op.hosted.settledFee === undefined ? "Fiber fee reserve" : "Fiber fee charged by mint" : "Fiber routing fee"}</dt>
+      <div><dt>{cashout ? op.hosted.settledFee === undefined ? "Fiber fee reserve" : "Fiber fee charged by mint" :
+        quoted ? "Quoted Fiber routing fee" : "Fiber routing fee"}</dt>
         <dd>{route} RUSD</dd></div>
       {view.review && <div><dt>Opening fee paid</dt><dd>{exact(view.review.costs.wallet_fee)} CKB</dd></div>}
       <div className="detail-list__total"><dt>{cashout ? op.hosted.settledFee === undefined ? "Maximum ecash debit" :
-        "Ecash debit" : "Channel debit"}</dt><dd>{debit} RUSD</dd></div>
+        "Ecash debit" : quoted ? "Quoted channel debit" : "Channel debit"}</dt><dd>{debit} RUSD</dd></div>
       {!cashout && !p.prepared && !p.finished && view.balances && BigInt(view.balances.local) >= channelDebit &&
         <div><dt>Left in channel</dt><dd>{exact(BigInt(view.balances.local) - channelDebit)} RUSD</dd></div>}
     </dl>
@@ -124,7 +127,7 @@ export function Payments({ setup, view, account, ready, online }: {
   const interruptedProbe = active && !submitted && !p.inbound && p.status === "Preparing";
   const shortOnFees = interruptedProbe && view.balances && BigInt(view.balances.local) < BigInt(p.amount) * MIN_ADD_BUDGET;
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
-  const unresolved = closing && submitted && !p.balanced;
+  const unresolved = closing && submitted && !p.balanced && !p.onchain;
   const { operations } = account.snapshot();
   const op = operations.find((o): o is PaymentReview["operation"] =>
     o.id === p?.id && "hosted" in o && !!o.hosted && o.hosted.profile === view.point?.profile);
@@ -134,20 +137,22 @@ export function Payments({ setup, view, account, ready, online }: {
     !submitted && !op && !closing && p.status === "Review" ? error : undefined;
   const otherPending = !active && !closing && operations.some(o =>
     "hosted" in o && o.hosted && o.hosted.profile !== view.point?.profile && operationNeedsAttention(o));
-  const finished = p?.finished && p.balanced;
+  const finished = p?.finished && (p.balanced || !!p.onchain);
   const settled = finished && matches && completed(op, p);
   const running = view.paying;
   const busy = !!running || !!view.busy;
   // A background readiness check can block submission without interrupting typing.
   const lockDraft = !!running || (!!view.busy && view.busy !== "check");
   const accessNeeded = needsAccess(view, Date.now());
-  const disabled = busy || !online || accessNeeded || (!!finished && !settled);
+  const mintOnly = accessNeeded && submitted && matches && (p.balanced || closing) && operationNeedsAttention(op);
+  const disabled = busy || !online || (accessNeeded && !mintOnly) || (!!finished && !settled);
   const units = parseAmount(amount);
   const mode = active ? p.inbound : inbound;
   const label = mode ? "Cash out" : "Add cash";
   const problem = view.point?.problem;
   const reason = error instanceof SignerError ? error.reason :
-    active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable" ? problem.reason : undefined;
+    active && !busy && !needsAccess(view, Date.now()) && problem?.status === "Recoverable" &&
+      problem.reason !== "UnknownOutcome" ? problem.reason : undefined;
   const warning = submitted && failure?.retry && failure.retry !== "protection" ? undefined :
     typeof error === "string" && error || (reason === "InsufficientRUSD"
     ? "Check your available ecash and both sides of the channel." : reason && problems[reason]);
@@ -175,23 +180,26 @@ export function Payments({ setup, view, account, ready, online }: {
   }
 
   const start = (direction: boolean) => { choose(direction); setAmount(""); setError(""); };
-  const resume = (command: "auto" | "check") => run(command, s => s.reconcile(account));
+  const resume = (command: "auto" | "check") => run(command,
+    s => mintOnly ? s.recoverAtMint(account) : s.reconcile(account));
   // Only the original committed transfer may resume. Never replay confirmation.
   const bound = submitted && matches;
   // A scheduled retry and its in-flight request are one continuous wait.
   // Only the timer has to stop while the controller holds the operation lock.
-  const tracking = bound && !unresolved && online && !accessNeeded &&
-    (!p.balanced || account.wallet || !operationNeedsAttention(op)) && (!failure || !!failure.retry);
+  const mintOffline = bound && !account.wallet && (p.balanced || closing) && operationNeedsAttention(op);
+  const tracking = bound && online && (!accessNeeded || mintOnly) && !mintOffline &&
+    (!unresolved || operationNeedsAttention(op)) && (!failure || !!failure.retry);
   const polling = tracking && !busy;
   useEffect(() => {
     if (!polling) return;
     const checks = mintChecks.current.id === p.id ? mintChecks.current.count : 0;
-    return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? checks, p.balanced), () => {
-      if (view !== setup.snapshot || needsAccess(view, Date.now())) return;
-      if (p.balanced) mintChecks.current = { id: p.id, count: checks + 1 };
+    const waitingForMint = p.balanced || closing;
+    return scheduleCheck(checkDelay(failure?.retry, failure?.count ?? checks, waitingForMint), () => {
+      if (view !== setup.snapshot || (!mintOnly && needsAccess(view, Date.now()))) return;
+      if (waitingForMint) mintChecks.current = { id: p.id, count: checks + 1 };
       void resume("auto");
     });
-  }, [polling, view, account.wallet, failure, op]);
+  }, [polling, view, account.wallet, failure, op, closing]);
   const draft = review?.operation ?? op;
   const deadline = active ? reviewDeadline(p, draft) : Infinity;
   const cutoff = deadline - (active && !p.inbound && !submitted ? ADD_REVIEW_MARGIN_MS : 0);
@@ -227,32 +235,38 @@ export function Payments({ setup, view, account, ready, online }: {
       </>}
       {submitted && <>
         {unresolved ? <Notice tone="recoverable">
-          The channel closed before both balances were confirmed. Keep this browser data and contact the operator.
-          Do not pay again.
+          The channel is closing. {bound && !operationNeedsAttention(op) ? "The mint result is saved." :
+            "You can still check the original mint quote."} Check the wallet payout separately. Do not pay again.
         </Notice> : !bound ? <Notice tone="recoverable">{problems.SignerConflict}</Notice> :
           <Notice tone={tracking || (online && running === "check") ? "processing" : "recoverable"}
-            title={!online ? "Checks will resume when you reconnect." : accessNeeded ? "Reconnect your channel to resume."
+            title={!online ? "Checks will resume when you reconnect." : mintOnly ? "Checking the original mint quote."
+              : accessNeeded ? "Reconnect your channel to resume."
               : tracking ? retryMessage(failure?.retry) : running === "check" ? "Checking the saved transfer" : "Transfer pending"}>
-          {p.status === "Failed"
+          {p.onchain === "Recovered" ? "Your wallet payout is confirmed. Checking the original payment and mint quote."
+            : p.onchain ? "Your wallet payout is confirmed. Checking the mint separately." : p.status === "Failed"
             ? p.balanced ? "Channel funds are back. Checking the mint." : "Waiting for both sides to confirm the returned funds."
             : p.balanced ? "Signing is complete. You can return here to finish checking the mint."
             : expiring && !p.inbound && p.status !== "Success"
               ? "The approval window ended. Checking whether the original payment settled or was cancelled."
               : "Keep this tab open while your browser signs the channel updates."} Do not pay again.
           </Notice>}
-        {!unresolved && <Button busy={running === "check"} disabled={disabled || !bound}
+        {mintOffline && <p role="status">Waiting for the RUSD mint to reconnect. The saved transfer will be checked automatically.</p>}
+        {(!unresolved || (bound && operationNeedsAttention(op))) && <Button busy={running === "check"} disabled={disabled || !bound || !!mintOffline}
           onClick={() => void resume("check")}>Check transfer</Button>}
         <dl className="detail-list" aria-live="polite">
           <div><dt>Fiber</dt><dd>{fiberProgress(p)}</dd></div>
           <div><dt>Updates signed here</dt><dd>{p.signedUpdates}</dd></div>
-          <div><dt>Signed balances</dt><dd>{p.balanced ? "Confirmed" : "Waiting for both sides"}</dd></div>
+          <div><dt>{closing && !p.balanced ? "Wallet payout" : "Signed balances"}</dt>
+            <dd>{p.balanced || p.onchain ? "Confirmed" : closing ? "Checking on chain" : "Waiting for both sides"}</dd></div>
           <div><dt>Mint</dt><dd>{mintProgress(op)}</dd></div>
         </dl>
       </>}
       {finished && !settled && <Notice tone="recoverable">{problems.SignerConflict}</Notice>}
-      {settled && mode === null && <Notice tone={p.status === "Failed" ? "failed" : "settled"}
-        title={p.status === "Failed" ? "Payment stopped" : p.inbound ? "Cash out complete" : "Cash added"}>
-        {p.status === "Failed" && !p.inbound
+      {settled && mode === null && <Notice tone={op.state === "failed" ? "failed" : "settled"}
+        title={op.state === "failed" ? "Payment stopped" : p.onchain && p.inbound ? "Mint payment recorded" :
+          p.inbound ? "Cash out complete" : "Cash added"}>
+        {p.onchain ? <>{mintProgress(op)}. Your wallet payout was confirmed on chain.</> :
+          op.state === "failed" && !p.inbound
           ? "Your channel balance is unchanged. No ecash was issued."
           : <>{fmt(p.amount)} RUSD · {mintProgress(op)}. Both channel balances are confirmed.</>}
       </Notice>}

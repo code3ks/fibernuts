@@ -236,6 +236,7 @@ fn info(state: &State, session: &HostedSession<Transaction>) -> Value {
         "checkpoint": state.channel.as_ref().map(|record| &record.point),
         "payment": state.channel.as_ref().and_then(channel::Journal::payment_view),
         "balances": state.channel.as_ref().and_then(channel::Journal::balance_view),
+        "closing": state.channel.as_ref().and_then(channel::Journal::close_status),
         "channels": inventory::active(state).map(|id| format!("0x{id}")).collect::<Vec<_>>(),
         "unresolved": session.state().bindings.keys().any(|id| {
             state.bound.get(&hex::encode(id.as_ref())).is_some_and(signing::BoundOpening::unresolved)

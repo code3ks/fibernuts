@@ -32,7 +32,7 @@ async function fixture() {
     return Response.json({ id, result: JSON.stringify(result) }, { headers: { "FiberNuts-Payment-Status": "1" } });
   });
   return {
-    rpc, signal,
+    rpc, signal, vault,
     status(data: unknown) { result = data; return rpc.paymentStatus(operation, channel_id, signal, payment); },
     negotiate() { return rpc.send("list_channels", { include_closed: true }, signal); }, requests, cursor,
   };
@@ -56,6 +56,36 @@ it.each([
   expect(request).toHaveBeenCalledOnce();
   expect(cursor.head).toBeNull();
   expect(cursor.pending).not.toBeNull();
+});
+
+it("keeps a verified response when IndexedDB commits after the deadline", async () => {
+  const { negotiate, requests, cursor, vault } = await fixture();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+  const move = vault.moveCursor.bind(vault);
+  vi.spyOn(vault, "moveCursor").mockImplementation(update => {
+    if ("head" in update && update.head) clock.mockReturnValue(40_000);
+    return move(update);
+  });
+  expect(await negotiate()).toEqual(JSON.stringify(all));
+  expect(requests).toHaveLength(1);
+  expect(cursor.head).toBeTruthy();
+  expect(cursor.pending).toBeNull();
+});
+
+it("checks the lease before a cursor reservation and unwinds a known unsent request", async () => {
+  const { rpc, signal, requests, cursor, vault } = await fixture();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+  const move = vault.moveCursor.bind(vault);
+  const spy = vi.spyOn(vault, "moveCursor").mockImplementation(update => {
+    clock.mockReturnValue(120);
+    return move(update);
+  });
+  await expect(rpc.send("submit_signed_funding_tx", {}, signal)).rejects.toMatchObject({ reason: "ProtectionUnavailable" });
+  expect(spy).not.toHaveBeenCalled();
+  await expect(rpc.send("submit_watchtower_signature", {}, signal, 110)).rejects.toMatchObject({ reason: "ProtectionUnavailable" });
+  expect(spy).toHaveBeenCalledTimes(2);
+  expect(cursor.pending).toBeNull();
+  expect(requests).toHaveLength(0);
 });
 
 it("negotiates payment snapshots without an extra request and keeps the original RPC payloads", async () => {

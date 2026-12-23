@@ -2,6 +2,7 @@
 import { chmodSync, chownSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { BiscuitBuilder, PrivateKey } from "@biscuit-auth/biscuit-wasm";
 import { initialize } from "./self-service.mjs";
+import { openHistory } from "./protection.mjs";
 import { provider } from "../../wallet/src/hosted/provider.ts";
 
 process.umask(0o077);
@@ -29,3 +30,5 @@ for (const [role, rights] of Object.entries(roles)) {
 }
 initialize("/accounts");
 chownSync("/accounts/accounts.sqlite", 10001, 10001);
+openHistory("/history/monitor.sqlite").close();
+chownSync("/history/monitor.sqlite", 10001, 10001);

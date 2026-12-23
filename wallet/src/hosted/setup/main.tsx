@@ -28,10 +28,10 @@ function useProgress() {
 function Entry({ onOpen }: { onOpen: () => void }) {
   const view = useProgress();
   const online = useAvailability(view);
-  const last = useRef(view.account);
+  const last = useRef(view.account?.address);
   useEffect(() => {
-    const connected = !last.current && !!view.account;
-    last.current = view.account;
+    const connected = !!view.account && view.account.address !== last.current;
+    last.current = view.account?.address;
     if (connected) onOpen();
   }, [view.account, onOpen]);
   return (<>
@@ -81,7 +81,7 @@ function Steps({ view, done }: { view: Progress; done: boolean }) {
   );
 }
 
-const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
+const Screen: HostedUI["Screen"] = ({ context, status, onDone, retryMint, account }) => {
   const view = useProgress();
   const [draft, setDraft] = useState(() => ({ address: view.config?.address, amount: view.estimate ? exact(view.estimate.amount) : "" }));
   const amount = draft.address === view.config?.address ? draft.amount : "";
@@ -92,7 +92,8 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   const compatible = supportsSetup(PUBLIC_RUSD_MINT, context);
   const now = Date.now();
   const action = nextAction(view, now);
-  const done = online && ready(view, now);
+  const exiting = !!view.exit || !!view.forceReview;
+  const done = online && !exiting && ready(view, now);
   const watching = online && compatible && watchingChannel(view, now);
   const [title, detail] = guidance(view, action, done, watching);
   const busy = view.busy;
@@ -104,27 +105,28 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
     (problem?.reason === "FundingAborted" && view.point?.stage === "FundingDispatchRecorded"));
   const needsMint = !view.point || view.another;
   const canStart = !needsMint || status === "online";
-  const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault;
+  const signInOnConnect = action === "signIn" && view.signInOnConnect && !view.fault && canStart && online;
   const preparing = busy === "load" || busy === "signIn" || (action === "load" && !view.config && !view.fault);
   const keyChanged = view.payment && view.payment.mintKey !== view.config?.mintNode;
   const activePayment = view.payment && !view.payment.finished;
   const closing = view.point?.stage === "Closing" || view.point?.stage === "Closed";
   const payments = view.point?.stage === "ChannelReady" || (closing && !view.another &&
-    (activePayment || view.payment?.balanced));
+    (activePayment || view.payment?.balanced || view.payment?.onchain));
   const canObserve = action === "check" && (view.point?.stage === "Closing" ||
-    (view.point?.stage === "ChannelReady" && (!view.payment?.prepared || view.payment.balanced)));
+    view.point?.stage === "ChannelReady");
 
   useEffect(() => {
     if (!compatible || !online || busy || view.fault) return;
     if (action === "load" && !view.config) void setup.run(view, "load");
-    if (signInOnConnect && canStart) void setup.run(view, "signIn");
+    if (signInOnConnect) void setup.run(view, "signIn");
   }, [compatible, online, view, busy, action, signInOnConnect, canStart]);
 
   useEffect(() => {
     if (busy || watching || view.paying || activePayment || focusedStep.current === title) return;
     focusedStep.current = title;
+    if (view.point?.stage === "ChannelReady" && document.activeElement?.closest(".channel-payment")) return;
     heading.current?.focus({ preventScroll: true });
-  }, [title, busy, activePayment, watching, view.paying]);
+  }, [title, busy, activePayment, watching, view.paying, view.point?.stage]);
 
   useEffect(() => {
     if (!online || !compatible || busy || view.fault || !view.fundingCheckAt ||
@@ -138,7 +140,7 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
   useEffect(() => {
     if (!watching || busy) return;
     const check = () => {
-      if (document.visibilityState === "visible") void setup.run(view, "check");
+      if (document.visibilityState === "visible") void setup.run(view, "check", "", true);
     };
     const timer = window.setTimeout(check, view.point?.stage === "ChannelReady" && !view.point.problem ? 500 : 10_000);
     document.addEventListener("visibilitychange", check);
@@ -178,8 +180,11 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       </header>
       {!online ? <Notice tone="recoverable" title="You’re offline">{activePayment && view.payment?.prepared
         ? "Your transfer is saved on this device." : "Reconnect here to check your saved setup."}</Notice>
-        : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
-          Return to the wallet and check the mint connection before starting a new channel.
+        : status === "offline" ? <Notice tone="recoverable" title="RUSD mint offline">
+          Reconnecting automatically. Your saved channel stays on this device.
+          <Button variant="secondary" onClick={retryMint}>Retry mint connection</Button>
+        </Notice> : !canStart && <Notice tone="pending" title="Waiting for the RUSD mint">
+          {status === "connecting" ? "Checking the RUSD mint before sign-in." : "Check the selected mint and asset."}
         </Notice>}
       {watching ? <Notice tone="processing" title="Checking automatically">
         This step is saved. Keep the tab open for updates, or return here to check later.
@@ -214,11 +219,11 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
       {view.config && (pending || (action === "connect" && !view.account)) && <p className="channel-saved">
         Channel account · {view.config.address.slice(0, 12)}…{view.config.address.slice(-12)}
       </p>}
-      {view.exit && <ExitDetails view={view} />}
-      {payments && !view.exit && view.config?.mintNode && !keyChanged &&
+      {exiting && <ExitDetails view={view} />}
+      {payments && !exiting && view.config?.mintNode && !keyChanged &&
         <Payments key={view.config.address} setup={setup} view={view} account={account} ready={done} online={online} />}
       {online && view.account && ["estimate", "connect"].includes(action) && <OnChainBalance address={view.account.address} />}
-      {online && view.config?.mintNode && !activePayment && !view.exit && (action === "estimate" || view.point?.stage === "ChannelReady") &&
+      {online && view.config?.mintNode && !activePayment && !exiting && (action === "estimate" || view.point?.stage === "ChannelReady") &&
         <RouteCapacity origin={view.config.profile.funding!.monitor!} revision={view.point?.revision} />}
       {action === "estimate" && <AmountInput id="channel-amount" label="Channel amount" unit="RUSD"
         value={amount} onChange={amount => setDraft({ address: view.config?.address, amount })} disabled={!!busy}
@@ -240,17 +245,18 @@ const Screen: HostedUI["Screen"] = ({ context, status, onDone, account }) => {
         {done && !activePayment && <Button disabled={!!view.paying} onClick={onDone}>Return to wallet</Button>}
         {busy && busy !== "check" && !preparing && busy !== "disconnect" ? button(busy, true) :
           action !== "connect" && !preparing && !signInOnConnect &&
-          (!activePayment || action === "register" || action === "load" || canObserve) &&
+          (!activePayment || action === "register" || action === "load" || action === "confirmPayout" || canObserve) &&
           button(action, !done && !activePayment)}
         {action === "propose" && busy !== "edit" && button("edit")}
         {permitted(view, "reviewClose", now) && button("reviewClose")}
         {view.point?.stage === "Closing" && permitted(view, "reviewPayout", now) && button("reviewPayout")}
-        {view.exit && busy !== "cancelExit" && button("cancelExit")}
+        {permitted(view, "reviewForce", now) && button("reviewForce")}
+        {exiting && busy !== "cancelExit" && button("cancelExit")}
         {action === "wallet" && view.config?.provider === "joyid" && busy !== "redirect" && button("redirect")}
         {action === "renew" && view.attempted && busy !== "resume" && button("resume")}
         {permitted(view, "decline", now) && button("decline")}
-        {!choosing && !view.pendingReturn && !view.exit && <ConnectWallet view={view} online={online} compact />}
-        {!view.account && (view.config || view.fault === "Busy") && !setup.returning && !view.exit &&
+        {!choosing && !view.pendingReturn && !exiting && <ConnectWallet view={view} online={online} compact />}
+        {!view.account && (view.config || (action === "load" && view.fault)) && !setup.returning && !exiting &&
           <Button variant="secondary" disabled={!!busy || !!view.paying || !online} onClick={() => setup.openSaved()}>Saved accounts</Button>}
         {view.connected && action !== "signIn" && action !== "load" && (!afterSigning(view.point) || view.another) && button("disconnect")}
       </div>
@@ -262,7 +268,8 @@ mountWallet({
   Entry, Screen,
   get returning() { return setup.returning; },
   subscribe: setup.subscribe,
-  busy: () => !!setup.snapshot.busy || !!setup.snapshot.paying,
+  busy: () => (!!setup.snapshot.busy && !setup.snapshot.background) || !!setup.snapshot.paying,
   openTransfer: profile => setup.openSaved(profile),
   leave: () => setup.leave(),
+  release: () => setup.release(),
 }, ({ children }) => <WalletProvider onAccount={setup.setAccount}>{children}</WalletProvider>);

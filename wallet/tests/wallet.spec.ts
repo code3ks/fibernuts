@@ -452,7 +452,11 @@ test("only a confirmed unpaid reply can redisplay an interrupted invoice", async
       expiry: Math.floor(Date.now() / 1000) + 3600,
     } });
   });
-  await page.route("**/v1/mint/fiber", route => route.abort("connectionfailed"));
+  const attempts = new Set<string>();
+  await page.route("**/v1/mint/fiber", route => {
+    attempts.add(route.request().postData()!);
+    return route.abort("connectionfailed");
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "Add cash" }).click();
   await page.getByRole("button", { name: "Create Fiber invoice" }).click();
@@ -468,13 +472,17 @@ test("only a confirmed unpaid reply can redisplay an interrupted invoice", async
   state = "paid";
   await check.click();
   await expect(page.getByRole("heading", { name: "Issuing ecash" })).toBeVisible();
-  await expect(check).toBeEnabled();
+  // The fixture advertises NUT-19. The SDK's nine retries can spend
+  // 6.5 seconds in backoff alone, all for the same prepared outputs.
+  await expect(check).toBeEnabled({ timeout: 10_000 });
+  expect(attempts.size).toBe(1);
   state = "unpaid";
   await check.click();
   await expect(check).toBeEnabled();
   await expect(invoice).toHaveCount(0);
   await expect(page.getByText(/Payment received. Waiting for ecash/)).toBeVisible();
   await expect(page.getByText("Cash added")).toHaveCount(0);
+  expect(attempts.size).toBe(1);
 });
 
 test("paid Fiber quote credits balance only after blind-signature issuance", async ({ page }) => {

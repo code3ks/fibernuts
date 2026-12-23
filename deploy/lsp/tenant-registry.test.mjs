@@ -5,8 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { WitnessArgs, hexFrom } from "@ckb-ccc/core";
 import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
+import { initialize, selfService } from "./self-service.mjs";
 import { fiberRpc } from "./tenant-gateway.mjs";
+import { MissingPayment } from "./tenant-scope.mjs";
 import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-registry.mjs";
 
 // Synthetic enrollment. FNN checks the inner secp256k1 proof in the opt-in drill.
@@ -21,7 +24,7 @@ const asset = {
   args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b",
 };
 
-function fixture(t, onRead, channels = false, mintNode, waitForSigning) {
+function fixture(t, onRead, channels = false, mintNode, waitForSigning, beforeDispatch, policy) {
   const dir = mkdtempSync(join(tmpdir(), "fibernuts-device-"));
   const path = join(dir, "test.sqlite");
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -45,7 +48,7 @@ function fixture(t, onRead, channels = false, mintNode, waitForSigning) {
     return result === undefined ? { channels: [] } : result;
   };
   enroll(path, approval);
-  const open = () => registry(path, approval, rpc, channels, mintNode, undefined, waitForSigning);
+  const open = () => registry(path, approval, rpc, channels, mintNode, policy, waitForSigning, beforeDispatch);
   let db = open();
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   const signBody = p => {
@@ -65,7 +68,7 @@ function fixture(t, onRead, channels = false, mintNode, waitForSigning) {
     params: params ?? { intent: { chain, asset, tenant, operation: hash().slice(0, 32),
       counterparty: node, amount: "1000000", expires: Date.now() + 60_000 }, fingerprint: hash() },
   });
-  return { path, approval, calls, token, message, reserve,
+  return { dir, path, approval, calls, token, message, signBody, reserve,
     noteAcceptance: (binding, id) => db.noteAcceptance(binding, id),
     send: (p, auth = null) => db.handle(signBody(p), auth),
     restart({ legacy = false } = {}) {
@@ -110,6 +113,60 @@ test("unsigned funding work is distinguished from wallet scope and authenticatio
     error.code = -32999;
     await assert.rejects(fiberRpc("open_channel_with_external_funding", {}, "synthetic"), denied(401));
   }
+});
+
+test("Fiber quota and runtime failures do not invalidate tenant authorization", async t => {
+  let error;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ jsonrpc: "2.0", id: 1, error }));
+  for (const [method, message, status] of [
+    ["list_channels", "active tenant limit 20 reached", 429],
+    ["create_watch_channel", "watchtower channel quota exceeded for node (max 64)", 429],
+    ["create_watch_channel", "global watchtower channel quota exceeded (max 4096)", 429],
+    ["open_channel_with_external_funding", "tenant channel opening requires a running Fiber actor", 503],
+    ["submit_channel_signature", "Failed to send channel actor message: actor stopped", 503],
+    ["get_payment", "Payment admission acknowledgement interrupted: timeout", 503],
+    ["get_payment", "InvalidParameter: Payment session not found: unrelated", 403],
+    ["shutdown_channel", "Invalid chain hash: unknown", 403],
+  ]) {
+    error = { code: -32000, message };
+    await assert.rejects(fiberRpc(method, {}, "synthetic", null), denied(status));
+    error.code = -32999;
+    await assert.rejects(fiberRpc(method, {}, "synthetic", null), denied(401));
+  }
+});
+
+test("a pending RPC shares identical calls and cursor recovery can retry promptly", async t => {
+  const { dir, approval, message, signBody, token } = fixture(t);
+  initialize(dir);
+  const accounts = new DatabaseSync(join(dir, "accounts.sqlite"));
+  accounts.prepare("INSERT INTO accounts VALUES(?,?,?,?,?)").run(approval.tenant, approval.profile,
+    hash(), JSON.stringify(approval), "{}");
+  accounts.close();
+  enroll(join(dir, approval.tenant + ".sqlite"), approval);
+  const finish = Promise.withResolvers();
+  let calls = 0;
+  const service = selfService({ dir, site: approval.origin, async rpc(method) {
+    assert.equal(method, "lsp_register_tenant");
+    calls++;
+    await finish.promise;
+    return { tenant: { root_signer_pubkey: approval.root, tenant_id: approval.tenant }, access_token: token,
+      expires_at_ms: "0x" + (Date.now() + 3_600_000).toString(16) };
+  } });
+  t.after(() => service.close());
+  const p = message();
+  const body = signBody(p);
+  const recover = () => service.handle(signBody(message(null, { method: "head", params: { pending: p.id } })), null);
+  const first = service.handle(body, null);
+  const repeated = service.handle(body, null);
+  try {
+    await assert.rejects(recover(), denied(503));
+  } finally {
+    finish.resolve();
+    assert.deepEqual(await first, await repeated);
+  }
+  assert.equal(calls, 1);
+  assert.equal((await recover()).result, "after");
+  await assert.rejects(service.handle(body, null), denied(409));
 });
 
 test("registration never relays the operator credential to the tenant", async t => {
@@ -587,6 +644,42 @@ test("two unsigned failures leave only the bound proposal in pending status acro
   assert.equal(count, 3);
 });
 
+for (const mode of ["lost", "no proposal", "spent input"]) test(`an unbound stop survives restart and fences the original opening (${mode})`, async t => {
+  const channel_id = "0x" + hash();
+  let live = false, opens = 0;
+  const { approval, message, reserve, send, token, restart } = fixture(t, async (method, params) => {
+    if (method === "list_channels") return { channels: live && !params.only_pending ? [{ channel_id }] : [] };
+    assert.equal(method, "open_channel_with_external_funding");
+    if (mode === "no proposal" && !opens) { opens++; throw new Denied(503); }
+    return { channel_id: opens++ ? "0x" + hash() : channel_id, opening_context: { local_amount: "0xf4240", remote_amount: "0x0" }, unsigned_funding_tx: {} };
+  }, true);
+  const first = message();
+  await send(first);
+  let head = first.id;
+  const dispatch = (method, params) => {
+    const call = message(head, { method, params, bearer: digest(token) });
+    head = call.id;
+    return send(call, token);
+  };
+  const next = () => ({ intent: reserve(head).params.intent, supersedes: null, request: syntheticRequest(approval.node,
+    { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" }, { code_hash: asset.codeHash, hash_type: "type", args: asset.args }) });
+  const opening = next();
+  const open = () => dispatch("open_channel_with_external_funding", opening);
+  const stop = () => dispatch("retire_unbound_opening", opening);
+  if (mode === "no proposal") await assert.rejects(open(), denied(503));
+  if (mode === "spent input") await open();
+  live = true;
+  await assert.rejects(stop(), denied(409));
+  live = false;
+  const result = JSON.parse((await stop()).result);
+  assert.deepEqual(result.stopped, { operation: opening.intent.operation, tenant: approval.tenant,
+    signer: opening.request.external_channel_signer.base_public_keys.tlc_base_key });
+  restart();
+  assert.deepEqual(JSON.parse((await stop()).result), result);
+  await assert.rejects(open(), denied(409));
+  await dispatch("open_channel_with_external_funding", next());
+});
+
 test("channel opt-in binds exact attempts and scopes status without exposing operator data", async t => {
   const channel_id = "0x" + hash();
   const funding_tx_hash = "0x" + hash();
@@ -691,7 +784,9 @@ test("channel opt-in binds exact attempts and scopes status without exposing ope
     funding_udt_type_script: script, shutdown_transaction_hash: "0x" + hash(),
     state: { state_name: "Closed", state_flags: "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT" } }];
   await assert.rejects(open(replacement), denied(409));
-  const template = { inputs: [{ since: "0x0" }], outputs: [{ type: script, lock: {}, capacity: "0x100000000" }],
+  const template = { version: "0x0", cell_deps: [], header_deps: [],
+    inputs: [{ since: "0x0", previous_output: { tx_hash: rows[0].shutdown_transaction_hash, index: "0x0" } }],
+    outputs: [{ type: script, lock: {}, capacity: "0x100000000" }],
     outputs_data: ["0x" + "00".repeat(16)], witnesses: ["0xaa"] };
   const signed = { ...template, outputs: [{ type: script, lock, capacity: "0xfffffffe" }] };
   const request_id = "0x" + hash();
@@ -742,22 +837,32 @@ test("only reviewed unit-returning RPCs accept null success", async t => {
   await assert.rejects(fiberRpc("lsp_list_tenants", null, "synthetic", null), denied(403));
 });
 
-async function paymentFixture(t, read, waitForSigning) {
+async function paymentFixture(t, read, waitForSigning, beforeDispatch, { withPolicy, lostFunding } = {}) {
   const channel_id = "0x" + hash();
   const closed = [];
-  const funding_tx_hash = "0x" + hash();
+  const unsigned = { version: "0x0", cell_deps: [], header_deps: [],
+    inputs: [{ since: "0x0", previous_output: { tx_hash: "0x" + hash(), index: "0x0" } }],
+    outputs: [], outputs_data: [], witnesses: ["0x"] };
+  const funding_tx_hash = JsonRpcTransformers.transactionTo(unsigned).hash();
   const mintNode = "03" + hash();
   const script = { code_hash: asset.codeHash, hash_type: "type", args: asset.args };
   const lock = { code_hash: "0x" + hash(), hash_type: "type", args: "0x01" };
   const { message, reserve, token, approval, send, ...rest } = fixture(t, async (method, request, guard) => {
     if (method === "open_channel_with_external_funding") return {
       channel_id: closed.length ? "0x" + hash() : channel_id, opening_context: { local_amount: request.funding_amount, remote_amount: "0x0" },
-      unsigned_funding_tx: { witnesses: ["0x"] },
+      unsigned_funding_tx: unsigned,
     };
-    if (method === "submit_signed_funding_tx") return { channel_id, funding_tx_hash };
+    if (method === "submit_signed_funding_tx") {
+      if (lostFunding) throw new Denied(503);
+      return { channel_id, funding_tx_hash };
+    }
     if (method === "list_channels") return { channels: request.only_pending ? [] : closed };
     return read(method, request, guard);
-  }, true, mintNode, waitForSigning);
+  }, true, mintNode, waitForSigning, beforeDispatch, withPolicy ? {
+    wallet: { codeHash: lock.code_hash, hashType: lock.hash_type, args: lock.args },
+    funding: { policy: { commitment_delay_epoch: 0x10000000001, commitment_fee_rate: 1000, funding_fee_rate: 1000,
+      wallet_deps: [], max_close_fee: 1000000 } },
+  } : undefined);
   const first = message();
   await send(first);
   let head = first.id;
@@ -772,19 +877,74 @@ async function paymentFixture(t, read, waitForSigning) {
   await dispatch("open_channel_with_external_funding", { intent: { ...intent, amount: "2000000" }, supersedes: null,
     request: { ...syntheticRequest(approval.node, lock, script), funding_amount: "0x1e8480" } });
   const fund = () => dispatch("submit_signed_funding_tx", {
-    operation, funding_tx_hash, request: { channel_id, signed_funding_tx: { witnesses: ["0x" + hash()] } },
+    operation, funding_tx_hash, request: { channel_id, signed_funding_tx: { ...unsigned, witnesses: ["0x" + hash()] } },
   });
-  const replace = (local_balance, remote_balance, pending_tlcs = []) => {
+  const replace = (local_balance, remote_balance, pending_tlcs = [], state_flags = "COOPERATIVE", offered_tlc_balance = "0x0") => {
     closed[0] = { channel_id, local_balance, remote_balance, pubkey: approval.node, is_public: false, is_one_way: false,
       is_acceptor: false, channel_features: "0x1", channel_outpoint: funding_tx_hash + "00000000", pending_tlcs,
-      offered_tlc_balance: "0x0", received_tlc_balance: "0x0", funding_udt_type_script: script,
-      shutdown_transaction_hash: "0x" + hash(), state: { state_name: "Closed", state_flags: "COOPERATIVE" } };
+      offered_tlc_balance, received_tlc_balance: "0x0", funding_udt_type_script: script,
+      shutdown_transaction_hash: "0x" + hash(), state: { state_name: "Closed", state_flags } };
     return dispatch("open_channel_with_external_funding", { supersedes: channel_id,
       intent: reserve(head).params.intent, request: syntheticRequest(approval.node, lock, script) });
   };
-  return { ...rest, approval, token, rows: closed, mintNode, provider: approval.node, script, lock, dispatch, fund, replace,
+  return { ...rest, approval, token, rows: closed, mintNode, provider: approval.node, script, lock, dispatch, fund, replace, funding_tx_hash,
     scope: { channel_id, operation, payment: hash().slice(0, 32), payment_hash: "0x" + hash() } };
 }
+
+for (const scenario of ["peer", "acknowledged", "lost", "lost funding reply"]) test("close choices survive restart and exclude late signatures (" + scenario + ")", async t => {
+  const request_id = "0x" + hash();
+  let attempts = 0;
+  const { dispatch, scope, rows, restart, script, lock, fund, funding_tx_hash } = await paymentFixture(t, (method, params) => {
+    if (method === "shutdown_channel") {
+      attempts++;
+      if (!params.force && scenario === "lost") throw new Denied(503);
+      return null;
+    }
+    if (method === "get_channel_signing_status") return { channel_id, status: {
+      type: "SignatureRequired", transition: "SendClosingSigned", request_id, settlement: null,
+      content: { v2: { channel_id }, content: { type: "CooperativeCloseTransaction" } },
+    } };
+    if (method === "submit_channel_signature") return { type: "Applied" };
+    assert.fail(method);
+  }, undefined, undefined, { lostFunding: scenario === "lost funding reply" });
+  const { channel_id, operation } = scope;
+  const close = force => dispatch("shutdown_channel", { operation, request: force ? { channel_id, force } :
+    { channel_id, force, close_script: lock, fee_rate: "0x7d0" } });
+  const reply = { channel_id, request_id, partial_signature: "0x" + hash(), next_material: null };
+  const sign = () => dispatch("submit_channel_signature", { operation, request: reply });
+  if (scenario === "lost funding reply") await assert.rejects(fund(), denied(503));
+  else await fund();
+  rows.push({ channel_id, channel_outpoint: funding_tx_hash + "00000000", state: { state_name: "ShuttingDown", state_flags: "THEIR_SHUTDOWN_SENT|AWAITING_PENDING_TLCS" },
+    funding_udt_type_script: script, shutdown_transaction_hash: null, pending_tlcs: [],
+    offered_tlc_balance: "0x0", received_tlc_balance: "0x0" });
+  if (scenario === "peer") {
+    rows[0].offered_tlc_balance = "0x1";
+    await assert.rejects(sign(), denied(409));
+    rows[0].offered_tlc_balance = "0x0";
+    await sign();
+    restart();
+    await assert.rejects(close(true), denied(409));
+    assert.equal(attempts, 0);
+    return;
+  }
+  if (scenario === "lost") await assert.rejects(close(false), denied(503));
+  else await close(false);
+  restart();
+  if (scenario === "lost funding reply") {
+    rows[0].channel_outpoint = "0x" + hash() + "00000000";
+    await assert.rejects(close(true), denied(409));
+    rows[0].channel_outpoint = funding_tx_hash + "00000000";
+  }
+  rows[0].shutdown_transaction_hash = "0x" + hash();
+  await assert.rejects(close(true), denied(409));
+  rows[0].shutdown_transaction_hash = null;
+  await close(true);
+  restart();
+  await close(true);
+  await assert.rejects(close(false), denied(409));
+  await assert.rejects(sign(), denied(409));
+  assert.equal(attempts, 2);
+});
 
 test("payment status is scoped to the funded opening and wakes only for an authorized transfer", async t => {
   let idle = true, waits = 0, expire = false, wrongHash = false, malformed = false;
@@ -910,6 +1070,61 @@ test("only a recorded cooperative shutdown permits the matching closing signatur
   }
 });
 
+test("only RC2's exact missing payer session error is absence evidence", async t => {
+  const payment_hash = "0x" + hash();
+  const message = `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(${payment_hash}), upstream_tlc_key: None }`;
+  let error = { code: -32000, message };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ jsonrpc: "2.0", id: 1, error }));
+  const read = () => fiberRpc("get_payment", { payment_hash }, "synthetic", null);
+  await assert.rejects(read(), MissingPayment);
+  error = { code: -32000, message: message.replace(payment_hash, "0x" + hash()) };
+  await assert.rejects(read(), denied(403));
+  error = { code: -32000, message: "active tenant limit 20 reached" };
+  await assert.rejects(read(), denied(429));
+});
+
+for (const failure of ["before", "coverage", "lost"]) test(`failed add cash fences delayed sends after restart (${failure})`, async t => {
+  let outage = false, sent = 0;
+  const { dispatch, fund, restart, scope, provider, mintNode, script } = await paymentFixture(t, (method, params) => {
+    if (method === "get_payment") {
+      if (outage) throw new Denied(503);
+      throw new MissingPayment();
+    }
+    assert.equal(method, "send_payment");
+    if (params.dry_run) return { payment_hash: scope.payment_hash, status: "Created", fee: "0x7" };
+    sent++;
+    throw new Denied(503);
+  }, undefined, () => { if (failure === "coverage") throw new Denied(503); });
+  await fund();
+  const request = { invoice: "fibt10000001" + "a".repeat(150), payment_hash: scope.payment_hash, amount: "0xf4240",
+    trampoline_hops: [provider], target_pubkey: mintNode, udt_type_script: script, max_parts: "0x1",
+    keysend: false, allow_self_payment: false, dry_run: true, max_fee_amount: "0x1388",
+    max_fee_rate: "0x5", tlc_expiry_limit: "0x48190800" };
+  await dispatch("send_payment", { ...scope, request });
+  const send = () => dispatch("send_payment", { ...scope, request: { ...request, dry_run: false,
+    max_fee_amount: "0x7", max_fee_rate: "0x1" } });
+  if (failure !== "before") await assert.rejects(send(), denied(503));
+  restart();
+  const read = async () => JSON.parse((await dispatch("get_payment", { ...scope,
+    request: { payment_hash: scope.payment_hash } })).result);
+  if (failure === "lost") {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    outage = true;
+    await assert.rejects(read(), denied(503));
+    now += 31_000;
+    outage = false;
+    await assert.rejects(read(), MissingPayment);
+    restart();
+    now += 30_000;
+    assert.deepEqual(await read(), { payment_hash: scope.payment_hash, status: "SessionAbsent" });
+  } else {
+    assert.deepEqual(await read(), { payment_hash: scope.payment_hash, status: "Unsent" });
+  }
+  await assert.rejects(send(), denied(409));
+  assert.equal(sent, Number(failure === "lost"));
+});
+
 test("a lost RUSD payment cannot be dispatched again, repriced or moved to a different channel", async t => {
   let pending;
   const { dispatch, scope, fund, mintNode, provider, script, restart, calls, replace } = await paymentFixture(t, (method, args) => {
@@ -949,7 +1164,7 @@ test("a lost RUSD payment cannot be dispatched again, repriced or moved to a dif
   await dispatch("get_payment", { ...scope, request: { payment_hash } });
   await assert.rejects(dispatch("get_invoice", { ...scope, request: { payment_hash } }), denied(403));
   const request = { channel_id, request_id: "0x" + hash(), partial_signature: "0x" + hash(), next_material: null };
-  const tlc = { payment_hash, inbound: false, payment_amount: "0xf4240" };
+  const tlc = { payment_hash, inbound: false, payment_amount: "0xf4240", tlc_id: "0x0", expiry: "0x1" };
   pending = { type: "SignatureRequired", request_id: request.request_id, content: { v2: { channel_id } },
     transition: "SendCommitmentSigned", settlement: { tlcs: [tlc] } };
   const submit = (edits = {}) => dispatch("submit_payment_signature", { ...scope, request: { ...request, ...edits } });
@@ -973,12 +1188,45 @@ test("a lost RUSD payment cannot be dispatched again, repriced or moved to a dif
   await replace("0xf4239", "0xf4247");
 });
 
-test("only a recorded refund with both closing balances can clear a retained RC2 removal", async t => {
+for (const acknowledged of [false, true]) test("forced close between commitment lanes preserves actor evidence (acknowledged=" + acknowledged + ")", async t => {
+  const request_id = "0x" + hash();
+  const { dispatch, scope, fund, script, replace, restart, path } = await paymentFixture(t, method => {
+    if (method === "new_invoice") return {};
+    if (method === "get_channel_signing_status") return { channel_id: scope.channel_id,
+      status: { type: "SignatureRequired", transition: "CompleteReceivedCommitment", request_id,
+        content: { v2: { channel_id: scope.channel_id } }, settlement: {
+          for_remote: false, local_amount: "0xf4240", remote_amount: "0xf4240", tlcs: [] } } };
+    if (method === "submit_channel_signature") {
+      if (!acknowledged) throw new Denied(503);
+      return { type: "Applied" };
+    }
+    assert.fail(method);
+  });
+  await fund();
+  await dispatch("new_invoice", { ...scope, request: { payment_hash: scope.payment_hash, amount: "0xf4240",
+    udt_type_script: script, hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384",
+    final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  const submit = dispatch("submit_payment_signature", { ...scope, request: { channel_id: scope.channel_id,
+    request_id, partial_signature: "0x" + hash(), next_material: null } });
+  if (acknowledged) await submit;
+  else await assert.rejects(submit, denied(503));
+  restart();
+  const ledger = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(ledger.prepare("SELECT count(*) AS count FROM actions WHERE kind='local_balance'").get().count, Number(acknowledged));
+  } finally { ledger.close(); }
+  await assert.rejects(replace("0xf4240", "0xf4240"), denied(409));
+  await assert.rejects(replace("0x1", "0x1e847f", [], "UNCOOPERATIVE_REMOTE"), denied(409));
+  await replace("0xf4240", "0xf4240", [], "UNCOOPERATIVE_REMOTE");
+});
+
+for (const inbound of [false, true]) test(`only a recorded refund with both closing balances clears RC2 removal (inbound=${inbound})`, async t => {
   let pending;
   const { dispatch, scope, fund, mintNode, provider, script, restart, replace } = await paymentFixture(t, method => {
     if (method === "get_channel_signing_status") return { channel_id: scope.channel_id, status: pending };
     if (method === "submit_channel_signature") return { type: "Applied" };
     if (method === "send_payment") return { payment_hash: scope.payment_hash, status: "Created", fee: "0x7" };
+    if (method === "new_invoice") return {};
     throw new Error("Unexpected method");
   });
   const { payment_hash, channel_id } = scope;
@@ -987,9 +1235,15 @@ test("only a recorded refund with both closing balances can clear a retained RC2
     keysend: false, allow_self_payment: false, dry_run: true, max_fee_amount: "0x1388",
     max_fee_rate: "0x5", tlc_expiry_limit: "0x48190800" };
   await fund();
-  await dispatch("send_payment", { ...scope, request });
-  await dispatch("send_payment", { ...scope, request: { ...request, dry_run: false, max_fee_amount: "0x7", max_fee_rate: "0x1" } });
-  const removed = { id: "0x0", amount: "0xf4247", payment_hash, expiry: "0x1", status: { Outbound: "RemoveAckConfirmed" },
+  if (inbound) {
+    await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+      hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  } else {
+    await dispatch("send_payment", { ...scope, request });
+    await dispatch("send_payment", { ...scope, request: { ...request, dry_run: false, max_fee_amount: "0x7", max_fee_rate: "0x1" } });
+  }
+  const removed = { id: "0x0", amount: inbound ? "0xf4240" : "0xf4247", payment_hash, expiry: "0x1",
+    status: { [inbound ? "Inbound" : "Outbound"]: "RemoveAckConfirmed" },
     forwarding_channel_id: null, forwarding_tlc_id: null };
   const next = (changes = {}) => replace("0x1e8480", "0x0", [{ ...removed, ...changes }]);
   await assert.rejects(next(), denied(409));
@@ -1003,12 +1257,31 @@ test("only a recorded refund with both closing balances can clear a retained RC2
     if (!remote) await assert.rejects(next(), denied(409));
   }
   restart();
-  for (const changes of [{ status: { Outbound: "RemoveWaitAck" } }, { status: { Inbound: "RemoveAckConfirmed" } },
-    { payment_hash: "0x" + hash() }, { amount: "0xf4240" }, { forwarding_tlc_id: "0x1" }]) {
+  for (const changes of [{ status: { Outbound: "RemoveWaitAck" } }, { status: { [inbound ? "Outbound" : "Inbound"]: "RemoveAckConfirmed" } },
+    { payment_hash: "0x" + hash() }, { amount: "0x1" }, { forwarding_tlc_id: "0x1" }]) {
     await assert.rejects(next(changes), denied(409));
   }
   await assert.rejects(replace("0x1e8480", "0x0", [removed, removed]), denied(409));
   await next();
+});
+
+test("only an open tenant invoice can be canceled and the durable cancellation can be read again", async t => {
+  let status = "Received";
+  const { dispatch, scope, fund, script, restart, calls } = await paymentFixture(t, method => {
+    if (method === "cancel_invoice") status = "Cancelled";
+    return { status, invoice: { data: { payment_hash: scope.payment_hash } } };
+  });
+  const { payment_hash } = scope;
+  await fund();
+  await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+    hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  const cancel = () => dispatch("cancel_invoice", { ...scope, request: { payment_hash } });
+  await assert.rejects(cancel(), denied(409));
+  status = "Open";
+  assert.equal(JSON.parse((await cancel()).result).status, "Cancelled");
+  restart();
+  assert.equal(JSON.parse((await cancel()).result).status, "Cancelled");
+  assert.equal(calls.filter(method => method === "cancel_invoice").length, 1);
 });
 
 test("an expired authorization cannot release a preimage after a slow provider check", async t => {
@@ -1061,4 +1334,93 @@ test("only the same held invoice can be looked up and settled after restart, wit
     const saved = JSON.stringify([db.prepare("SELECT * FROM actions").all(), db.prepare("SELECT * FROM transfers").all()]);
     assert.ok(!saved.includes(payment_preimage) && !saved.includes(payment_hash));
   } finally { db.close(); }
+});
+
+for (const stage of ["LocalAnnounced", "RemoveWaitAck", "Committed"])
+test("a forced close preserves the exact interrupted debit (" + stage + ")", async t => {
+  let pending, status;
+  const fixture = await paymentFixture(t, (method, { channel_id }) => {
+    if (method === "send_payment") return { payment_hash, status: "Created", fee: "0x0" };
+    if (method === "get_channel_signing_status") return { channel_id, status: pending };
+    if (method === "get_watchtower_signing_status") return { channel_id, status };
+    if (method === "submit_channel_signature" || method === "submit_watchtower_signature") return { type: "Applied" };
+    assert.fail(method);
+  }, undefined, undefined, { withPolicy: true });
+  const { scope, dispatch, fund, script, provider, mintNode, rows, lock, restart, calls, funding_tx_hash } = fixture;
+  const { channel_id, payment_hash, operation } = scope;
+  const probe = { invoice: "fibt10000001" + "a".repeat(150), payment_hash, amount: "0xf4240",
+    trampoline_hops: [provider], target_pubkey: mintNode, udt_type_script: script, max_parts: "0x1",
+    keysend: false, allow_self_payment: false, dry_run: true, max_fee_amount: "0x1388",
+    max_fee_rate: "0x5", tlc_expiry_limit: "0x48190800" };
+  await fund();
+  await dispatch("send_payment", { ...scope, request: probe });
+  await dispatch("send_payment", { ...scope, request: { ...probe, dry_run: false, max_fee_amount: "0x0", max_fee_rate: "0x0" } });
+  const tlc = { payment_hash, inbound: false, payment_amount: probe.amount, tlc_id: "0x1", expiry: "0x186a0" };
+  pending = { type: "SignatureRequired", request_id: "0x" + hash(), content: { v2: { channel_id } },
+    transition: "CompleteReceivedCommitment", settlement: { tlcs: [tlc] } };
+  if (stage !== "LocalAnnounced") {
+    await dispatch("submit_payment_signature", { ...scope, request: { channel_id, request_id: pending.request_id,
+      partial_signature: "0x" + hash(), next_material: null } });
+  }
+  const frozen = { payment_hash, id: tlc.tlc_id, amount: tlc.payment_amount, expiry: tlc.expiry,
+    forwarding_channel_id: null, forwarding_tlc_id: null, status: { Outbound: stage } };
+  if (stage !== "Committed") {
+    restart();
+    const replace = (change, offered = stage === "RemoveWaitAck" ? "0x0" : probe.amount) =>
+      fixture.replace("0x1e8480", "0x0", [{ ...frozen, ...change }], "UNCOOPERATIVE_REMOTE", offered);
+    await assert.rejects(replace({ payment_hash: "0x" + hash() }), denied(409));
+    await assert.rejects(replace({ status: { Outbound: "RemoteRemoved" } }, "0x0"), denied(409));
+    await assert.rejects(replace({}, "0x1"), denied(409));
+    await replace({});
+    return;
+  }
+  const source = { tx_hash: "0x" + hash(), index: "0x0" };
+  const reserve = { tx_hash: "0x" + hash(), index: "0x1" };
+  const row = { channel_id, state: { state_name: "Closed", state_flags: "UNCOOPERATIVE_REMOTE|WAITING_ONCHAIN_SETTLEMENT" },
+    shutdown_transaction_hash: source.tx_hash, channel_outpoint: funding_tx_hash + "00000000", funding_udt_type_script: script,
+    local_balance: "0x1e8480", remote_balance: "0x0", offered_tlc_balance: probe.amount, received_tlc_balance: "0x0",
+    pending_tlcs: [frozen] };
+  rows.push(row);
+  const placeholder = { code_hash: "0x" + "00".repeat(32), hash_type: "data", args: "0x" };
+  const residual = { capacity: "0x800000000", type: script, lock: { ...lock, args: "0x1122" } };
+  const template = { version: "0x0", header_deps: [], cell_deps: [],
+    inputs: [{ since: "0xa000010000000001", previous_output: source }], witnesses: ["0xaa"],
+    outputs: [residual, { type: script, lock: placeholder, capacity: "0x2d7310600" }],
+    outputs_data: Array(2).fill("0x40420f" + "00".repeat(13)) };
+  const since = "0x4000000000000064";
+  status = { type: "ExternalFundingRequired", request_id: "0x" + hash(), expires_at_ms: "0x" + (Date.now() + 30000).toString(16),
+    required_expiry_since: since, content: { key_purpose: { type: "Tlc", commitment_number: "0x2" }, transaction: template } };
+  const signed = { ...template, inputs: [...template.inputs, { previous_output: reserve, since }],
+    outputs: [residual, { type: script, lock, capacity: "0x4fffff000" }],
+    witnesses: ["0xaa", hexFrom(WitnessArgs.from({ lock: "0x" + "01".repeat(65) }).toBytes())] };
+  const req = { channel_id, request_id: status.request_id, signature: "0x" + hash() + hash() + "01", signed_transaction: signed };
+  const submit = (patch = {}) => dispatch("submit_watchtower_signature", { operation, request: { ...req,
+    signed_transaction: { ...signed, ...patch } } });
+  let owner = lock;
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const { id, method, params } = JSON.parse(init.body);
+    assert.equal(method, "get_live_cell");
+    assert.deepEqual(params.slice(1), [true, true]);
+    const output = params[0].tx_hash === source.tx_hash ? residual : { capacity: "0x500000000", type: null, lock: owner };
+    return Response.json({ id, jsonrpc: "2.0", result: { status: "live", cell: { output, data: { content: "0x" } } } });
+  });
+  restart();
+  for (const edit of [{ id: "0x2" }, { amount: "0x1" }, { expiry: "0x2" }, { status: { Inbound: "Committed" } },
+    { payment_hash: "0x" + hash() }, { forwarding_channel_id: channel_id }]) {
+    row.pending_tlcs = [{ ...frozen, ...edit }];
+    await assert.rejects(submit(), denied(409));
+  }
+  row.pending_tlcs = [frozen];
+  owner = placeholder;
+  await assert.rejects(submit(), denied(403));
+  owner = lock;
+  for (const edit of [
+    { inputs: [signed.inputs[0], { ...signed.inputs[1], since: "0x0" }] },
+    { witnesses: ["0xaa", "0x00"] }, { cell_deps: [{}] },
+    { outputs: [residual, { ...signed.outputs[1], capacity: "0x1" }] },
+    { outputs: [residual, { ...signed.outputs[1], lock: placeholder }] },
+  ]) await assert.rejects(submit(edit), denied(403));
+  assert.ok(!calls.includes("submit_watchtower_signature"));
+  await submit();
+  assert.equal(calls.filter(m => m === "submit_watchtower_signature").length, 1);
 });
