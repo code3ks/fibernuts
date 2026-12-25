@@ -2,8 +2,8 @@ import { check, type Approval, type HostedProfile, randomId, sha256, SignerError
 import type { Vault } from "./vault";
 import type { Binding, PaymentView } from "./channel";
 
-type Method = "register" | "head" | "list_channels" | "get_opening_status" | "confirm_unfunded_opening" | "get_channel_signing_status"
-  | "send_payment" | "get_payment" | "get_payment_status" | "new_invoice" | "get_invoice" | "settle_invoice" | "submit_payment_signature"
+type Method = "register" | "head" | "list_channels" | "get_opening_status" | "confirm_unfunded_opening" | "retire_unbound_opening" | "get_channel_signing_status"
+  | "send_payment" | "get_payment" | "get_payment_status" | "new_invoice" | "get_invoice" | "cancel_invoice" | "settle_invoice" | "submit_payment_signature"
   | "get_watchtower_signing_status" | "submit_watchtower_signature" | "reserve_opening"
   | "open_channel_with_external_funding" | "renew_opening" | "create_watch_channel" | "submit_channel_signature"
   | "submit_signed_funding_tx" | "channel_online" | "shutdown_channel";
@@ -53,6 +53,7 @@ export async function readJson(response: Response): Promise<unknown> {
 
 export class Transport {
   private snapshots = false;
+  private receipts = false;
 
   constructor(
     private readonly vault: Vault, private readonly profile: HostedProfile, private readonly approval: Approval,
@@ -65,10 +66,32 @@ export class Transport {
     if (!this.snapshots) return null;
     const raw = await this.send("get_payment_status", { operation, channel_id,
       ...(payment && { payment: payment.id, payment_hash: payment.hash }) }, signal);
-    const data = JSON.parse(raw);
-    const { all, pending, signing, tower, online, result } = data ?? {};
+    return this.parseStatus(JSON.parse(raw), channel_id, payment);
+  }
+
+  async submitPaymentSignature(params: { operation: string; channel_id: string; payment: string; payment_hash: string; request: unknown },
+    payment: PaymentView, signal: AbortSignal, until: number) {
+    check(params.payment === payment.id && params.payment_hash === payment.hash, "SignerConflict");
+    const combined = this.receipts;
+    const raw = await this.send("submit_payment_signature", combined ? { ...params, include_status: true } : params, signal, until);
+    const reply = JSON.parse(raw);
+    const receipt = combined ? reply?.receipt : reply;
+    check(receipt && Object.keys(receipt).length === 1 &&
+      (receipt.type === "Applied" || receipt.type === "AlreadyApplied"), "UnknownData");
+    if (!combined) return null;
+    check(Object.keys(reply).length === 2 && reply.status, "UnknownData");
+    return this.parseStatus(reply.status, params.channel_id, payment);
+  }
+
+  private parseStatus(data: unknown, channel_id: string, payment?: PaymentView) {
+    check(data && typeof data === "object", "UnknownData");
+    const { all, pending, signing, tower, online, result } = data as {
+      all?: { channels?: { channel_id: string; state?: { state_name: string } }[] };
+      pending?: { channels?: unknown[] }; signing?: { channel_id: string }; tower?: { channel_id: string };
+      online?: boolean; result?: { invoice?: { data?: { payment_hash: string } }; payment_hash?: string };
+    };
     check(Array.isArray(all?.channels) && Array.isArray(pending?.channels), "UnknownData");
-    const matching = all.channels.filter((row: { channel_id: string }) => row?.channel_id === channel_id);
+    const matching = all.channels.filter(row => row?.channel_id === channel_id);
     check(matching.length === 1 &&
       signing?.channel_id === channel_id && tower?.channel_id === channel_id && typeof online === "boolean" &&
       Object.keys(data).length === (payment ? 6 : 5) && (payment
@@ -104,7 +127,7 @@ export class Transport {
         raw = await this.send("get_opening_status", { operation, channel_id, signing }, signal);
         break;
       } catch (error) {
-        if (attempt >= 2 || !(error instanceof SignerError) || error.reason !== "Unavailable" || !online()) throw error;
+        if (attempt >= 2 || !(error instanceof SignerError) || !["Unavailable", "SlowDown"].includes(error.reason) || !online()) throw error;
         if (attempt) await new Promise(resolve => setTimeout(resolve, 750));
         if (!online()) throw error;
       }
@@ -149,7 +172,10 @@ export class Transport {
     const id = randomId();
     const signedPayment = ["send_payment", "new_invoice", "settle_invoice", "submit_payment_signature"].includes(method);
     // Enforce the lease on the gateway too, including after a delayed delivery.
-    const expires = Math.min(now + 30_000, protectedUntil ?? (signedPayment ? 0 : now + 30_000));
+    if (signedPayment || method === "submit_signed_funding_tx" || method === "submit_watchtower_signature") {
+      check(Number.isSafeInteger(protectedUntil), "ProtectionUnavailable");
+    }
+    const expires = Math.min(now + 30_000, protectedUntil ?? now + 30_000);
     check(Number.isSafeInteger(expires) && expires > now, "ProtectionUnavailable");
     const scope = {
       profile: approval.profile, context: approval.context, tenant: approval.tenant,
@@ -165,29 +191,29 @@ export class Transport {
       { name: "ECDSA", hash: "SHA-256" }, vault.device.signer, utf8.encode(signingInput),
     );
     const envelope = signingInput + "." + base64url(new Uint8Array(signature));
-    if (signedPayment) {
-      await vault.step({ type: "record_request", payment: (params as { payment: string }).payment, envelope },
-        { pending: id, checkedAt: null });
-    } else if (method !== "head") {
-      await vault.moveCursor({ pending: id, checkedAt: null });
-    }
     const headers: Record<string, string> = { "Content-Type": "application/jose" };
     if (token) headers.Authorization = "Bearer " + token;
+    let handedOff = false;
     try {
-      const timeout = method === "open_channel_with_external_funding" ? 27_000 : 12_000;
+      const timeout = method === "open_channel_with_external_funding" ? 27_000 :
+        protectedUntil !== undefined ? 24_000 : 12_000;
       const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
       // A suspended tab can resume with a completed fetch and a paused timer.
-      // Enforce the signed wall-clock window at both ends of the durable write.
+      // Validate before reserving a cursor, handing off, and accepting a reply.
       const fresh = () => {
         const time = Date.now();
         if (protectedUntil !== undefined) check(time < protectedUntil, "ProtectionUnavailable");
         check(!request.aborted && time >= payload.issued && time < payload.expires, "Unavailable");
       };
       fresh();
-      // The signer and pending cursor writes may outlive a protection lease.
-      if (signedPayment || method === "submit_signed_funding_tx" || method === "submit_watchtower_signature") {
-        check(Number.isSafeInteger(protectedUntil), "ProtectionUnavailable");
+      if (signedPayment) {
+        await vault.step({ type: "record_request", payment: (params as { payment: string }).payment, envelope },
+          { pending: id, checkedAt: null });
+      } else if (method !== "head") {
+        await vault.moveCursor({ pending: id, checkedAt: null });
       }
+      fresh();
+      handedOff = true;
       const response = await fetch(profile.origin + "/v1/tenant", {
         method: "POST", headers, body: envelope,
         cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
@@ -215,11 +241,15 @@ export class Transport {
         check(JSON.stringify(decoded) === result, "UnknownData");
       }
       fresh();
+      // Expiry during the commit cannot invalidate an already accepted reply.
       if (method !== "head") await vault.moveCursor({ head: id, pending: null });
-      fresh();
       this.snapshots = response.headers.get("FiberNuts-Payment-Status") === "1";
+      this.receipts = this.snapshots && response.headers.get("FiberNuts-Payment-Receipt") === "1";
       return result;
     } catch (error) {
+      if (!handedOff && vault.cursor.head === head && vault.cursor.pending === id) {
+        await vault.moveCursor({ head, pending: null });
+      }
       if (signal.aborted) throw new SignerError("SignedOut");
       if (error instanceof SignerError && (error.reason !== "Unavailable" || error.service)) throw error;
       throw new SignerError("Unavailable", "lsp");

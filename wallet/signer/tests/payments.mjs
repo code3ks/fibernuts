@@ -2,6 +2,7 @@ import { createBlindSignature, getPubKeyFromPrivKey, pointFromHex } from "@cashu
 import { ccc } from "@ckb-ccc/ccc";
 import { expect } from "@playwright/test";
 import { syntheticChannel } from "./synthetic.mjs";
+import { watchAction } from "./action.mjs";
 
 // Synthetic peer and mint. No unmocked issuer RPC or public funding.
 export function simulatedPayments(wallet, refund, benchmark) {
@@ -21,7 +22,9 @@ export function simulatedPayments(wallet, refund, benchmark) {
     status: refund && step === 8 ? "Failed" : !refund && step >= 4 ? "Success" : counts.sent ? "Inflight" : "Created",
     created_at: "0x1", last_updated_at: "0x1", custom_records: null,
     failed_error: refund && step === 8 ? "InvoiceExpired" : null,
-    fee: refund && step < 8 ? "0x1388" : "0x0",
+    // RC2 removes the unsuccessful attempt from the active fee before
+    // requesting the removal signatures, while still reporting Inflight.
+    fee: refund && step < 4 ? "0x1388" : "0x0",
   });
   const peer = {
     mintNode,
@@ -64,7 +67,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
           counts.signed++;
           row.latest_commitment_transaction_hash = v.latest;
           if (receiving) row.pending_tlcs = [data.tlc];
-          if (++step === 4 && receiving) protect(false);
+          if (++step === 4 && receiving && !benchmark) protect(false);
           if (refund && step >= 4) {
             const state = step === 8 ? "RemoveAckConfirmed" : step >= 6 ? "RemoveWaitAck" : "RemoteRemoved";
             row.pending_tlcs = [{ ...data.tlc, status: { Outbound: state } }];
@@ -77,7 +80,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
         }
       }
     },
-    async run({ page, press, layouts, install, submitted, restart, coverage, close, saveOther }) {
+    async run({ page, press, layouts, install, submitted, restart, coverage, close, saveOther, disconnect }) {
       protect = coverage;
       await vectors();
       peer.started = true;
@@ -122,10 +125,14 @@ export function simulatedPayments(wallet, refund, benchmark) {
         }
         if (path.startsWith("/v1/melt/quote/")) return route.fulfill({ json: {
           ...quote, quote: "synthetic-out", fee_reserve: 1, state: !counts.melts ? "UNPAID" : held ? "PENDING" : "PAID",
+          ...(benchmark && !held && change ? { change: sign(change) } : {}),
         } });
         if (path === "/v1/melt/fiber") {
           counts.melts++;
           change = req.postDataJSON().outputs;
+          if (benchmark) return route.fulfill({ json: {
+            ...quote, quote: "synthetic-out", fee_reserve: 1, state: "PENDING",
+          } });
           return route.abort("connectionfailed");
         }
         if (path === "/v1/restore") {
@@ -165,6 +172,8 @@ export function simulatedPayments(wallet, refund, benchmark) {
           reserved: state.operations[0]?.reservedProofs?.length ?? 0, outputs: state.operations[0]?.outputData?.length ?? 0 };
       });
       await press(page, "Add cash from channel");
+      // The refund run also covers a gateway supporting snapshots but only plain signature receipts.
+      if (refund) await page.evaluate(() => { window.legacyGateway = { signatures: 0 }; });
       const budget = page.getByLabel("Amount to spend");
       const review = page.getByRole("button", { name: "Review transfer" });
       await budget.fill("0.01004999");
@@ -182,9 +191,13 @@ export function simulatedPayments(wallet, refund, benchmark) {
           // Let the 30-second lease expire with both clocks in sync.
           await page.waitForRequest("**/v1/protection", { timeout: 45_000 });
           await check("Refreshing channel status");
+          await expect(page.getByRole("button", { name: "Home" })).toBeEnabled();
           await expect(budget).toBeFocused();
           await budget.fill("0.011");
           await expect(review).toBeDisabled();
+          await expect(review).toHaveCSS("opacity", "1");
+          await expect(review).not.toHaveAttribute("aria-busy", "true");
+          await expect(page.getByRole("button", { name: "Close channel", exact: true })).toBeDisabled();
         } finally {
           resume.resolve();
         }
@@ -218,16 +231,19 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await press(page, "Use full balance");
       }
       if (!benchmark) pauseQuote = Promise.withResolvers();
+      const reviewFrames = pauseQuote && await watchAction(page, "Review transfer", "Confirm add cash");
       await press(page, "Review transfer");
       if (pauseQuote) {
         await expect(review).toHaveAttribute("aria-busy", "true");
         await expect(review).toBeDisabled();
         await expect(page.getByRole("button", { name: "Home" })).toBeDisabled();
+        await page.keyboard.press("Enter");
         expect(counts.sent).toBe(0);
         pauseQuote.resolve();
         pauseQuote = undefined;
       }
       await check("Confirm add cash");
+      await reviewFrames?.();
       if (close) await expect(page.getByText(/Invoice refreshed/)).toBeVisible();
       // Exercise a full refund including the fee, and a lower successful route fee.
       await expect(row("Fiber routing fee")).toHaveText(refund ? "0.00005 RUSD" : "0.00 RUSD");
@@ -238,16 +254,25 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await check(label);
       }
       await layouts(page, "hosted add review");
-      if (benchmark) {
+      const measure = async (action, complete) => {
         delayed = false;
         await page.setViewportSize({ width: benchmark.width, height: 844 });
         const cpu = peer.mobile ? 4 : 1;
         const session = await page.context().newCDPSession(page);
         await session.send("Emulation.setCPUThrottlingRate", { rate: cpu });
-        await page.evaluate(delay => {
+        const network = { lsp: 0, monitor: 0, mint: 0 };
+        const count = request => {
+          if (request.method() === "OPTIONS") return;
+          const target = new URL(request.url());
+          if (target.pathname === "/v1/tenant") network.lsp++;
+          if (target.hostname === "protection.invalid") network.monitor++;
+          if (target.hostname === "mint.fibernuts.xyz") network.mint++;
+        };
+        page.on("request", count);
+        await page.evaluate(({ delay, complete }) => {
           const send = window.fetch.bind(window);
           const requests = { lsp: 0, chain: 0, monitor: 0, mint: 0 };
-          let writes = 0;
+          let writes = 0, receipts = false, start, dispatch, mint, end;
           const put = IDBObjectStore.prototype.put;
           IDBObjectStore.prototype.put = function (...args) {
             if (this.name === "profiles") writes++;
@@ -259,24 +284,77 @@ export function simulatedPayments(wallet, refund, benchmark) {
               ? "monitor" : target.hostname === "mint.fibernuts.xyz" ? "mint" : target.pathname === "/v1/tenant" ? "lsp" : null;
             if (kind) {
               requests[kind]++;
+              const method = kind === "lsp" && !dispatch &&
+                JSON.parse(atob(init.body.split(".")[1].replaceAll("-", "+").replaceAll("_", "/"))).method;
+              if (method === "send_payment" || target.pathname === "/v1/melt/fiber") dispatch = performance.now();
+              if (kind === "mint" && target.pathname !== "/v1/melt/fiber") mint ??= performance.now();
               if (delay) await new Promise(resolve => setTimeout(resolve, delay));
             }
-            return send(url, init);
+            const response = await send(url, init);
+            if (kind === "lsp" && response.headers.get("FiberNuts-Payment-Receipt") === "1") receipts = true;
+            return response;
           };
-          const start = performance.now();
-          window.measurePayment = () => ({ requests, writes, elapsedMs: Math.round(performance.now() - start) });
-        }, benchmark.delay);
-        await press(page, "Confirm add cash");
-        await page.getByText("Cash added", { exact: true }).first().waitFor({ timeout: 90_000 });
+          // Mark completion in the page. Playwright's polling interval otherwise
+          // adds up to half a second of jitter after the wallet saves the result.
+          document.addEventListener("click", () => { start = performance.now(); }, { capture: true, once: true });
+          const observer = new MutationObserver(() => {
+            if (document.querySelector(".channel-payment .notice--settled strong")?.textContent !== complete) return;
+            end = performance.now();
+            observer.disconnect();
+          });
+          observer.observe(document.querySelector(".channel-payment"), { childList: true, subtree: true, characterData: true });
+          window.measurePayment = () => {
+            window.fetch = send;
+            IDBObjectStore.prototype.put = put;
+            if (!(start <= dispatch && dispatch <= mint && mint <= end)) throw new Error("Missing payment timing");
+            return { requests, receipts, writes, elapsedMs: Math.round(end - start), stagesMs: {
+              preparation: Math.round(dispatch - start), channel: Math.round(mint - dispatch), mint: Math.round(end - mint),
+            } };
+          };
+        }, { delay: benchmark.delay, complete });
+        await press(page, action);
+        await page.getByText(complete, { exact: true }).first().waitFor({ timeout: 90_000 });
+        await expect(page.getByRole("button", { name: "Refresh mint route" })).toBeEnabled();
         const result = await page.evaluate(() => window.measurePayment());
+        page.off("request", count);
+        await session.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+        await session.detach();
+        return { ...benchmark, cpu, ...result, network };
+      };
+      const prepareCashOut = async () => {
+        // One extra synthetic cent covers a one-cent route reserve.
+        await page.evaluate(() => {
+          const key = "fibernuts:wallet:v2:https://mint.fibernuts.xyz";
+          const state = JSON.parse(localStorage.getItem(key));
+          state.proofs.push({ ...state.proofs[0], secret: "synthetic-fee-reserve" });
+          localStorage.setItem(key, JSON.stringify(state));
+        });
+        await reload();
+        await press(page, "Check status");
+        await press(page, "Cash out to channel");
+        await page.getByLabel("Transfer amount").fill("0.01");
+        await press(page, "Review transfer");
+        await check("Confirm cash out");
+      };
+      if (benchmark) {
+        const add = await measure("Confirm add cash", "Cash added");
+        // Without a bundled status the wallet needs one more read per signature.
+        expect(add.requests.lsp).toBeLessThanOrEqual(add.receipts ? 19 : 27);
         expect(await read()).toMatchObject({ balance: 1, states: ["settled"] });
         expect(counts).toMatchObject({ sent: 1, signed: 8, issued: 1 });
-        console.log("Synthetic browser, confirm to stored proofs", { ...benchmark, cpu, ...result });
+        await prepareCashOut();
+        const cashOut = await measure("Confirm cash out", "Cash out complete");
+        expect(cashOut.requests.lsp).toBeLessThanOrEqual(cashOut.receipts ? 20 : 28);
+        expect(await read()).toMatchObject({ balance: 1, reserved: 0, states: ["paid", "settled"] });
+        expect(counts).toMatchObject({ sent: 1, signed: 16, issued: 1, melts: 1, released: 1 });
+        console.log("Synthetic browser, confirm to stored proofs", JSON.stringify({ add, cashOut }));
         return;
       }
       await page.evaluate(() => { window.losePayment = "send_payment"; });
+      const confirmFrames = await watchAction(page, "Confirm add cash", "Check transfer");
       await press(page, "Confirm add cash");
       await check("Check transfer");
+      await confirmFrames();
       const transfer = page.getByRole("region", { name: "Channel payments" });
       const progress = transfer.locator(".notice--processing");
       const checkTransfer = transfer.getByRole("button", { name: "Check transfer" });
@@ -284,7 +362,13 @@ export function simulatedPayments(wallet, refund, benchmark) {
       await expect(transfer.getByRole("button", { name: "Confirm add cash" })).toHaveCount(0);
       expect(counts.sent).toBe(1);
       expect(await read()).toMatchObject({ balance: 0, outputs: 1 });
-      await reload(true);
+      if (disconnect) {
+        await disconnect();
+        await expect(transfer).toBeVisible();
+        await expect(checkTransfer).toBeVisible();
+      } else {
+        await reload(true);
+      }
       await expect(page.getByText(/Checking automatically/)).toBeVisible();
       await page.evaluate(() => { window.skipBeforeLoss = 2; window.losePayment = "submit_payment_signature"; });
       delayed = false;
@@ -310,6 +394,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await expect(row("Channel debit")).toHaveText("0.00 RUSD");
         expect(await read()).toMatchObject({ balance: 0, states: ["failed"] });
         expect(counts).toMatchObject({ sent: 1, signed: 8, issued: 0 });
+        expect(await page.evaluate(() => window.legacyGateway.signatures)).toBe(8);
         await reload();
         await press(page, "Check status");
         await check("Channel ready");
@@ -345,25 +430,16 @@ export function simulatedPayments(wallet, refund, benchmark) {
         await press(page, "Cancel review");
         await check("Cash out to channel");
       }
-      // One extra synthetic cent covers a one-cent route reserve. The mint
-      // withholds its change in both the lost response and the status reply.
-      await page.evaluate(() => {
-        const key = "fibernuts:wallet:v2:https://mint.fibernuts.xyz";
-        const state = JSON.parse(localStorage.getItem(key));
-        state.proofs.push({ ...state.proofs[0], secret: "synthetic-fee-reserve" });
-        localStorage.setItem(key, JSON.stringify(state));
-      });
-      await reload();
-      await press(page, "Check status");
-      await press(page, "Cash out to channel");
-      await page.getByLabel("Transfer amount").fill("0.01");
-      await press(page, "Review transfer");
-      await check("Confirm cash out");
+      // The mint withholds change in both the lost response and the status reply.
+      await prepareCashOut();
       await check("Fiber fee reserve");
       await check("Maximum ecash debit");
+      await expect(row("Possible change")).toHaveText("0.00–0.01 RUSD");
       await layouts(page, "hosted cash out review");
+      const cashOutFrames = await watchAction(page, "Confirm cash out", "Check transfer");
       await press(page, "Confirm cash out");
       await expect(page.getByText(/Independent protection is unavailable/).first()).toBeVisible({ timeout: 20_000 });
+      await cashOutFrames();
       await check("Held · checking protection");
       await expect(page.getByText(/Independent protection is unavailable/)).toHaveCount(1);
       expect(heldReads).toBe(1);
@@ -397,7 +473,7 @@ export function simulatedPayments(wallet, refund, benchmark) {
       }
       if (close) {
         await close();
-        await press(page, "Check status");
+        await press(page, "Check channel status");
         await check("Channel closed");
         await expect(page.getByRole("button", { name: "Start another setup" })).toHaveCount(0);
         await layouts(page, "closed with missing change");
@@ -415,16 +491,51 @@ export function simulatedPayments(wallet, refund, benchmark) {
         const beforeRetry = unavailableRestores;
         pauseRestore = Promise.withResolvers();
         const indicator = await progress.elementHandle();
+        await checkTransfer.focus();
+        const steady = await checkTransfer.evaluateHandle(button => {
+          const notice = document.querySelector(".channel-payment .notice--processing");
+          const controls = [button, ...document.querySelectorAll("nav button, .channel-actions button")].filter(b => b.checkVisibility());
+          const errors = new Set();
+          let frame, wasChecking = false, checks = 0;
+          function sample() {
+            if (!notice.isConnected || document.querySelectorAll("main .notice--processing").length !== 1) errors.add("progress");
+            if (controls.some(b => !b.isConnected || getComputedStyle(b).opacity !== "1")) errors.add("flashing");
+            if (button.ariaBusy === "true" || button.querySelector(".button__spinner")) errors.add("spinner");
+            if (document.activeElement !== button) errors.add("focus");
+            const checking = button.disabled || button.ariaDisabled === "true";
+            if (checking && !wasChecking) checks++;
+            wasChecking = checking;
+            frame = requestAnimationFrame(sample);
+          }
+          sample();
+          return () => {
+            cancelAnimationFrame(frame);
+            return { checks, errors: [...errors] };
+          };
+        });
         await expect.poll(() => unavailableRestores, { timeout: 20_000 }).toBeGreaterThan(beforeRetry);
         await expect(checkTransfer).toBeDisabled();
         await expect(checkTransfer).not.toHaveAttribute("aria-busy", "true");
+        await page.keyboard.press("Enter");
+        await expect(checkTransfer).toHaveCSS("outline-style", "solid");
         await expect(progress).toBeVisible();
         pauseRestore.resolve();
         await expect(checkTransfer).toBeEnabled();
+        pauseRestore = Promise.withResolvers();
+        await expect.poll(() => unavailableRestores, { timeout: 30_000 }).toBeGreaterThan(beforeRetry + 1);
+        await expect(checkTransfer).toBeDisabled();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        pauseRestore.resolve();
+        await expect(checkTransfer).toBeEnabled();
+        const observed = await steady.evaluate(finish => finish());
+        expect(observed.errors).toEqual([]);
+        expect(observed.checks).toBeGreaterThanOrEqual(2);
+        await steady.dispose();
         expect(await indicator.evaluate(node => node.isConnected)).toBe(true);
         pauseRestore = Promise.withResolvers();
         await press(page, "Check transfer");
         await expect(checkTransfer).toHaveAttribute("aria-busy", "true");
+        await expect(checkTransfer).toBeFocused();
         await expect(progress).toBeVisible();
         pauseRestore.resolve();
         await expect(checkTransfer).toBeEnabled();

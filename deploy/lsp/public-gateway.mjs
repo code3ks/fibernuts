@@ -15,14 +15,14 @@ const limits = { "/v1/challenge": 256, "/v1/sign-in": 16_384, "/v1/tenant": 262_
 // only forwards exact paths. The internal listener has no published port.
 export function webService({ site, origin, routes, info }) {
   const window = new Map();
-  let reset = 0, active = 0, total = 0;
+  let reset = 0, active = 0, total = 0, checks = 0;
   const server = createServer({ maxHeaderSize: 24_576, requestTimeout: 12_000, headersTimeout: 5000,
-    keepAliveTimeout: 2000 }, async (req, res) => {
+    keepAliveTimeout: 125_000 }, async (req, res) => {
     const reply = (status, value) => {
       res.writeHead(status, {
         "Cache-Control": "no-store", "Content-Type": "application/json", "X-Content-Type-Options": "nosniff",
         "Access-Control-Allow-Origin": site, "Access-Control-Allow-Methods": "POST",
-        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type", "Access-Control-Max-Age": "600",
         ...(req.url === "/v1/tenant" && status === 200 && {
           "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
         }),
@@ -67,8 +67,15 @@ export function webService({ site, origin, routes, info }) {
         (!Object.hasOwn(routes, path) || req.headers.origin !== site)))) return reply(404, {});
     if (!status && req.method === "OPTIONS") return reply(204);
     const signup = path === "/v1/challenge" || path === "/v1/sign-in";
-    if (!allow(signup ? "signup" : "session", signup ? 30 : 480)) return reply(429, {});
-    active++;
+    const health = status && path === "/healthz" && req.socket.remoteAddress === "127.0.0.1" &&
+      !req.headers["x-real-ip"] && !req.headers.origin;
+    if (internal || health) {
+      if (checks >= (health ? 17 : 16)) return reply(503, {});
+      checks++;
+    } else {
+      if (!allow(signup ? "signup" : "session", signup ? 30 : 480)) return reply(429, {});
+      active++;
+    }
     try {
       if (status) {
         const identity = await info();
@@ -92,7 +99,10 @@ export function webService({ site, origin, routes, info }) {
       reply(200, result);
     } catch (error) {
       reply(error instanceof Denied ? error.status : 503, {});
-    } finally { active--; }
+    } finally {
+      if (internal || health) checks--;
+      else active--;
+    }
   });
   server.maxConnections = 48;
   return server;
@@ -100,7 +110,7 @@ export function webService({ site, origin, routes, info }) {
 
 export function publicGateway({ dir, site, identity, rpc, limit, coverage, accept, waitForSigning }) {
   requireThat(typeof coverage === "function" && typeof accept === "function");
-  const service = selfService({ dir, site, rpc, limit, coverage, accept, waitForSigning });
+  const service = selfService({ dir, site, rpc, limit, coverage, accept, waitForSigning, identity });
   const server = webService({
     site, origin: provider.origin,
     routes: {
@@ -142,22 +152,21 @@ if (import.meta.main) {
     dir, site: "https://fibernuts.xyz", identity, limit: Number(process.env.ACCOUNT_LIMIT), waitForSigning,
     async accept(body, signal) {
       const response = await fetch("http://127.0.0.1:8096/accept", {
-        method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),
+        method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(23_000)]),
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
-      requireThat(response.ok, 503);
-      if (response.status === 200) return (await response.json()).channel_id;
+      requireThat(response.status === 200, 503);
+      return (await response.json()).channel_id;
     },
     async coverage(channel_id, operation, funding_tx_hash) {
       const response = await fetch("http://127.0.0.1:8095/internal/coverage", {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(9000),
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(16_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ channel_id, operation, funding_tx_hash }),
       });
       requireThat(response.ok && (await response.json()).until > Date.now(), 503);
     },
     async rpc(method, params, token, guard) {
-      await identity();
       const operator = token ? null : readFileSync(method === "lsp_list_tenants"
         ? "/probe/token" : "/service/token", "utf8").trim();
       guard?.();

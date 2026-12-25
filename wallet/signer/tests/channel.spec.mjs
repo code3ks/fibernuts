@@ -197,7 +197,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
             transaction: { ...signed, hash }, tx_status: { status: "committed", block_number: "0xd", block_hash: block },
           } : window.inPool ? { transaction: { ...signed, hash }, tx_status: { status: "pending" } } : null;
           else if (method === "get_transactions") result = { objects: window.payout
-            ? [{ io_type: "input", tx_hash: window.payout.hash }] : [] };
+            ? [{ cells: [["input", "0x0"]], tx_hash: window.payout.hash }] : [] };
           else if (method === "get_live_cell" && window.spent) result = { status: "dead", cell: null };
           else if (method === "get_live_cell") {
             const cell = hash && params[0].tx_hash === hash
@@ -209,6 +209,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           return { id, jsonrpc: "2.0", result };
         }
         if (url === "https://chain.invalid") {
+          if (window.pauseChain) await window.pauseChain.promise;
           if (window.chainUnavailable) throw new Error("Synthetic chain outage");
           const body = JSON.parse(init.body);
           return Response.json(Array.isArray(body) ? body.map(chainResult) : chainResult(body));
@@ -224,7 +225,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           window.stopBeforeSignature = false;
           throw new Error("Synthetic disconnect before dispatch");
         }
-        const response = await send(url, init);
+        if (window.legacyGateway && method === "submit_payment_signature") {
+          if ("include_status" in params) throw new Error("Unsupported signature option");
+          window.legacyGateway.signatures++;
+        }
+        let response = await send(url, init);
+        if (window.legacyGateway) {
+          const headers = new Headers(response.headers);
+          headers.delete("FiberNuts-Payment-Receipt");
+          response = new Response(response.body, { headers, status: response.status });
+        }
         if (method === "open_channel_with_external_funding" && response.ok && window.proposalTimeout) {
           window.proposalTimeout = false;
           return Response.json({}, { status: 504 });
@@ -263,7 +273,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
 for (const method of ["popup", "redirect"]) {
   const outcome = method === "popup" ? "recovers RUSD payments after lost replies" : "reaches readiness after a lost submission";
   test("hosted setup with JoyID " + method + " " + outcome, async ({ baseURL }) => {
-    test.setTimeout(90_000);
+    test.setTimeout(method === "popup" ? 150_000 : 90_000);
     await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, method);
   });
 }
@@ -290,8 +300,13 @@ test("a closed channel keeps its original cash-out change recoverable after relo
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { closeWhileRecovering: true });
 });
 
-test("RC2 refunds an interrupted add before the next channel payment", async ({ baseURL }) => {
-  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { refund: true });
+test("keyboard funding approval and channel close keep a single action through slow responses", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "close");
+});
+
+test("RC2 refunds an interrupted add after a wallet disconnect before the next payment", async ({ baseURL }) => {
+  test.setTimeout(100_000);
+  await exerciseSetup(baseURL, await simulatedExtension("rei"), withChannel, "extension", { refund: true });
 });
 
 test("Review recovers aborts before approval and with a locally held signature", async ({ baseURL }) => {
@@ -460,7 +475,7 @@ test("one opening and one funding survive lost replies, provider restart and bro
     });
     expect(offline.stage).toBe("ChannelPending");
     goOnline();
-    const [ready, repeat, interruptedReady, recovered, closing] = await page.evaluate(async () => {
+    const [ready, repeat, interruptedReady, stale, waited, closing] = await page.evaluate(async () => {
       const c = client.channel;
       const ready = await c.reconcile(point(), monitor);
       const repeat = await c.reconcile(point(), monitor);
@@ -468,18 +483,19 @@ test("one opening and one funding survive lost replies, provider restart and bro
       window.unreachable = true;
       const stopped = await c.reconcile(point(), monitor);
       window.unreachable = false;
-      // Resolving the outage invalidates the review. Keep the newly verified
-      // checkpoint so the next explicit approval can act on it.
-      const stale = await fault(() => c.close(point(), { force: false, review }, monitor));
-      if (stale !== "SignerConflict") throw new Error("Stale close approval was accepted");
-      return [ready, repeat, stopped, point(),
-        await c.close(point(), { force: false, review }, monitor)];
+      // Reject a stale caller. A fresh call can clear the outage during the
+      // close itself when the binding, payouts and fee still match.
+      const stale = await fault(() => c.close(ready, { force: false, review }, monitor));
+      // This peer stays silent. Waiting must end with an explicit pending result.
+      const waited = await fault(() => c.close(point(), { force: false, review }, monitor));
+      return [ready, repeat, stopped, stale, waited, point()];
     });
     expect(repeat).toEqual(ready);
     expect(ready.stage).toBe("ChannelReady");
     expect(interruptedReady).toMatchObject({ stage: "ChannelReady", binding: ready.binding,
       problem: { status: "Recoverable", reason: "UnknownOutcome" } });
-    expect(recovered).toEqual({ ...ready, revision: ready.revision + 2 });
+    expect(stale).toBe("SignerConflict");
+    expect(waited).toBe("RecoveryRequired");
     expect(closing.stage).toBe("Closing");
     expect(counts().closingPolls).toBeGreaterThan(1);
     expect(counts()).toMatchObject({ opens: 1, submissions: 1, closes: 1 });

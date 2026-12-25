@@ -1,11 +1,11 @@
 // Private payment mode. The tenant can act only on the funded opening and
 // the exact RUSD invoice it registered. Never store payloads or secrets here.
 import { isDeepStrictEqual as equal } from "node:util";
-import { asset, channel, digest, fields, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
+import { asset, channel, digest, fields, MissingPayment, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
 import { channelOnline, checkSignature } from "./tenant-channels.mjs";
 
 export const paymentMethods = new Set([
-  "new_invoice", "get_invoice", "settle_invoice", "send_payment", "get_payment", "get_payment_status", "submit_payment_signature",
+  "new_invoice", "get_invoice", "cancel_invoice", "settle_invoice", "send_payment", "get_payment", "get_payment_status", "submit_payment_signature",
 ]);
 
 const script = { code_hash: asset.codeHash, hash_type: "type", args: asset.args };
@@ -38,16 +38,16 @@ function checkSend(req, hash, mintNode, provider) {
   return fingerprint(terms);
 }
 
-async function paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait) {
+async function paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait, lookup) {
   const read = async () => {
     const signing = await rpc("get_channel_signing_status", { channel_id });
     requireThat(signing?.channel_id === channel_id &&
       ["SignatureRequired", "NoSignatureRequired"].includes(signing.status?.type), 502);
-    const result = transfer ? await rpc(transfer.inbound ? "get_invoice" : "get_payment", { payment_hash }) : undefined;
+    const result = transfer ? await lookup() : undefined;
     if (transfer) requireThat(transfer.inbound
       ? result?.invoice?.data?.payment_hash === payment_hash &&
         ["Open", "Received", "Paid", "Cancelled", "Expired"].includes(result.status)
-      : result?.payment_hash === payment_hash && ["Created", "Inflight", "Success", "Failed"].includes(result.status), 502);
+      : result?.payment_hash === payment_hash && ["Created", "Inflight", "Success", "Failed", "Unsent", "SessionAbsent"].includes(result.status), 502);
     const all = await rpc("list_channels", { include_closed: true });
     requireThat(Array.isArray(all?.channels), 502);
     const rows = all.channels.filter(row => row?.channel_id === channel_id);
@@ -76,15 +76,23 @@ export function paymentLedger(db, approval, mintNode) {
   db.exec(`CREATE TABLE IF NOT EXISTS transfers (
     payment TEXT PRIMARY KEY, operation TEXT NOT NULL, hash TEXT UNIQUE NOT NULL, inbound INTEGER NOT NULL,
     terms TEXT NOT NULL, fee TEXT, sent INTEGER NOT NULL, debit TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS missing_sessions (
+    payment TEXT PRIMARY KEY REFERENCES transfers(payment), seen INTEGER NOT NULL
   ) STRICT;`);
-  const opening = db.prepare(`SELECT o.channel,o.operation,o.proposal FROM openings o
+  const opening = db.prepare(`SELECT o.channel,o.operation,o.proposal,
+    EXISTS(SELECT 1 FROM actions WHERE operation=o.operation AND kind IN
+      ('shutdown_channel','submit_channel_signatureSendClosingSigned')) AS closing FROM openings o
     WHERE o.rowid=(SELECT max(rowid) FROM openings) AND EXISTS
-    (SELECT 1 FROM actions WHERE operation=o.operation AND kind='submit_signed_funding_tx')
-    AND NOT EXISTS (SELECT 1 FROM actions WHERE operation=o.operation AND kind='shutdown_channel')`);
+    (SELECT 1 FROM actions WHERE operation=o.operation AND kind='submit_signed_funding_tx')`);
   const find = db.prepare("SELECT * FROM transfers WHERE payment=? AND operation=? AND hash=?");
   const start = db.prepare("INSERT OR IGNORE INTO transfers VALUES(?,?,?,?,?,NULL,?,?)");
   const price = db.prepare("UPDATE transfers SET fee=? WHERE payment=? AND sent=0 AND fee IS NULL");
   const send = db.prepare("UPDATE transfers SET sent=1, debit=? WHERE payment=? AND sent=0 AND terms=? AND fee=?");
+  const cancelUnsent = db.prepare("UPDATE transfers SET sent=-1 WHERE payment=? AND inbound=0 AND sent=0 AND fee IS NOT NULL");
+  const missing = db.prepare(`INSERT INTO missing_sessions VALUES(?,?) ON CONFLICT(payment)
+    DO UPDATE SET seen=min(seen,excluded.seen) RETURNING seen`);
+  const observed = db.prepare("DELETE FROM missing_sessions WHERE payment=?");
   const lock = db.prepare(`INSERT INTO actions VALUES(?,?,?) ON CONFLICT(operation,kind) DO UPDATE
     SET fingerprint=excluded.fingerprint WHERE actions.fingerprint=excluded.fingerprint`);
   const balance = db.prepare(`INSERT INTO actions VALUES(?,?,?) ON CONFLICT(operation,kind) DO UPDATE
@@ -98,6 +106,7 @@ export function paymentLedger(db, approval, mintNode) {
     const { operation, channel_id, payment, payment_hash, request } = params;
     const current = opening.get();
     requireThat(current && current.operation === operation && current.channel === channel_id, 409);
+    requireThat(!current.closing || method === "get_invoice" || method === "get_payment", 409);
     if (beforeDispatch) return paymentStatus(approval, channel_id, null, null, rpc, status);
     requireThat(typeof payment === "string" && /^[0-9a-f]{32}$/.test(payment) && channel(payment_hash), 409);
     const hash = digest(payment_hash);
@@ -111,9 +120,12 @@ export function paymentLedger(db, approval, mintNode) {
         requireThat(start.run(payment, operation, hash, Number(inbound), terms, Number(inbound),
           inbound ? digest(request.amount) : null).changes === 1, 409);
       } else {
-        // Mark sent before dispatch. After a crash or timeout only get_payment is permitted.
         const debit = hex(BigInt(request.amount) + BigInt(request.max_fee_amount));
-        requireThat(transfer?.inbound === 0 && send.run(digest(debit), payment, terms, request.max_fee_amount).changes === 1, 409);
+        requireThat(transfer?.inbound === 0 && transfer.sent === 0 && transfer.terms === terms &&
+          transfer.fee === request.max_fee_amount, 409);
+        return rpc(method, request, () => {
+          requireThat(send.run(digest(debit), payment, terms, request.max_fee_amount).changes === 1, 409);
+        });
       }
       const result = await rpc(method, request);
       if (!inbound && request.dry_run) {
@@ -124,11 +136,50 @@ export function paymentLedger(db, approval, mintNode) {
       }
       return result;
     }
-    requireThat(transfer?.sent === 1, 409);
-    if (snapshot) return paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait);
-    if (method === "get_invoice" || method === "get_payment") {
-      requireThat(!!transfer.inbound === (method === "get_invoice") && equal(request, { payment_hash }));
-      return rpc(method, request);
+    requireThat(transfer, 409);
+    if (snapshot || method === "get_invoice" || method === "get_payment") {
+      if (!snapshot) requireThat(!!transfer.inbound === (method === "get_invoice") && equal(request, { payment_hash }));
+      // Looking up a confirmed but undispatched payment fences every delayed
+      // send for that same review. A retry must never spend it a second time.
+      if (transfer.sent === 0) {
+        guard();
+        requireThat(cancelUnsent.run(payment).changes === 1, 409);
+        transfer.sent = -1;
+      }
+      const lookup = async () => {
+        if (transfer.sent === -1 && !transfer.inbound) return { payment_hash, status: "Unsent" };
+        requireThat(transfer.sent === 1, 409);
+        try {
+          const result = await rpc(transfer.inbound ? "get_invoice" : "get_payment", { payment_hash });
+          if (!transfer.inbound) observed.run(payment);
+          return result;
+        } catch (error) {
+          if (transfer.inbound || !(error instanceof MissingPayment)) throw error;
+          // An old gateway may have crashed after recording the send. Require
+          // repeated explicit absence across the entire signed request window.
+          // The signer must separately verify both unchanged commitments.
+          guard();
+          const now = Date.now();
+          if (now - missing.get(payment, now).seen < 30_000) throw error;
+          return { payment_hash, status: "SessionAbsent" };
+        }
+      };
+      if (snapshot) return paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait, lookup);
+      return lookup();
+    }
+    requireThat(transfer.sent === 1, 409);
+    if (method === "cancel_invoice") {
+      requireThat(transfer.inbound && equal(request, { payment_hash }) &&
+        !db.prepare("SELECT 1 FROM actions WHERE operation=? AND kind=?").get(operation, "settle_invoice" + payment), 409);
+      let receipt = await rpc("get_invoice", request);
+      requireThat(receipt?.invoice?.data?.payment_hash === payment_hash, 502);
+      if (receipt.status === "Open") {
+        guard();
+        receipt = await rpc("cancel_invoice", request);
+      }
+      requireThat(receipt?.invoice?.data?.payment_hash === payment_hash &&
+        ["Cancelled", "Expired"].includes(receipt.status), 409);
+      return receipt;
     }
     if (method === "settle_invoice") {
       fields(request, "payment_hash payment_preimage");
@@ -154,16 +205,27 @@ export function paymentLedger(db, approval, mintNode) {
     }
     guard();
     requireThat(lock.run(operation, method + request.request_id, fingerprint({ payment, request, pending })).changes === 1, 409);
-    // Retain a digest for each clear commitment. A later opening needs both
-    // signed views to agree with the closed actor, even after a lost reply.
+    // Preserve the offered digest separately. Only an acknowledgement
+    // promotes it to the current signed balance for this lane.
+    let cleared;
+    if (tlcs?.length === 1) {
+      const { tlc_id, expiry, payment_hash, payment_amount, inbound } = tlcs[0];
+      requireThat(/^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(tlc_id) && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(expiry), 409);
+      requireThat(lock.run(operation, "tlc/" + payment + "/" + tlc_id,
+        fingerprint([payment_hash, payment_amount, inbound, tlc_id, expiry])).changes === 1, 409);
+    }
     if (tlcs?.length === 0) {
       const { local_amount, remote_amount, for_remote } = pending.settlement;
       const initial = JSON.parse(current.proposal).opening_context;
       requireThat(for_remote === (pending.transition === "SendCommitmentSigned") &&
         [local_amount, remote_amount].every(v => typeof v === "string" && /^0x(0|[1-9a-f][0-9a-f]{0,31})$/.test(v)) &&
         BigInt(local_amount) + BigInt(remote_amount) === BigInt(initial.local_amount) + BigInt(initial.remote_amount), 409);
-      balance.run(operation, for_remote ? "remote_balance" : "local_balance", fingerprint([local_amount, remote_amount]));
+      cleared = [operation, for_remote ? "remote_balance" : "local_balance", fingerprint([local_amount, remote_amount])];
+      requireThat(lock.run(operation, cleared[1] + "/" + request.request_id, cleared[2]).changes === 1, 409);
     }
-    return rpc("submit_channel_signature", request);
+    const applied = await rpc("submit_channel_signature", request);
+    requireThat(["Applied", "AlreadyApplied"].includes(applied?.type), 502);
+    if (cleared) balance.run(...cleared);
+    return applied;
   };
 }

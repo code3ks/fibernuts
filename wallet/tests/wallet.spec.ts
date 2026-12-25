@@ -369,6 +369,35 @@ test("compatible mint exposes online add-cash and cash-out review states", async
   await page.screenshot({ path: testInfo.outputPath("cashout-review-desktop.png"), fullPage: true });
 });
 
+test("connection checks only spin on a manual request and keep keyboard focus", async ({ page }) => {
+  await mockCompatibleMint(page);
+  let gate = holdResponse();
+  let checks = 0;
+  await page.route("**/v1/info", async route => {
+    checks++;
+    await gate.pending;
+    await route.fallback();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Mint details" }).click();
+  const button = page.getByRole("button", { name: "Check connection" });
+  await expect(button).toBeDisabled();
+  await expect(button).not.toHaveAttribute("aria-busy", "true");
+  gate.release();
+  await expect(button).toBeEnabled();
+  const initial = checks;
+  gate = holdResponse();
+  await button.press("Enter");
+  await expect(button).toHaveAttribute("aria-busy", "true");
+  await expect(button).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => checks).toBe(initial + 1);
+  gate.release();
+  await expect(button).toBeEnabled();
+  await expect(button).toBeFocused();
+  expect(checks).toBe(initial + 1);
+});
+
 test("one invoice stays visibly pending through checks, reconnect and issuance", async ({ page }) => {
   await mockCompatibleMint(page);
   let requests = 0;
@@ -402,6 +431,8 @@ test("one invoice stays visibly pending through checks, reconnect and issuance",
   const create = page.getByRole("button", { name: "Create Fiber invoice" });
   await create.press("Enter");
   await expect(create).toHaveAttribute("aria-busy", "true");
+  await expect(create).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: "5.00", exact: true })).toBeDisabled();
   quote.release();
   const check = page.getByRole("button", { name: "Check now" });
@@ -411,6 +442,8 @@ test("one invoice stays visibly pending through checks, reconnect and issuance",
   await check.press("Enter");
   await expect(check).toHaveAttribute("aria-busy", "true");
   await expect(check).toBeDisabled();
+  await expect(check).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(progress).toBeVisible();
   checking.release();
   await expect(check).toBeEnabled();
@@ -427,6 +460,7 @@ test("one invoice stays visibly pending through checks, reconnect and issuance",
   await expect(page.locator(".qr-panel__code")).toHaveCount(0);
   await expect(check).toBeDisabled();
   await expect(check).not.toHaveAttribute("aria-busy", "true");
+  await expect(check).toHaveCSS("opacity", "1");
   await expect(progress).toBeVisible();
   await expect(page.getByRole("button", { name: "Done" })).toHaveCount(0);
   for (const viewport of viewports) {
@@ -452,7 +486,11 @@ test("only a confirmed unpaid reply can redisplay an interrupted invoice", async
       expiry: Math.floor(Date.now() / 1000) + 3600,
     } });
   });
-  await page.route("**/v1/mint/fiber", route => route.abort("connectionfailed"));
+  const attempts = new Set<string>();
+  await page.route("**/v1/mint/fiber", route => {
+    attempts.add(route.request().postData()!);
+    return route.abort("connectionfailed");
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "Add cash" }).click();
   await page.getByRole("button", { name: "Create Fiber invoice" }).click();
@@ -468,13 +506,17 @@ test("only a confirmed unpaid reply can redisplay an interrupted invoice", async
   state = "paid";
   await check.click();
   await expect(page.getByRole("heading", { name: "Issuing ecash" })).toBeVisible();
-  await expect(check).toBeEnabled();
+  // The fixture advertises NUT-19. The SDK's nine retries can spend
+  // 6.5 seconds in backoff alone, all for the same prepared outputs.
+  await expect(check).toBeEnabled({ timeout: 10_000 });
+  expect(attempts.size).toBe(1);
   state = "unpaid";
   await check.click();
   await expect(check).toBeEnabled();
   await expect(invoice).toHaveCount(0);
   await expect(page.getByText(/Payment received. Waiting for ecash/)).toBeVisible();
   await expect(page.getByText("Cash added")).toHaveCount(0);
+  expect(attempts.size).toBe(1);
 });
 
 test("paid Fiber quote credits balance only after blind-signature issuance", async ({ page }) => {
@@ -1238,6 +1280,31 @@ test.describe("optional SUSD mint", () => {
     await page.reload();
     await expect(page.locator(".balance-receipt__amount")).toContainText("0.05");
     expect(payments).toEqual([susdMintUrl]);
+  });
+
+  test("automatic invoice checks keep the mint selector and its hint stable", async ({ page }) => {
+    await mockIssuers(page);
+    const gate = holdResponse();
+    await page.route("**/v1/mint/quote/fiber/*", async route => {
+      await gate.pending;
+      await route.fallback();
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Add cash" }).click();
+    await page.getByRole("button", { name: "Create Fiber invoice" }).click();
+    await expect(page.getByText("Pay from a Fiber wallet")).toBeVisible();
+    await page.getByRole("button", { name: "Return to wallet" }).click();
+    const other = choose(page, "SUSD");
+    await other.focus();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(other).toBeDisabled();
+    await expect(other).toBeFocused();
+    await expect(page.getByText(/Each mint has its own balance/)).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(choose(page, "RUSD")).toHaveAttribute("aria-pressed", "true");
+    gate.release();
+    await expect(other).toBeEnabled();
+    await expect(other).toBeFocused();
   });
 
   test("switching waits for a pending quote and never stores it at the other issuer", async ({ page }) => {

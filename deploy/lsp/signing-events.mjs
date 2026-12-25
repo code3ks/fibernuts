@@ -8,7 +8,7 @@ export function waitForSigning(channelId, token, port = 8229) {
       headers: { Authorization: "Bearer " + token }, followRedirects: false,
       handshakeTimeout: 300, perMessageDeflate: false, maxPayload: 262_144,
     });
-    const timer = setTimeout(done, 700);
+    const timer = setTimeout(done, 300);
     let subscription;
     function done(matched = false) {
       clearTimeout(timer);
@@ -30,9 +30,10 @@ export function waitForSigning(channelId, token, port = 8229) {
         return;
       }
       const event = message.params?.result;
-      if (message.method === "subscribe" && message.params?.subscription === subscription &&
-          event?.type === "channel_signing" && event.data?.channel_id === channelId &&
-          event.data.status?.type === "SignatureRequired") done(true);
+      if (message.method !== "subscribe" || message.params?.subscription !== subscription ||
+          event?.data?.channel_id !== channelId) return;
+      if (event.type === "removed" || (event.type === "channel_signing" &&
+          ["SignatureRequired", "NoSignatureRequired"].includes(event.data.status?.type))) done(true);
     });
   });
 }

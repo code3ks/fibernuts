@@ -1,4 +1,4 @@
-import { ChainReader, script, type Cell, type FundingTransaction, type Script } from "./chain";
+import { ChainReader, freshPaymentScan, MissingFundingCell, script, type Cell, type FundingTransaction, type Script } from "./chain";
 import { check, SignerError, type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity } from "./profile";
 import type { OpeningStatus, Transport } from "./transport";
 import type { Vault } from "./vault";
@@ -7,7 +7,7 @@ type Stage = "Unregistered" | "CredentialIssued" | "SignerRestored" | "FundingRe
   | "AwaitingWalletSignature" | "FundingDispatchRecorded" | "FundingSubmitted" | "ChannelPending"
   | "ChannelReady" | "Closing" | "Closed";
 type Reason = "AuthExpired" | "ScopeMismatch" | "UnknownData" | "SignerUnavailable" | "SignerConflict"
-  | "StorageFailure" | "UnknownOutcome" | "ChainConflict" | "ProtectionUnavailable";
+  | "StorageFailure" | "UnknownOutcome" | "ChainConflict" | "ProtectionUnavailable" | "PeerClosing";
 
 export interface Binding { channel_id: string; funding_tx_hash: string }
 export interface PaymentView {
@@ -24,6 +24,8 @@ export interface PaymentView {
     "Open" | "Received" | "Paid" | "Failed";
   released: boolean;
   balanced: boolean;
+  onchain?: "Transferred" | "Returned" | "Recovered";
+  melt?: { state: "reserved" } | { state: "submitted"; at: number } | null;
   finished: boolean;
 }
 
@@ -36,6 +38,8 @@ export interface CloseReview {
 
 export interface PayoutReview {
   request_id: string;
+  wallet_input?: Cell;
+  replay?: boolean;
   expires_at_ms: number;
   fee_rate: number;
   fee: number;
@@ -114,6 +118,8 @@ interface NodeStatus extends OpeningStatus {
   protection?: Awaited<ReturnType<ProtectionMonitor>>;
 }
 
+type PaymentStatus = Awaited<ReturnType<Transport["paymentStatus"]>>;
+
 interface Owner {
   profile: HostedProfile;
   approval: Approval;
@@ -131,7 +137,7 @@ function reason(error: SignerError): Reason {
     case "AuthExpired": case "ReapprovalRequired": return "AuthExpired";
     case "InsufficientRUSD": case "InsufficientCapacity": case "InsufficientRecovery": case "RouteCapacity": return "ScopeMismatch";
     case "Unavailable": case "RecoveryRequired": return "UnknownOutcome";
-    case "ChallengeExpired": case "SlowDown": case "Busy": case "SignedOut": return "SignerUnavailable";
+    case "SelectAccount": case "ChallengeExpired": case "SlowDown": case "Busy": case "SignedOut": return "SignerUnavailable";
     default: return error.reason;
   }
 }
@@ -150,7 +156,10 @@ function gatewayResult<T>(gateway: PromiseSettledResult<T>, chain: PromiseSettle
 
 export class HostedChannel {
   readonly #owner: Owner;
-  readonly #scans = new WeakMap<object, { payment: string; signal: AbortSignal; reader: ChainReader }>();
+  readonly #scans = new WeakMap<object, {
+    payment: string; hash: string; prepared: string; revision: number; session: symbol;
+    signal: AbortSignal; reader: ChainReader; status: PaymentStatus; at: number;
+  }>();
   constructor(owner: Owner) { this.#owner = owner; }
 
   /** Local identity for reviews that must expire on logout or credential renewal. */
@@ -171,6 +180,7 @@ export class HostedChannel {
   get openingAttempted() { return this.#owner.identity().openingAttempted === true; }
   get renewalPending() { return this.#owner.identity().renewalPending === true; }
   get payment() { return structuredClone(this.#owner.identity().payment ?? null); }
+  get closing() { return structuredClone(this.#owner.identity().closing ?? null); }
   get balances() { return structuredClone(this.#owner.identity().balances ?? null); }
 
   /** Explicit approval after expiry. Never changes an opening or dispatches funding. */
@@ -242,10 +252,18 @@ export class HostedChannel {
   }
 
   decline(expected: Checkpoint) {
-    return this.#run(expected, async () => {
-      await this.#step({ kind: "decline" });
+    const attempted = this.openingAttempted;
+    return this.#run(expected, async signal => {
+      if (attempted) {
+        const { intent, request, supersedes } = await this.#step<{ intent: unknown; request: unknown; supersedes: unknown }>({ kind: "open" });
+        const result = JSON.parse(await this.#owner.rpc.send("retire_unbound_opening", { intent, request, supersedes }, signal));
+        check(result?.stopped && Array.isArray(result.all?.channels) && Array.isArray(result.pending?.channels) &&
+          Object.keys(result).length === 3, "UnknownData");
+        await this.#step({ kind: "retire_unbound", stopped: result.stopped,
+          all: JSON.stringify(result.all), pending: JSON.stringify(result.pending) });
+      } else await this.#step({ kind: "decline" });
       return this.checkpoint!;
-    }, true);
+    }, !attempted);
   }
 
   open(expected: Checkpoint) {
@@ -303,13 +321,14 @@ export class HostedChannel {
   }
 
   async #evidence(signal: AbortSignal, monitor: ProtectionMonitor, payment?: PaymentView,
-    reader = new ChainReader(this.#config, signal)) {
+    reader = new ChainReader(this.#config, signal), received?: PaymentStatus) {
     const point = this.checkpoint;
     check(point?.binding && point.stage === "ChannelReady", "SignerConflict");
     const { operation, binding } = point;
     const { rpc } = this.#owner;
     const snapshot = async () => {
       const params = payment && this.#params(payment);
+      if (received) return received;
       const status = await rpc.paymentStatus(operation, binding.channel_id, signal, payment);
       if (status) return status;
       const node = await this.#node(signal);
@@ -322,6 +341,9 @@ export class HostedChannel {
       snapshot(), Promise.resolve().then(() => monitor(point, signal)), reader.payment(binding),
     ]);
     signal.throwIfAborted();
+    // A spent input requires a full chain scan even if the provider returned a
+    // status. An inconclusive payment update must not mask a peer close.
+    if (funding.status === "rejected" && funding.reason instanceof MissingFundingCell) throw funding.reason;
     const { node, result } = gatewayResult(status, funding);
     const protection = coverage.status === "fulfilled" && coverage.value;
     if (funding.status === "fulfilled" && protection && node.signing && node.online &&
@@ -395,6 +417,9 @@ export class HostedChannel {
       const request = await this.#transfer({ kind: "dispatch", id: payment.id, quote, fee: payment.fee, prepared, evidence });
       if (payment.inbound) {
         check(request === null && until > Date.now(), "RecoveryRequired");
+        signal.throwIfAborted();
+        await this.#transfer({ kind: "handoff_melt", id: payment.id, prepared });
+        signal.throwIfAborted();
       } else {
         check(request, "SignerConflict");
         // Even a successful RPC response is only a hint. Reconcile the original hash.
@@ -404,15 +429,51 @@ export class HostedChannel {
     });
   }
 
+  cancelUnpaidInvoice(expected: Checkpoint, payment: PaymentView) {
+    return this.#run(expected, async signal => {
+      check(payment.inbound && payment.prepared && !payment.released && !payment.signedUpdates &&
+        ["Dispatched", "Open"].includes(payment.status), "SignerConflict");
+      const result = await this.#owner.rpc.send("cancel_invoice", this.#params(payment), signal);
+      await this.#transfer({ kind: "poll", id: payment.id, prepared: payment.prepared, result });
+      check(this.payment?.status === "Failed", "RecoveryRequired");
+    });
+  }
+
+  // A closed actor has no signing queue. Its status is still useful, and
+  // must never trigger another send, signature or preimage release.
+  closingPayment(expected: Checkpoint, payment: PaymentView) {
+    return this.#run(expected, async signal => {
+      check(expected.stage === "Closing" || expected.stage === "Closed", "SignerConflict");
+      check(payment.prepared && !payment.balanced, "SignerConflict");
+      const result = await this.#owner.rpc.send(payment.inbound ? "get_invoice" : "get_payment",
+        this.#params(payment), signal);
+      await this.#transfer({ kind: "poll", id: payment.id, prepared: payment.prepared, result });
+    });
+  }
+
   advancePayment(expected: Checkpoint, payment: PaymentView, prepared: string, monitor: ProtectionMonitor, series: object = {}) {
     return this.#run(expected, async signal => {
       const rpc = this.#owner.rpc;
       const saved = this.#scans.get(series);
       this.#scans.delete(series);
-      const reader = saved?.signal === signal && saved.payment === payment.id
-        ? saved.reader : new ChainReader(this.#config, signal);
+      // A receipt may supply the next provider observation once, within
+      // this uninterrupted signing loop. Chain and monitor reads stay fresh.
+      const next = saved?.signal === signal && saved.session === this.session && saved.payment === payment.id &&
+        saved.hash === payment.hash && saved.prepared === prepared && saved.revision === expected.revision &&
+        freshPaymentScan(saved.at) ? saved : undefined;
+      const reader = next?.reader ?? new ChainReader(this.#config, signal);
       check(payment.prepared === prepared, "SignerConflict");
-      const { evidence, result } = await this.#evidence(signal, monitor, payment, reader);
+      const scan = await this.#evidence(signal, monitor, payment, reader, next?.status).catch(async error => {
+        // Look for a confirmed spend before interpreting a dead funding
+        // cell or missing signing queue as a connectivity problem.
+        if (error instanceof MissingFundingCell) {
+          const { live } = await this.#observe(signal, false, monitor);
+          if (!live && (this.checkpoint?.stage === "Closing" || this.checkpoint?.stage === "Closed")) return null;
+        }
+        throw error;
+      });
+      if (!scan) return { advanced: false, protectedUntil: undefined };
+      const { evidence, result } = scan;
       check(result, "UnknownData");
       const action = await this.#transfer<Instruction | null>({ kind: "poll", id: payment.id, prepared, result, evidence });
       const until = evidence.node.protection.protected_until;
@@ -424,9 +485,10 @@ export class HostedChannel {
         signal.throwIfAborted();
         check(gatewayResult(current, next) === evidence.node.signing, "SignerConflict");
         if (next.status === "rejected") throw next.reason;
-        const receipt = await rpc.send("submit_payment_signature", this.#params(payment, action.signature), signal, until);
-        check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
-        this.#scans.set(series, { payment: payment.id, signal, reader: next.value });
+        const at = Date.now();
+        const status = await rpc.submitPaymentSignature(this.#params(payment, action.signature), payment, signal, until);
+        this.#scans.set(series, { payment: payment.id, hash: payment.hash, prepared, revision: this.checkpoint!.revision,
+          session: this.session, signal, reader: next.value, status, at });
       } else if (action?.settle) {
         check(action.until && payment.inbound, "SignerConflict");
         const receipt = await rpc.send("settle_invoice", this.#params(payment, action.settle), signal,
@@ -503,7 +565,7 @@ export class HostedChannel {
       const { canSubmit, node, nodeError, live } = await this.#observe(signal, false, monitor);
       const closing = live && this.checkpoint?.stage === "Closing" && node?.signing
         ? JSON.parse(node.signing)?.status : undefined;
-      const needsCloseSignature = closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
+      const needsCloseSignature = !this.closing?.force && closing?.type === "SignatureRequired" && closing.transition === "SendClosingSigned";
       const opening = node && (expected.stage === "ProposalVerified" || expected.stage === "AwaitingWalletSignature")
         ? JSON.parse(node.all).channels.find((row: { channel_id: string }) => row.channel_id === expected.binding?.channel_id)
         : undefined;
@@ -531,8 +593,13 @@ export class HostedChannel {
     });
   }
 
-  reviewClose(expected: Checkpoint, feeRate: number, cellDeps: FundingTransaction["cell_deps"]) {
+  reviewClose(expected: Checkpoint, feeRate: number, cellDeps: FundingTransaction["cell_deps"], monitor?: ProtectionMonitor) {
     const cell_deps = structuredClone(cellDeps);
+    if (expected.problem?.reason === "PeerClosing") {
+      return this.#run(expected, async signal => this.#step<CloseReview>({
+        kind: "review_peer_close", cell_deps, node: await this.#node(signal, monitor),
+      }));
+    }
     return this.#run(expected, () => this.#step<CloseReview>({ kind: "review_close", fee_rate: feeRate, cell_deps }), true);
   }
 
@@ -544,14 +611,28 @@ export class HostedChannel {
     });
   }
 
-  submitPayout(expected: Checkpoint, approval: PayoutReview) {
-    const review = structuredClone(approval);
+  submitPayout(expected: Checkpoint, approval: PayoutReview, sign?: (commitment: Cell) => Promise<string>) {
+    const { replay, ...review } = structuredClone(approval);
     return this.#run(expected, async signal => {
       const point = this.checkpoint;
       check(point?.binding, "SignerConflict");
       const { channel_id } = point.binding;
-      const evidence = await this.#payoutEvidence(signal);
-      const request = await this.#step({ kind: "payout", ...evidence, intent: { kind: "approve", review } });
+      let evidence = await this.#payoutEvidence(signal, review);
+      let witness: string | undefined;
+      if (review.wallet_input && !replay) {
+        check(sign, "SignerConflict");
+        // Rebuild the request from the current commitment and the exact
+        // reserve shown on screen before opening a transaction prompt.
+        const deps = JSON.parse(evidence.tower).status.content?.transaction?.cell_deps;
+        check(Array.isArray(deps) && deps.length <= review.transaction.cell_deps.length, "SignerConflict");
+        const cell_deps = review.transaction.cell_deps.slice(0, deps.length);
+        const latest = await this.#step<PayoutReview>({ kind: "payout", ...evidence,
+          intent: { kind: "review", fee_rate: review.fee_rate, cell_deps } });
+        check(JSON.stringify(latest) === JSON.stringify(review), "SignerConflict");
+        witness = await sign(evidence.chain.live);
+        evidence = await this.#payoutEvidence(signal, review);
+      }
+      const request = await this.#step({ kind: "payout", ...evidence, intent: { kind: "approve", review, witness } });
       const rpc = this.#owner.rpc;
       check(await rpc.send("get_watchtower_signing_status", { channel_id }, signal) === evidence.tower, "SignerConflict");
       const receipt = await rpc.send("submit_watchtower_signature", { operation: point.operation, request },
@@ -561,14 +642,17 @@ export class HostedChannel {
     });
   }
 
-  async #payoutEvidence(signal: AbortSignal) {
+  async #payoutEvidence(signal: AbortSignal, review?: PayoutReview) {
     const point = this.checkpoint;
     check(point?.stage === "Closing" && point.binding, "SignerConflict");
     const { channel_id } = point.binding;
     const tower = await this.#owner.rpc.send("get_watchtower_signing_status", { channel_id }, signal);
     const status = JSON.parse(tower)?.status;
     check(status?.type === "ExternalFundingRequired" && Number(status.expires_at_ms) > Date.now(), "RecoveryRequired");
-    const chain = await new ChainReader(this.#config, signal).payout(point.binding);
+    const tlc = status.content?.key_purpose?.type === "Tlc";
+    if (review) check(tlc === !!review.wallet_input && status.request_id === review.request_id, "SignerConflict");
+    const chain = await new ChainReader(this.#config, signal).payout(point.binding,
+      tlc ? { wallet: script(this.profile.wallet), point: review?.wallet_input?.out_point } : undefined);
     signal.throwIfAborted();
     return { tower, chain };
   }
@@ -580,12 +664,19 @@ export class HostedChannel {
     return this.#run(expected, async signal => {
       const { node, live } = await this.#observe(signal, false, monitor);
       check(node && live, "RecoveryRequired");
-      check(JSON.stringify(this.checkpoint) === JSON.stringify(expected), "SignerConflict");
+      // #run fenced the approved revision. This observation alone may
+      // change the problem and revision. Rust rechecks both payouts and fees.
+      const point = this.checkpoint;
+      check(point?.operation === operation && point.tenant === expected.tenant && point.profile === expected.profile &&
+        point.stage === expected.stage && point.binding && point.binding.channel_id === expected.binding?.channel_id &&
+        point.binding.funding_tx_hash === expected.binding.funding_tx_hash, "SignerConflict");
       const request = await this.#step({ ...intent, node });
-      const result = await this.#owner.rpc.send("shutdown_channel", { operation, request }, signal,
-        intent.force ? undefined : node.protection?.protected_until);
-      check(result === "null", "UnknownData");
-      await this.#step({ kind: "close_accepted" });
+      if (request !== null) {
+        const result = await this.#owner.rpc.send("shutdown_channel", { operation, request }, signal,
+          intent.force ? undefined : node.protection?.protected_until);
+        check(result === "null", "UnknownData");
+        await this.#step({ kind: "close_accepted" });
+      }
       if (!intent.force && monitor) await this.#signClose(signal, monitor);
       return this.checkpoint!;
     });
@@ -601,12 +692,13 @@ export class HostedChannel {
   async #signClose(signal: AbortSignal, monitor: ProtectionMonitor) {
     // A shutdown acknowledgement can precede the peer's signing request.
     // Retry observations only. Never dispatch another shutdown on this path.
-    const deadline = Date.now() + 6_000;
-    for (const pause of [0, 250, 500, 1000]) {
+    const deadline = Date.now() + 20_000;
+    for (let pause = 0; Date.now() < deadline; pause = Math.min(1_000, 200 + pause * 2)) {
       if (pause) await new Promise(resolve => setTimeout(resolve, pause));
       signal.throwIfAborted();
-      if (Date.now() >= deadline || await this.#closingTurn(signal, monitor)) return;
+      if (await this.#closingTurn(signal, monitor)) return;
     }
+    throw new SignerError("RecoveryRequired");
   }
 
   async #closingTurn(signal: AbortSignal, monitor: ProtectionMonitor) {
@@ -620,7 +712,9 @@ export class HostedChannel {
     ]);
     if (status.status === "rejected") throw status.reason;
     const node = status.value;
-    if (!node.signing) return true;
+    const row = JSON.parse(node.all).channels.find((c: { channel_id: string }) => c.channel_id === channel_id);
+    if (row?.state?.state_name === "Closed") return true;
+    check(node.signing, "RecoveryRequired");
     if (JSON.parse(node.signing)?.status?.type === "NoSignatureRequired") return false;
     if (funding.status === "rejected") throw funding.reason;
     check(node.protection && node.protection.protected_until > Date.now(), "ProtectionUnavailable");

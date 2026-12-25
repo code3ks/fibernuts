@@ -140,7 +140,8 @@ export function AddCashScreen({
           {settled || failed ? (
             <Button variant="secondary" icon={RotateCcw} onClick={restart}>Add more</Button>
           ) : (
-            <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} disabled={!online || checking.has(operation.id)} onClick={() => void refresh()}>Check now</Button>
+            <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} locked={online && checking.has(operation.id)}
+              disabled={!online} onClick={() => void refresh()}>Check now</Button>
           )}
           <Button icon={settled ? CheckCircle2 : undefined} onClick={onDone}>{settled ? "Done" : "Return to wallet"}</Button>
         </div>

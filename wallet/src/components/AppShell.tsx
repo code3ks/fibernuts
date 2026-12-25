@@ -50,6 +50,11 @@ export function AppShell({
 }) {
   const active = primaryScreen(screen);
   const isHome = screen === "home";
+  const showHost = mintName !== mintHost;
+  const navigation = (go: () => void) => ({
+    "aria-disabled": navigationLocked || undefined,
+    onClick: navigationLocked ? undefined : go,
+  });
 
   return (
     <div className="app-canvas">
@@ -72,9 +77,8 @@ export function AppShell({
                   type="button"
                   key={item.screen}
                   className={active === item.screen ? "desktop-nav__item desktop-nav__item--active" : "desktop-nav__item"}
-                  disabled={navigationLocked}
+                  {...navigation(() => onNavigate(item.screen))}
                   aria-current={active === item.screen ? "page" : undefined}
-                  onClick={() => onNavigate(item.screen)}
                 >
                   <Icon size={18} aria-hidden="true" />
                   <span>{item.label}</span>
@@ -83,11 +87,11 @@ export function AppShell({
             })}
           </nav>
 
-          <button type="button" className="sidebar-mint" disabled={navigationLocked} onClick={() => onNavigate("mint")}>
+          <button type="button" className="sidebar-mint" {...navigation(() => onNavigate("mint"))}>
             <span className={`connection-dot connection-dot--${status}`} aria-hidden="true" />
             <span className="sidebar-mint__copy">
               <strong>{mintName}</strong>
-              <span>{mintHost}</span>
+              {showHost && <span>{mintHost}</span>}
             </span>
             <ChevronRight size={16} aria-hidden="true" />
           </button>
@@ -103,14 +107,14 @@ export function AppShell({
                   <span className={`connection-dot connection-dot--${status}`} aria-hidden="true" />
                   <span>
                     <strong>{mintName}</strong>
-                    <small>{mintHost}</small>
+                    {showHost && <small>{mintHost}</small>}
                   </span>
                   <ChevronRight size={15} aria-hidden="true" />
                 </button>
               </>
             ) : (
               <>
-                <button type="button" className="back-button" disabled={navigationLocked} onClick={onBack} aria-label="Go back" title="Go back">
+                <button type="button" className="back-button" {...navigation(onBack)} aria-label="Go back" title="Go back">
                   <ArrowLeft size={19} aria-hidden="true" />
                 </button>
                 <div className="mobile-header__title">
@@ -127,10 +131,10 @@ export function AppShell({
               <span className="eyebrow">FiberNuts wallet</span>
               <h1>{SCREEN_TITLES[screen]}</h1>
             </div>
-            <button type="button" className="desktop-mint-chip" disabled={navigationLocked} onClick={() => onNavigate("mint")}>
+            <button type="button" className="desktop-mint-chip" {...navigation(() => onNavigate("mint"))}>
               <span className={`connection-dot connection-dot--${status}`} aria-hidden="true" />
               <span>{mintName}</span>
-              <span className="mono">{mintHost}</span>
+              {showHost && <span className="mono">{mintHost}</span>}
             </button>
           </header>
 
@@ -144,9 +148,8 @@ export function AppShell({
                   type="button"
                   key={item.screen}
                   className={active === item.screen ? "mobile-nav__item mobile-nav__item--active" : "mobile-nav__item"}
-                  disabled={navigationLocked}
+                  {...navigation(() => onNavigate(item.screen))}
                   aria-current={active === item.screen ? "page" : undefined}
-                  onClick={() => onNavigate(item.screen)}
                 >
                   <Icon size={20} aria-hidden="true" />
                   <span>{item.label}</span>

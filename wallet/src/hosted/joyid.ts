@@ -1,6 +1,6 @@
 import { ccc } from "@ckb-ccc/ccc";
 import {
-  DappRequestType, openPopup, PopupTimeoutError, RedirectErrorWithState, signMessageCallback,
+  buildJoyIDURL, DappRequestType, openPopup, runPopup, PopupTimeoutError, RedirectErrorWithState, signMessageCallback,
   signMessageWithPopup, signMessageWithRedirect, type SignMessageResponseData,
 } from "@joyid/common";
 import { ChainReader } from "./chain";
@@ -23,12 +23,12 @@ class JoyIdSigner extends ccc.JoyId.CkbSigner {
 
   override async signMessageRaw(message: string | ccc.BytesLike) {
     if (typeof message !== "string") return super.signMessageRaw(message);
-    const address = await this.getInternalAddress();
     // Let the wallet show a keyboard-accessible retry when the browser blocks
     // a second popup after connection. Never reopen it without another click.
     const popup = openPopup();
     if (!popup) throw new WalletError("PopupBlocked");
     try {
+      const address = await this.getInternalAddress();
       const reply = await signMessageWithPopup({
         address, challenge: message, isData: false, redirectURL: returnPage(),
         joyidAppURL: JOYID, name: "FiberNuts", logo: location.origin + "/icon-192.png",
@@ -38,12 +38,39 @@ class JoyIdSigner extends ccc.JoyId.CkbSigner {
   }
 }
 
+// Reserve the window during the user's click. CCC's default JoyID adapter
+// opens it after chain lookups and has no API for a pre-opened window.
+function fundingPrompt(owner: Account) {
+  const popup = openPopup();
+  if (!popup) throw new WalletError("PopupBlocked");
+  return {
+    close() { if (!popup.closed) popup.close(); },
+    async sign(tx: ccc.Transaction) {
+      const script = ccc.Script.from(owner.wallet);
+      const witnessIndexes = tx.inputs.flatMap((input, i) => input.cellOutput?.lock.eq(script) ? [i] : []);
+      check(witnessIndexes.length > 0 && !popup.closed, "SignerConflict");
+      await tx.prepareSighashAllWitness(script, 0, testnet);
+      for (const input of tx.inputs) {
+        input.cellOutput = undefined;
+        input.outputData = undefined;
+      }
+      const config = { joyidAppURL: JOYID, redirectURL: returnPage(),
+        name: "FiberNuts", logo: location.origin + "/icon-192.png" };
+      popup.location.href = buildJoyIDURL({ ...config, tx: JSON.parse(tx.stringify()),
+        signerAddress: owner.address, witnessIndexes }, "popup", "/sign-ckb-raw-tx");
+      const reply = await runPopup({ ...config, popup, timeoutInSeconds: 180, type: DappRequestType.SignCkbRawTx });
+      return ccc.Transaction.from(reply.tx);
+    },
+  };
+}
+
 export class JoyIdWallet extends FundingWallet {
   static readonly dependencies = joyIdDependencies;
 
   private constructor(signer: ccc.JoyId.CkbSigner, owner: Account) {
     super({
       signer, address: owner.address, wallet: owner.wallet, witnessSize: 129,
+      prompt: signer instanceof JoyIdSigner ? () => fundingPrompt(owner) : undefined,
       async accountProof(message, raw) {
         const data = JSON.parse(raw);
         check(data?.alg === -7);

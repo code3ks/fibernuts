@@ -134,6 +134,12 @@ export type InspectedTokenEnvelope = Omit<InspectedToken, "proofs">;
 
 export type TokenSpendState = "unspent" | "pending" | "spent" | "mixed";
 
+export class MeltInputShortfall extends Error {
+  constructor(readonly fee: number) {
+    super("The available ecash does not cover the input fee.");
+  }
+}
+
 export interface PreparedMelt {
   keep: Proof[];
   reservedProofs: Proof[];
@@ -488,6 +494,10 @@ export class FibernutsWallet {
     }
     const needed = units(quote.amount) + units(quote.fee_reserve);
     const { send, keep } = this.wallet.selectProofsToSend(proofs, needed, true);
+    if (!send.length) {
+      const fee = units(this.wallet.getFeesForProofs(proofs));
+      if (sumProofs(proofs) < needed + fee) throw new MeltInputShortfall(fee);
+    }
     const preview = await this.wallet.prepareMelt(METHOD, quote, send);
     return {
       keep: keep.map(normalizeProof),

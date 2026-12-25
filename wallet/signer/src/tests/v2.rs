@@ -107,6 +107,11 @@ async fn check_inventory(private: &[u8], row: &Value) {
             fiber_json_types::CloseFlags::COOPERATIVE,
         )),
         ChannelState::ShuttingDown(fiber_json_types::ShuttingDownFlags(0)),
+        ChannelState::NegotiatingFunding(NegotiatingFundingFlags(
+            NegotiatingFundingFlags::OUR_INIT_SENT,
+        )),
+        ChannelState::ShuttingDown(fiber_json_types::ShuttingDownFlags(5)),
+        ChannelState::CollaboratingFundingTx(fiber_json_types::CollaboratingFundingTxFlags(9)),
         ChannelState::Stale,
         ChannelState::SigningCommitment(SigningCommitmentFlags(
             SigningCommitmentFlags::COMMITMENT_SIGNED_SENT,
@@ -498,6 +503,15 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
                 "{path}"
             );
         }
+        let mut fresh = serde_json::to_value(&status).unwrap();
+        fresh["status"]["request_id"] = json!(Hash256::from([92; 32]));
+        let replacement = json!({"type":"review","status":fresh.to_string()});
+        let updated = apply(&prepared.private, replacement.clone()).await.unwrap();
+        assert_ne!(output(&updated)["approval"], output(&prepared)["approval"]);
+        assert!(apply(&updated.private, confirm.clone()).await.is_err());
+        let mut stale = confirm.clone();
+        stale["status"] = json!(fresh.to_string());
+        assert!(apply(&updated.private, stale).await.is_err());
         assert!(apply(&restored, confirm.clone()).await.is_err());
         let mut altered = confirm.clone();
         altered["approval"] = json!("00".repeat(32));
@@ -512,6 +526,7 @@ async fn verifies_both_v2_lanes_and_replays_only_the_committed_receipt() {
         .await
         .is_err());
         let signed = apply(&prepared.private, confirm.clone()).await.unwrap();
+        assert!(apply(&signed.private, replacement).await.is_err());
         recovery::interrupted_review(&prepared.private, row, &proposal, remote).await;
         recovery::interrupted_review(&signed.private, row, &proposal, remote).await;
         let response: SubmitChannelSignatureParams = serde_json::from_str(&signed.reply).unwrap();

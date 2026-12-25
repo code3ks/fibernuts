@@ -1,7 +1,7 @@
 import { prepareSignIn } from "./sign-in";
 import type { Checkpoint, ProtectionMonitor } from "../channel";
 import { HostedSigner } from "../client";
-import { WalletError, type FundingWallet } from "../funding-wallet";
+import { returnPage, WalletError, type FundingWallet } from "../funding-wallet";
 import { takeJoyIdReturn } from "../joyid";
 import { routeLiquidity } from "../liquidity";
 import { closeDeps, payoutDeps, provider, publicProfile } from "../provider";
@@ -79,6 +79,7 @@ export class ChannelSetup {
   };
 
   get #wallet() {
+    if (this.#switchPending) return;
     const account = this.#account;
     if (account && this.#config && this.#config.provider === account.provider && this.#config.address === account.address &&
         account.wallet?.address === account.address) return account.wallet;
@@ -86,19 +87,14 @@ export class ChannelSetup {
 
   #publish(change: Partial<Progress>) {
     const client = this.#client;
-    if (this.#switchPending) {
-      this.#state = { busy: this.#state.busy, paying: this.#state.paying, connected: false };
-      this.#listeners.forEach(listener => listener());
-      return;
-    }
     this.#state = {
       ...this.#state, ...change, connected: !!this.#wallet, phase: client?.status.phase,
       signInOnConnect: !!this.#wallet && this.#account?.selection !== this.#handledSelection,
-      account: this.#account && { provider: this.#account.provider, name: this.#account.name, address: this.#account.address,
+      account: this.#switchPending ? undefined : this.#account && { provider: this.#account.provider, name: this.#account.name, address: this.#account.address,
         supportsFunding: !!this.#account.wallet },
       expiry: client?.status.expires, point: client?.channel.checkpoint, intent: client?.channel.intent,
       attempted: client?.channel.openingAttempted,
-      payment: client?.channel.payment, balances: client?.channel.balances,
+      payment: client?.channel.payment, balances: client?.channel.balances, closing: client?.channel.closing,
       renewalPending: client?.channel.renewalPending, signInUntil: this.#challenge?.expires,
       signingUp: !!client && !client.status.invoice && client.status.phase !== "RegistrationPending" && this.#challenge !== null,
     };
@@ -115,7 +111,24 @@ export class ChannelSetup {
     this.#generation++;
     if (this.#account) this.#handledSelection = this.#account.selection;
     this.#ticket = undefined;
-    this.#publish({ approval: undefined, checked: false, readyUntil: undefined, exit: undefined });
+    this.#publish({ approval: undefined, checked: false, readyUntil: undefined, exit: undefined, forceReview: false });
+  }
+
+  release() {
+    this.leave();
+    this.#requested = undefined;
+    this.#choose = false;
+    this.#switchPending = false;
+    this.#release();
+    this.#publish({});
+  }
+
+  // The external wallet authorizes funding. A transfer already committed
+  // by the browser signer must keep using that signer across wallet events.
+  #settling() {
+    const payment = this.#client?.channel.payment;
+    return payment?.prepared && !payment.finished && !payment.balanced &&
+      this.#client?.channel.checkpoint?.stage === "ChannelReady";
   }
 
   setAccount = (account?: WalletAccount) => {
@@ -124,11 +137,15 @@ export class ChannelSetup {
     this.#ticket = undefined;
     this.#account?.wallet?.invalidate();
     this.#account = account;
-    if (this.#state.busy || this.#state.paying) {
+    if (!account && (this.#state.paying || this.#settling())) {
+      this.#switchPending = false;
+      return this.#publish({ approval: undefined, estimate: undefined, exit: undefined, forceReview: false });
+    }
+    if (this.#state.busy || this.#state.paying || this.#settling()) {
       // A provider can change accounts while a network reply is in flight.
       // Let the original signer finish recording the result before releasing it.
       this.#switchPending = true;
-      return this.#publish({ approval: undefined, estimate: undefined, exit: undefined });
+      return this.#publish({ approval: undefined, estimate: undefined, exit: undefined, forceReview: false });
     }
     this.#applyAccount();
   };
@@ -194,7 +211,7 @@ export class ChannelSetup {
   async payment<T>(view: Progress, action: PaymentAction, run: (service: Settlement) => Promise<T>) {
     const config = this.#config;
     const channel = this.#client?.channel;
-    check(view === this.#state && channel && config?.mintNode && !view.busy && !view.paying && !view.exit, "Busy");
+    check(view === this.#state && channel && config?.mintNode && !view.busy && !view.paying && !view.exit && !view.forceReview, "Busy");
     const generation = this.#generation;
     this.#publish({ paying: action, fault: undefined });
     try {
@@ -207,22 +224,27 @@ export class ChannelSetup {
         this.#publish(fresh ? { readyUntil: Math.min(Date.now() + 30_000, protectedUntil) } : {});
       }, () => routeLiquidity(config.profile.funding!.monitor!)));
     } finally {
-      if (this.#switchPending) this.#applyAccount();
+      if (this.#switchPending && !this.#settling()) this.#applyAccount();
       else this.#publish({ paying: undefined });
     }
   }
 
-  async run(view: Progress, action: Exclude<Action, "connect">, amount = "") {
+  async run(view: Progress, action: Exclude<Action, "connect">, amount = "", automatic = false) {
     if (this.#state !== view || !permitted(view, action, Date.now())) return;
+    const background = automatic && action === "check" && view.point?.stage === "ChannelReady" &&
+      !view.point.problem && !view.fault;
+    const owner = this.#client;
     if (action === "signIn") this.#handledSelection = this.#account?.selection;
     if (action === "load" && view.signingUp && view.connected) this.#handledSelection = undefined;
     const generation = this.#generation;
     const ticket = this.#ticket;
     this.#ticket = undefined;
-    this.#publish({ busy: action, fault: undefined, approval: undefined, checked: false, readyUntil: undefined, exit: undefined });
+    this.#publish({ busy: action, background, fault: undefined, approval: undefined, checked: false,
+      readyUntil: undefined, exit: undefined, forceReview: false });
     try {
       await this.#advance(action, view, ticket, amount);
     } catch (error) {
+      if (background && this.#client !== owner) return;
       this.#ticket = undefined;
       const client = this.#client;
       const saved = client?.channel.checkpoint;
@@ -244,9 +266,9 @@ export class ChannelSetup {
       this.#publish({ fault: reason, approval: undefined,
         unavailableService: error instanceof SignerError ? error.service : undefined });
     } finally {
-      if (this.#switchPending) this.#applyAccount();
-      else {
-        this.#publish({ busy: undefined });
+      if (this.#switchPending && !this.#settling()) this.#applyAccount();
+      else if (!background || this.#client === owner) {
+        this.#publish({ busy: undefined, background: false });
         if (generation !== this.#generation) this.leave();
       }
     }
@@ -254,20 +276,42 @@ export class ChannelSetup {
 
   async #savedAccount() {
     const devices = await Vault.savedWallets();
-    const selected = this.#requested
-      ? devices.find(d => "0x" + d.id === this.#requested)
-      : !this.#choose && devices.length === 1 ? devices[0] : undefined;
+    const requested = this.#requested;
+    const selected = requested ? devices.find(d => "0x" + d.id === requested)
+      : !this.#choose && !this.returning && devices.length === 1 ? devices[0] : undefined;
     if (selected) {
-      this.#choices = await options(selected.wallet);
-      return HostedSigner.restore(this.#choices[0].profile, selected.id);
+      try {
+        this.#choices = await options(selected.wallet);
+        const restored = await HostedSigner.restore(this.#choices[0].profile, selected.id);
+        this.#requested = undefined;
+        return restored;
+      } catch (error) {
+        // Retain an exact JoyID return target while another tab holds the
+        // lock. A stale selection must never default to another device.
+        if (fault(error) !== "Busy") {
+          this.#requested = undefined;
+          this.#choose = true;
+        }
+        throw error;
+      }
     }
-    check(!this.#requested && !this.returning, "SignerConflict");
-    const saved = await Promise.all(devices.map(async device => {
+    this.#requested = undefined;
+    const lostSelection = !!requested || this.returning;
+    if (lostSelection) {
+      this.#return = null;
+      this.#returnError = undefined;
+      this.#choose = true;
+    }
+    const hints = await Promise.allSettled(devices.map(async device => {
       const [choice] = await options(device.wallet);
       check(await sha256(JSON.stringify(choice.profile)) === device.context, "SignerConflict");
       return { profile: "0x" + device.id, address: choice.address };
     }));
-    this.#publish({ selecting: true, saved });
+    // A stale deployment hint cannot authorize a restore, but unrelated
+    // accounts with independently matching profiles remain selectable.
+    const saved = hints.flatMap(item => item.status === "fulfilled" ? [item.value] : []);
+    this.#publish({ selecting: true, saved, fault: hints.length !== saved.length ? "SignerConflict" :
+      lostSelection ? "SelectAccount" : undefined });
   }
 
   async #load() {
@@ -275,7 +319,8 @@ export class ChannelSetup {
     this.#publish({ busy: "load" });
     await this.#closing;
     if (this.#switchPending) return;
-    check(window.isSecureContext && window.top === window && !location.search && !location.hash);
+    check(window.top === window);
+    returnPage();
     let client: HostedSigner | undefined;
     if (this.#account?.wallet) {
       this.#choices = await options(this.#account.wallet.lock);
@@ -397,7 +442,13 @@ export class ChannelSetup {
     }
     check(point && !terminal(point), "SignerConflict");
     switch (action) {
-      case "reviewClose": return this.#publish({ exit: await channel.reviewClose(point, 2000, closeDeps) });
+      case "reviewClose": return this.#publish({ exit: await channel.reviewClose(point, 2000, closeDeps, config.monitor) });
+      case "reviewForce": return this.#publish({ forceReview: true });
+      case "confirmForce": {
+        check(view.forceReview, "SignerConflict");
+        await channel.close(point, { force: true }, config.monitor);
+        return;
+      }
       case "reviewPayout": return this.#publish({ exit: await channel.reviewPayout(point, 2000, payoutDeps) });
       case "cancelExit": return;
       case "confirmClose": {
@@ -407,7 +458,11 @@ export class ChannelSetup {
       }
       case "confirmPayout": {
         check(view.exit && "request_id" in view.exit, "SignerConflict");
-        await channel.submitPayout(point, view.exit);
+        if (view.exit.wallet_input && !view.exit.replay) {
+          const wallet = this.#wallet;
+          if (!wallet) throw new WalletError("ProviderDisconnected");
+          await wallet.signPayout(channel, point, view.exit);
+        } else await channel.submitPayout(point, view.exit);
         return;
       }
       case "decline": await channel.decline(point); return;
@@ -471,7 +526,7 @@ export class ChannelSetup {
         // original journal entry. Discovery alone cannot authorize a retry.
         // RC2 keeps a failed negotiation until its own timeout. A rapid
         // retry cannot restart that actor and only holds the review open.
-        if (!delay || fault(error) !== "Unavailable" || !current() ||
+        if (!delay || !["Unavailable", "SlowDown"].includes(fault(error)) || !current() ||
             (error instanceof SignerError && error.service === "proposal")) throw error;
         await wait(delay);
         const saved = channel.checkpoint;
@@ -593,14 +648,17 @@ export class ChannelSetup {
       if (lease) readyUntil = Math.min(Date.now() + 30_000, lease.protected_until);
       return lease;
     };
-    const { checkpoint: current, canSubmit, needsCloseSignature, stopped } = submit
+    const { checkpoint, canSubmit, needsCloseSignature, stopped } = submit
       ? { checkpoint: await channel.submitFunding(point, monitor), canSubmit: false, needsCloseSignature: false, stopped: false }
       : await channel.observe(point, monitor);
     // After a reload only the signer's persisted, exact close approval
     // can answer a waiting peer. Never send a second shutdown here.
-    if (needsCloseSignature) await channel.continueClose(current, monitor);
+    const current = needsCloseSignature ? await channel.continueClose(checkpoint, monitor) : checkpoint;
+    if (client !== this.#client) return;
     if (!terminal(current) && !this.#state.review) {
-      this.#publish({ review: await channel.reviewFunding(current) });
+      const review = await channel.reviewFunding(current);
+      if (client !== this.#client) return;
+      this.#publish({ review });
     }
     this.#publish({ checked: canSubmit, readyUntil, stopped, fundingCheckAt: undefined,
       ...(terminal(current) && current.stage === "FundingDispatchRecorded" ? { review: undefined } : {}) });

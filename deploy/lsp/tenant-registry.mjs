@@ -4,10 +4,23 @@ import { openSync, closeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual as equal } from "node:util";
 
-import { asset, channel, Denied, digest, fields, genesis, hash, requireThat } from "./tenant-scope.mjs";
+import { asset, channel, Denied, digest, fields, genesis, hash, noLockedTransfers, requireThat } from "./tenant-scope.mjs";
 import { channelMethods, channelLedger, openingAttempts } from "./tenant-channels.mjs";
 import { paymentMethods, paymentLedger } from "./tenant-payments.mjs";
 export { Denied };
+
+// The gateway, acceptor and monitor share rollback-journal files. Bound
+// cross-process lock waits without ever recreating a missing device ledger.
+export function database(path, options = {}) {
+  const db = new DatabaseSync(path, options);
+  try {
+    db.exec("PRAGMA busy_timeout = 1500");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
 
 const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "fibernuts-tenant+jws" })).toString("base64url");
 const bearer = value => typeof value === "string" && value.length <= 16384 && /^[A-Za-z0-9_-]+={0,2}$/.test(value);
@@ -106,7 +119,7 @@ function authenticate(body, token, approval, key, now, channels, payments) {
 export function enroll(path, approval) {
   deviceKey(approval);
   closeSync(openSync(path, "wx", 0o600));
-  const db = new DatabaseSync(path);
+  const db = database(path);
   try {
     db.exec(`CREATE TABLE device (
       id INTEGER PRIMARY KEY CHECK(id=1), approval TEXT NOT NULL, head TEXT, bearer TEXT, opening TEXT,
@@ -121,7 +134,7 @@ export function enroll(path, approval) {
 
 function openLedger(path, approval) {
   closeSync(openSync(path, "r+"));
-  const db = new DatabaseSync(path);
+  const db = database(path);
   try {
     db.exec("PRAGMA synchronous = FULL");
     requireThat(equal(approval, JSON.parse(db.prepare("SELECT approval FROM device WHERE id=1").get().approval)));
@@ -154,12 +167,14 @@ export function setSuspended(path, approval, suspended) {
   }
 }
 
-export function registry(path, expected, rpc, channels = false, mintNode, profile, waitForSigning) {
+export function registry(path, expected, rpc, channels = false, mintNode, profile, waitForSigning, beforeDispatch) {
   const approval = Object.freeze(structuredClone(expected));
   const key = deviceKey(approval);
   const db = openLedger(path, approval);
-  const opening = channels === true ? channelLedger(db, approval, profile) : null;
-  const attempts = opening && openingAttempts(db, approval);
+  const attempts = channels === true ? openingAttempts(db, approval) : null;
+  const opening = attempts && channelLedger(db, approval, profile, attempts);
+  if (opening) db.exec("CREATE TABLE IF NOT EXISTS retired_channels (channel TEXT PRIMARY KEY) STRICT");
+  const retired = opening && db.prepare("INSERT OR IGNORE INTO retired_channels VALUES(?)");
   const payments = opening && mintNode !== undefined ? paymentLedger(db, approval, mintNode) : null;
   const get = db.prepare("SELECT * FROM device WHERE id=1");
   const remember = db.prepare("INSERT OR IGNORE INTO requests(id, expires) VALUES(?, ?)");
@@ -205,11 +220,23 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
     }
   }
 
-  async function read(method, params, token, p, state, guard) {
+  async function read(method, params, token, p, state, guard, commit) {
     try {
+      if (commit) {
+        await beforeDispatch?.(method, params);
+        guard();
+        commit();
+      }
       const result = await rpc(method, params, token, guard);
       requireThat(Date.now() < state.bearer_expires, 401);
-      if (attempts && method === "list_channels" && params.only_pending) return attempts.pending(result);
+      if (attempts && method === "list_channels") {
+        for (const row of result?.channels ?? []) {
+          if (channel(row?.channel_id) && row.state?.state_name === "Closed" &&
+              ["COOPERATIVE", "UNCOOPERATIVE_LOCAL", "UNCOOPERATIVE_REMOTE", "FUNDING_ABORTED"].includes(row.state.state_flags) &&
+              noLockedTransfers(row)) retired.run(row.channel_id);
+        }
+        if (params.only_pending) return attempts.pending(result);
+      }
       return result;
     } catch (error) {
       if (error instanceof Denied && error.status === 401 && Date.now() < state.bearer_expires &&
@@ -266,9 +293,9 @@ export function registry(path, expected, rpc, channels = false, mintNode, profil
             Date.now() < Math.min(p.expires, current.bearer_expires), 409);
         };
         const handler = paymentMethods.has(p.method) ? payments : opening;
-        result = JSON.stringify(await handler(p, guard, (method, params) => {
+        result = JSON.stringify(await handler(p, guard, (method, params, commit) => {
           guard();
-          return read(method, params, token, p, state, guard);
+          return read(method, params, token, p, state, guard, commit);
         }, () => {
           guard();
           return rpc("lsp_list_tenants", null, null);

@@ -151,9 +151,9 @@ export class HostedSigner {
     return this.#open(bindProfile(profile), profileId);
   }
 
-  static async existing(profile: HostedProfile | HostedProfile[]) {
+  static async existing(profile: HostedProfile | HostedProfile[], selected?: string) {
     const profiles = (Array.isArray(profile) ? profile : [profile]).map(bindProfile);
-    const saved = await Vault.matchProfile(profiles);
+    const saved = await Vault.matchProfile(profiles, selected);
     return saved ? this.#open(saved.profile, saved.id) : null;
   }
 

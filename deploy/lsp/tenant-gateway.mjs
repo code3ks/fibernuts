@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { join } from "node:path";
+import { channel, MissingPayment } from "./tenant-scope.mjs";
 import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-registry.mjs";
+
+// Only an exact hash-scoped answer can be treated as an absent payment.
+export function absentSession(params, error) {
+  return error?.code === -32000 && channel(params?.payment_hash) &&
+    error.message === `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(${params.payment_hash}), upstream_tlc_key: None }`;
+}
 
 // The operator's registration and liveness credentials never cross the private provider.
 export async function fiberRpc(method, params, token, operator) {
@@ -32,6 +39,19 @@ export async function fiberRpc(method, params, token, operator) {
         message === "Timeout waiting for unsigned funding tx") throw new Denied(504);
     if (message.startsWith("tenant opening interrupted; retry the same request: ")) throw new Denied(503);
   }
+  const message = data.error?.message;
+  if (data.error?.code === -32000 && typeof message === "string") {
+    if (method === "get_payment" && absentSession(params, data.error)) throw new MissingPayment();
+    if (/active tenant limit [0-9]+ reached/.test(message) ||
+        /^(global )?watchtower (channel|preimage) quota exceeded (for node )?\(max [0-9]+\)$/.test(message)) throw new Denied(429);
+    if (message === "tenant channel opening requires a running Fiber actor" ||
+        message === "hosted tenant runtime has no RPC context" ||
+        ["Payment admission acknowledgement interrupted:", "Channel actor not found", "Failed to send message to actor",
+          "Failed to send channel actor message:", "Failed to spawn actor:", "Ckb Rpc error:", "Peer not found error:",
+          "Failed to send tentacle message:", "hosted tenant runtime is busy:"].some(prefix => message.startsWith(prefix))) {
+      throw new Denied(503);
+    }
+  }
   const empty = method === "create_watch_channel" || method === "shutdown_channel";
   if (data.error || (empty ? data.result !== null : !data.result)) throw new Denied(403);
   return data.result;
@@ -51,7 +71,7 @@ export function gateway({ tls, wallet, ledger, approval, rpc, channels = false, 
       res.writeHead(status, {
         "Cache-Control": "no-store", "Content-Type": "application/json",
         "Access-Control-Allow-Origin": wallet, "Access-Control-Allow-Headers": "Authorization, Content-Type",
-        "Access-Control-Allow-Methods": "POST", "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Methods": "POST", "Access-Control-Max-Age": "600", "X-Content-Type-Options": "nosniff",
         ...(channels && mintNode && status === 200 && {
           "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
         }),

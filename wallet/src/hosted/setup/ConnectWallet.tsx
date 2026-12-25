@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState, type PropsWithC
 import { Button } from "../../components/Primitives";
 import { testnet } from "../funding-transaction";
 import { returnPage } from "../funding-wallet";
-import { readAccount, WalletSigners } from "./wallet-signers";
+import { readAccount, selectionOf, WalletSigners } from "./wallet-signers";
 import { enableDialogKeys } from "./connector-dialog";
 import type { ChannelSetup } from "./controller";
 import type { Progress } from "./progress";
@@ -15,6 +15,7 @@ const ConnectionError = createContext("");
 function Connection({ onAccount, children }: ConnectionProps) {
   const { signerInfo, wallet, disconnect, isOpen } = ccc.useCcc();
   const signer = signerInfo?.signer;
+  const selection = selectionOf(signer);
   const [error, setError] = useState("");
   const content = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -37,7 +38,7 @@ function Connection({ onAccount, children }: ConnectionProps) {
       setError("Choose a CKB testnet account and reconnect.");
     });
     return () => { current = false; stop(); onAccount(); };
-  }, [signer, wallet, disconnect, onAccount]);
+  }, [signer, selection, wallet, disconnect, onAccount]);
 
   useEffect(() => {
     const modal = document.querySelector<ccc.WebComponentConnector>("ccc-connector");
@@ -79,10 +80,9 @@ export function ConnectWallet({ view, online, compact }: { view: Progress; onlin
     setCopied("");
     try {
       returnPage();
-      if (account) disconnect();
       open();
     }
-    catch { setError("Open the wallet on a secure page without a query or fragment."); }
+    catch { setError("Open the wallet on a secure page."); }
   }
   async function copyAddress(address: string) {
     try {
@@ -104,6 +104,7 @@ export function ConnectWallet({ view, online, compact }: { view: Progress; onlin
       </div>
     </>}
     <Button icon={Wallet} variant={account || compact ? "secondary" : "primary"} disabled={disabled}
+      locked={online && (view.paying === "auto" || view.busy === "check")}
       busy={!account && !!signerInfo} onClick={connect}>{account ? "Switch wallet" : "Connect wallet"}</Button>
     {issue && <p role="alert">{issue}</p>}
   </section>;

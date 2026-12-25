@@ -58,7 +58,7 @@ describe("hosted setup", () => {
     const pending = { ...view, point: { ...point, stage: "FundingReview" as const, binding: undefined } };
     expect(permitted(pending, "decline", 100)).toBe(true);
     const attempted = { ...pending, attempted: true, connected: false };
-    expect(permitted(attempted, "decline", 100)).toBe(false);
+    expect(permitted(attempted, "decline", 100)).toBe(true);
     expect(permitted(attempted, "resume", 200)).toBe(true);
     expect(nextAction(attempted, 199)).toBe("resume");
     expect(problemMessage("Unavailable", attempted)).toMatch(/Resume to check the same request/);
@@ -178,6 +178,25 @@ describe("hosted setup", () => {
     expect(permitted(closed, "another", 250)).toBe(false);
     expect(permitted(closed, "register", 300)).toBe(true);
     expect(permitted({ ...closed, payment: { ...payment, finished: true } }, "another", 300)).toBe(true);
+  });
+
+  it("requires a separate decision to force a stalled close and stops after a signature or spend", () => {
+    const closing = { accepted: true, signed: false, force: false, spent: false };
+    const stalled: Progress = { ...view, point: { ...point, stage: "Closing" }, closing };
+    expect(permitted(stalled, "reviewForce", 100)).toBe(true);
+    expect(permitted(stalled, "reviewClose", 100)).toBe(false);
+    expect(permitted(stalled, "confirmForce", 100)).toBe(false);
+    expect(permitted(stalled, "reviewPayout", 100)).toBe(false);
+    expect(permitted({ ...stalled, forceReview: true }, "confirmForce", 100)).toBe(true);
+    expect(watchingChannel({ ...stalled, forceReview: true }, 100)).toBe(false);
+    expect(permitted({ ...stalled, closing: { ...closing, accepted: false } }, "reviewClose", 100)).toBe(true);
+    for (const change of [{ signed: true }, { spent: true }, { force: true }]) {
+      expect(permitted({ ...stalled, closing: { ...closing, ...change }, forceReview: true }, "confirmForce", 100)).toBe(false);
+    }
+    const peer: Progress = { ...view, point: { ...point, stage: "ChannelReady",
+      problem: { status: "Recoverable", reason: "PeerClosing" } } };
+    expect(permitted(peer, "reviewClose", 100)).toBe(true);
+    expect(ready(peer, 100)).toBe(false);
   });
 
   it("checks the unique wallet payout, pending payment and delayed exit expiry before approval", () => {

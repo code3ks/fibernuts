@@ -40,13 +40,12 @@ impl ChainVerifier for Funding<'_> {
 
 impl Transfer {
     pub(super) async fn authorize_refund(
-        &self,
+        &mut self,
         signer: &Signer,
         row: &Channel,
         status: &ChannelSigningStatus,
         balances: (u128, u128),
     ) -> Result<()> {
-        use OutboundTlcStatus::{RemoteRemoved, RemoveWaitAck, RemoveWaitPrevAck};
         let ChannelSigningStatus::SignatureRequired {
             transition: SendCommitmentSigned | CompleteReceivedCommitment,
             settlement: Some(next),
@@ -55,23 +54,38 @@ impl Transfer {
         else {
             return Ok(());
         };
-        // RC2 can report Inflight until we sign the removal. Permit only
-        // a full return of this accepted outbound TLC. The SDK verifies the
-        // replacement in the same transaction, before any approval persists.
-        if self.status == Status::Inflight
+        // A replacement can cancel and retry in one commitment. In that
+        // case the snapshot must debit exactly one new, observed attempt.
+        // The SDK checks the other lane and the original terms before commit.
+        let refund = match next.tlcs.as_slice() {
+            [] => (next.local_amount, next.remote_amount) == balances,
+            [attempt] => {
+                self.accepted.is_some_and(|old| attempt.tlc_id > old.0)
+                    && next.local_amount.checked_add(self.terms.amount) == Some(balances.0)
+                    && next.remote_amount == balances.1
+                    && row.pending_tlcs.iter().any(|t| {
+                        t.id == attempt.tlc_id && t.expiry == attempt.expiry && self.matches_tlc(t)
+                    })
+            }
+            _ => false,
+        };
+        if matches!(self.status, Status::Created | Status::Inflight)
             && !self.terms.inbound
             && !self.released
-            && self.accepted.is_some()
-            && matches!(row.pending_tlcs.as_slice(), [t] if matches!(t.status,
-                TlcStatus::Outbound(RemoteRemoved | RemoveWaitPrevAck | RemoveWaitAck)))
+            && row.pending_tlcs.iter().any(|t| {
+                self.accepted == Some((t.id, t.expiry)) && self.matches_tlc(t) && Self::removing(t)
+            })
             && (row.local_balance, row.remote_balance) == balances
-            && next.tlcs.is_empty()
-            && (next.local_amount, next.remote_amount) == balances
+            && refund
         {
             signer
                 .authorize_cancellation(self.terms.payment_hash)
                 .await
                 .map_err(|_| CONFLICT)?;
+            let id = self.accepted.ok_or(CONFLICT)?;
+            if !self.refunds.contains(&id) {
+                self.refunds.push(id);
+            }
         }
         Ok(())
     }
@@ -169,10 +183,14 @@ impl Transfer {
         // Expiry fences first acceptance, never resolution of an existing TLC.
         match (self.accepted, tlc) {
             (None, None) => return Err(CONFLICT),
-            (None, Some(_)) if now >= self.quote.as_ref().ok_or(CONFLICT)?.expires => {
+            (None, Some(_))
+                if !self.terms.inbound && now >= self.quote.as_ref().ok_or(CONFLICT)?.expires =>
+            {
                 return Err(CONFLICT)
             }
-            (Some(prior), Some(next)) if prior != next => return Err(CONFLICT),
+            (Some(prior), Some(next)) if prior != next && !self.retry(next) => {
+                return Err(CONFLICT)
+            }
             _ => {}
         }
         if let Some(snapshot) = settlement {
@@ -214,7 +232,7 @@ impl Transfer {
         if response.channel_id != channel || response.request_id != request {
             return Err(CONFLICT);
         }
-        self.accepted = self.accepted.or(tlc);
+        self.accepted = tlc.or(self.accepted);
         self.signatures.push((digest, response.clone()));
         Ok(response)
     }

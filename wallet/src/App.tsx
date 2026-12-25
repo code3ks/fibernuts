@@ -57,10 +57,10 @@ import { PayScreen, type OutgoingPreparation } from "./screens/PayScreen";
 import { RequestScreen } from "./screens/RequestScreen";
 import { RUSD } from "./hosted/profile";
 
-const DEFAULT_MINT =
-  import.meta.env.VITE_MINT_URL ??
-  (window.location.port === "5174" ? window.location.origin : PUBLIC_RUSD_MINT);
-const publicTestnet = import.meta.env.MODE === "public" && DEFAULT_MINT === PUBLIC_RUSD_MINT;
+const hostedBuild = ["public", "hosted"].includes(import.meta.env.MODE);
+const DEFAULT_MINT = import.meta.env.VITE_MINT_URL ??
+  (!hostedBuild && window.location.port === "5174" ? window.location.origin : PUBLIC_RUSD_MINT);
+const publicTestnet = hostedBuild && DEFAULT_MINT === PUBLIC_RUSD_MINT;
 const channelScreen = "fibernuts:channel-transfer-open";
 const pinnedAsset = publicTestnet && !import.meta.env.VITE_ASSET_CODE_HASH &&
   !import.meta.env.VITE_ASSET_HASH_TYPE && !import.meta.env.VITE_ASSET_ARGS ? RUSD : undefined;
@@ -135,12 +135,13 @@ function asMintQuote(operation: AddCashOperation, checked?: MintQuote): MintQuot
 
 export interface HostedUI {
   Entry: ComponentType<{ onOpen: () => void }>;
-  Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void;
+  Screen: ComponentType<{ context: SettlementContext; status: MintConnectionStatus; onDone: () => void; retryMint: () => void;
     account: import("./hosted/settlement").Account }>;
   returning: boolean;
   subscribe: (notify: () => void) => () => void;
   busy: () => boolean;
   leave(): void;
+  release(): void;
   openTransfer(profile: string): void;
 }
 
@@ -148,7 +149,10 @@ const noSubscription = () => () => {};
 const idle = () => false;
 
 export default function App({ hosted }: { hosted?: HostedUI }) {
-  const [mintUrl, setMintUrl] = useState(() => loadActiveMint(DEFAULT_MINT));
+  // Another tab may have changed its active mint while JoyID was open.
+  // The callback belongs only to the initiating tab's RUSD channel.
+  const [mintUrl, setMintUrl] = useState(() =>
+    hosted?.returning && DEFAULT_MINT === PUBLIC_RUSD_MINT ? PUBLIC_RUSD_MINT : loadActiveMint(DEFAULT_MINT));
   // Switch the identity, balance and all temporary payment state in the same render.
   return <WalletSession key={mintUrl} mintUrl={mintUrl} onSelectMint={setMintUrl}
     hosted={mintUrl === PUBLIC_RUSD_MINT ? hosted : undefined} />;
@@ -215,7 +219,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   }, [mintStatus]);
 
   useEffect(() => {
-    if (!transferProfile || screen !== "setup" || mintStatus !== "offline") return;
+    if (screen !== "setup" || mintStatus !== "offline") return;
     const reconnect = () => {
       if (navigator.onLine && !document.hidden) setReloadKey(key => key + 1);
     };
@@ -225,7 +229,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", reconnect);
     };
-  }, [screen, transferProfile, mintStatus]);
+  }, [screen, mintStatus]);
 
   const unit = wallet?.unit ?? snapshot.unit ?? choice?.unit ?? profile?.unit ?? DEFAULT_UNIT;
   const awaitingProofUnit = Boolean(choice && !snapshot.unit && snapshot.proofs.length);
@@ -1087,6 +1091,7 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
       setToast("The mint selection could not be saved. Check browser storage and retry.");
       return;
     }
+    if (next !== mintUrl) hosted?.release();
     onSelectMint(next);
     window.scrollTo({ top: 0, behavior: "auto" });
     setScreen("home");
@@ -1120,15 +1125,19 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
 
   let content;
   if (screen === "home") {
+    const checkingStored = inFlightOperationIds.size > 0 && [...inFlightOperationIds].every(id =>
+      snapshot.operations.some(op => op.id === id && canCheckAtMint(op)));
     content = <HomeScreen
-      balance={awaitingProofUnit ? null : balance} proofCount={snapshot.proofs.length} ticker={ticker} mintName={mintName}
+      balance={awaitingProofUnit ? null : balance} ticker={ticker} mintName={mintName}
       status={status} connectionError={connectionError} operations={orderedOperations}
       onNavigate={navigate} onOpenOperation={openOperation} onRetry={() => setReloadKey((value) => value + 1)}
-      mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint} busy={inFlightOperationIds.size > 0} />}
+      mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint}
+        busy={inFlightOperationIds.size > 0} checking={checkingStored} />}
       channelSetup={hosted && <hosted.Entry onOpen={() => navigate("setup")} />}
     />;
   } else if (screen === "setup" && hosted) {
     content = <hosted.Screen context={settlementContext} status={status} onDone={() => navigate("home")}
+      retryMint={() => setReloadKey(key => key + 1)}
       account={{ wallet, context: settlementContext, snapshot: () => snapshotRef.current, save: persistOperation }} />;
   } else if (screen === "pay") {
     content = <PayScreen ticker={ticker} mintName={mintName} mintUrl={mintUrl} context={settlementContext} online={status === "online"} operations={orderedOperations} onPreparePayment={prepareOutgoing} onCreatePayment={createOutgoing} onDone={() => navigate("home")} />;
@@ -1148,7 +1157,9 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   } else if (screen === "operation" && selectedOperation) {
     content = <OperationDetailScreen operation={selectedOperation} ticker={ticker} online={status === "online"} checking={inFlightOperationIds.has(selectedOperation.id)} onRefresh={refreshOperation} onReclaim={reclaimOperation} onDiscard={discardIncomingToken} />;
   } else if (screen === "mint") {
-    content = <MintScreen mintUrl={mintUrl} ticker={ticker} context={settlementContext} status={status} profile={profile} connectionError={connectionError} onChangeMint={changeMint} onRetry={() => setReloadKey((value) => value + 1)} />;
+    content = <MintScreen mintUrl={mintUrl} ticker={ticker} context={settlementContext} status={status} profile={profile}
+      balance={awaitingProofUnit ? null : balance} proofCount={snapshot.proofs.length}
+      connectionError={connectionError} onChangeMint={changeMint} onRetry={() => setReloadKey((value) => value + 1)} />;
   } else {
     content = <ActivityScreen operations={orderedOperations} onOpen={openOperation} />;
   }

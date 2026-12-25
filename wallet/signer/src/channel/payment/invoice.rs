@@ -8,7 +8,7 @@ const CENT: u128 = 1_000_000;
 const DAY: u64 = 86_400_000;
 const INVOICE_SECONDS: u64 = 900;
 const ADD_AUTHORIZATION_MS: u64 = 30 * 60_000;
-const CASH_OUT_AUTHORIZATION_MS: u64 = 10 * 60_000;
+const CASH_OUT_AUTHORIZATION_MS: u64 = INVOICE_SECONDS * 1000;
 const FEE_RATE: u128 = 5; // per thousand, also capped by the exact reviewed debit
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl Transfer {
         let (payment_hash, hash_algorithm, expires_at_ms) = if let Some(q) = &quote {
             q.check(amount, now)?;
             let (invoice, end) = verify(&q.invoice, units, mint_key, None)?;
-            if invoice.data.timestamp > u128::from(now + 30_000) || end <= now {
+            if invoice.data.timestamp > u128::from(now) + 30_000 || end <= now {
                 return Err(INVALID);
             }
             (
@@ -153,7 +153,9 @@ impl Transfer {
             secret,
             invoice: None,
             prepared: None,
+            melt: None,
             accepted: None,
+            refunds: Vec::new(),
             status: Status::Preparing,
             released: false,
             balanced: false,
@@ -219,7 +221,7 @@ impl Transfer {
             || invoice.hash_algorithm() != Some(&self.terms.hash_algorithm)
             || invoice.final_tlc_minimum_expiry_delta() != Some(&DAY)
             || invoice.expiry_time().map(|t| t.as_secs()) != Some(INVOICE_SECONDS)
-            || invoice.data.timestamp > u128::from(now + 30_000)
+            || invoice.data.timestamp > u128::from(now) + 30_000
             || data != invoice.into()
             || self.invoice.as_ref().is_some_and(|s| *s != address)
         {

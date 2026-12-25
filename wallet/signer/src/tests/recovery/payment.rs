@@ -6,6 +6,10 @@ async fn step(private: &[u8], command: Value) -> Result<Transition> {
 }
 
 async fn after_expiry(private: &[u8], command: Value) -> Result<Transition> {
+    at_time(private, command, TIME + 1_500).await
+}
+
+async fn at_time(private: &[u8], command: Value, now: u64) -> Result<Transition> {
     let action = json!({"kind":"payment","command":command});
     let request = json!({"type":"channel","expected":checkpoint(private),"action":action});
     Box::pin(run(
@@ -13,7 +17,7 @@ async fn after_expiry(private: &[u8], command: Value) -> Result<Transition> {
         PROFILE,
         &hex::encode(node().0),
         &request.to_string(),
-        TIME + 1_500,
+        now,
     ))
     .await
 }
@@ -59,7 +63,7 @@ async fn expired_refund(
     poll: impl Fn(&Value, &Value) -> Value,
     payout: &Value,
     refund: &Value,
-) {
+) -> (Vec<u8>, Value) {
     let mut failed = inflight.clone();
     failed["status"] = json!("Failed");
     failed["failed_error"] = json!("InvoiceExpired");
@@ -127,6 +131,89 @@ async fn expired_refund(
     assert_eq!(result["identity"]["balances"]["local"], "1000000");
     let finish = json!({"kind":"finish","id":request["id"],"prepared":request["prepared"]});
     after_expiry(&cleared.private, finish).await.unwrap();
+    (pending.private.to_vec(), actor)
+}
+
+// Rebuild each lane with the SDK and restore the signer between updates.
+// The session survives the cancelled attempt. A second debit must not.
+async fn retried(
+    mut snapshot: Vec<u8>,
+    mut row: Value,
+    mut reply: Value,
+    poll: impl Fn(&Value, &Value) -> Value,
+    retry: Value,
+) {
+    reply["status"] = json!("Created");
+    let restarted = step(&snapshot, poll(&reply, &row)).await.unwrap();
+    snapshot = restarted.private.to_vec();
+    row["pending_tlcs"]
+        .as_array_mut()
+        .unwrap()
+        .push(retry["tlc"].clone());
+    for (i, v) in retry["vectors"].as_array().unwrap().iter().enumerate() {
+        if i == 1 {
+            reply["status"] = json!("Inflight");
+        }
+        if i == 4 {
+            reply["status"] = json!("Success");
+            reply["payment_preimage"] = json!(Hash256::from([41; 32]));
+        }
+        let mut request = poll(&reply, &row);
+        request["evidence"]["node"]["signing"] = json!(v["status"].to_string());
+        let update = step(&snapshot, request)
+            .await
+            .unwrap_or_else(|e| panic!("retry {i}: {e}"));
+        snapshot = update.private.to_vec();
+        row["latest_commitment_transaction_hash"] = v["latest"].clone();
+    }
+    row["pending_tlcs"].as_array_mut().unwrap().pop();
+    row["local_balance"] = json!("0x0");
+    row["remote_balance"] = json!("0xf4240");
+    let credited = step(&snapshot, poll(&reply, &row)).await.unwrap();
+    assert_eq!(output(&credited)["identity"]["payment"]["balanced"], true);
+    assert_eq!(
+        output(&credited)["identity"]["payment"]["signedUpdates"],
+        16
+    );
+}
+
+async fn cancelled_invoice(
+    snapshot: &[u8],
+    mut row: Value,
+    mut reply: Value,
+    poll: impl Fn(&Value, &Value) -> Value,
+    refund: Value,
+) {
+    let mut saved = snapshot.to_vec();
+    reply["status"] = json!("Cancelled");
+    for v in &refund["vectors"].as_array().unwrap()[4..] {
+        let mut request = poll(&reply, &row);
+        request["evidence"]["node"]["signing"] = json!(v["status"].to_string());
+        let update = step(&saved, request).await.unwrap();
+        saved = update.private.to_vec();
+        row["latest_commitment_transaction_hash"] = v["latest"].clone();
+    }
+    row["pending_tlcs"][0]["status"] = json!({"Inbound":"RemoveAckConfirmed"});
+    let mut wrong = row.clone();
+    wrong["pending_tlcs"][0]["id"] = json!("0x1");
+    assert!(step(&saved, poll(&reply, &wrong)).await.is_err());
+    let request = poll(&reply, &row);
+    let credited = step(&saved, request.clone()).await.unwrap();
+    assert_eq!(output(&credited)["identity"]["payment"]["balanced"], true);
+    assert_eq!(output(&credited)["identity"]["payment"]["released"], false);
+    let finish = json!({"kind":"finish","id":request["id"],"prepared":request["prepared"]});
+    let finished = step(&credited.private, finish).await.unwrap();
+    let point = next(
+        &finished.private,
+        reconcile(
+            &request["evidence"]["chain"]["observation"],
+            &request["evidence"]["node"],
+            false,
+        ),
+        "ChannelReady",
+    )
+    .await;
+    assert!(checkpoint(&point.private)["problem"].is_null());
 }
 
 pub(super) async fn roundtrip(
@@ -182,7 +269,7 @@ pub(super) async fn roundtrip(
         let initial = step(&snapshot, start.clone()).await.unwrap();
         assert_eq!(
             output(&initial)["identity"]["payment"]["expires"],
-            TIME + if inbound { 600_000 } else { 1_000 }
+            TIME + if inbound { 900_000 } else { 1_000 }
         );
         assert!(step(&initial.private, start).await.is_err());
         let params = output(&initial)["value"].clone();
@@ -221,15 +308,6 @@ pub(super) async fn roundtrip(
         let discard = json!({"kind":"discard","id":id});
         let discarded = step(&review.private, discard.clone()).await.unwrap();
         assert_eq!(output(&discarded)["identity"]["payment"]["finished"], true);
-        if !inbound {
-            Box::pin(payout::withdraw(
-                &review.private,
-                &row,
-                observation,
-                commitment,
-            ))
-            .await;
-        }
         Box::pin(interrupted_handoff(
             &review.private,
             &discarded.private,
@@ -246,6 +324,24 @@ pub(super) async fn roundtrip(
         let authorized = step(&review.private, dispatch.clone()).await.unwrap();
         assert!(step(&authorized.private, discard).await.is_err());
         if !inbound {
+            Box::pin(payout::withdraw(
+                &authorized.private,
+                &row,
+                observation,
+                commitment,
+            ))
+            .await;
+            let mut announced = row.clone();
+            announced["pending_tlcs"] = json!([test["tlc"]]);
+            announced["pending_tlcs"][0]["status"] = json!({"Outbound":"LocalAnnounced"});
+            announced["offered_tlc_balance"] = test["tlc"]["amount"].clone();
+            Box::pin(payout::withdraw(
+                &authorized.private,
+                &announced,
+                observation,
+                commitment,
+            ))
+            .await;
             let sent = output(&authorized)["value"].clone();
             assert_eq!(sent["dry_run"], false);
             assert_eq!(sent["trampoline_hops"], json!([node()]));
@@ -254,7 +350,41 @@ pub(super) async fn roundtrip(
         }
         assert!(step(&authorized.private, dispatch).await.is_err());
         snapshot = authorized.private.to_vec();
+        let handoff = json!({"kind":"handoff_melt","id":id,"prepared":commit});
+        if inbound {
+            assert_eq!(
+                output(&authorized)["identity"]["payment"]["melt"]["state"],
+                "reserved"
+            );
+            assert!(after_expiry(&snapshot, handoff.clone()).await.is_err());
+            let mut wrong = handoff.clone();
+            wrong["prepared"] = json!("01".repeat(32));
+            assert!(step(&snapshot, wrong).await.is_err());
+            let handed = step(&snapshot, handoff.clone()).await.unwrap();
+            assert_eq!(
+                output(&handed)["identity"]["payment"]["melt"],
+                json!({"state":"submitted","at":TIME})
+            );
+            snapshot = handed.private.to_vec();
+        }
+        assert!(step(&snapshot, handoff).await.is_err());
         let poll = |r: &Value, row: &Value| json!({"kind":"poll","id":id,"prepared":commit,"result":r.to_string(),"evidence":evidence(row)});
+        for reason in ["Unsent", "SessionAbsent"] {
+            let missing = json!({"payment_hash":test["hash"], "status":reason});
+            let mut absent = poll(&missing, &row);
+            assert_eq!(step(&snapshot, absent.clone()).await.is_ok(), !inbound);
+            absent["evidence"] = Value::Null;
+            assert!(step(&snapshot, absent).await.is_err());
+            let mut other = missing.clone();
+            other["payment_hash"] = json!(Hash256::from([88; 32]));
+            assert!(step(&snapshot, poll(&other, &row)).await.is_err());
+            if !inbound {
+                let retired = step(&snapshot, poll(&missing, &row)).await.unwrap();
+                assert_eq!(output(&retired)["identity"]["payment"]["balanced"], true);
+                assert_eq!(output(&retired)["identity"]["payment"]["status"], "Failed");
+                assert!(step(&retired.private, poll(&reply, &row)).await.is_err());
+            }
+        }
         reply["status"] = json!(if inbound { "Open" } else { "Inflight" });
         let pending = step(&snapshot, poll(&reply, &row)).await.unwrap();
         assert_eq!(output(&pending)["identity"]["payment"]["balanced"], false);
@@ -264,6 +394,31 @@ pub(super) async fn roundtrip(
         for (i, vector) in test["vectors"].as_array().unwrap().iter().enumerate() {
             if i == 4 {
                 if inbound {
+                    let refund = v2::payment::resolution(
+                        material(),
+                        serde_json::from_value(params["payment_hash"].clone()).unwrap(),
+                        TIME,
+                        1_000_000,
+                        Some(0),
+                    );
+                    Box::pin(cancelled_invoice(
+                        &snapshot,
+                        row.clone(),
+                        reply.clone(),
+                        poll,
+                        refund,
+                    ))
+                    .await;
+                    // If the browser never released the preimage, the peer
+                    // can retain an expired TLC after our reserve is paid.
+                    Box::pin(payout::claim_tlc(
+                        &snapshot,
+                        &row,
+                        observation,
+                        &test["locked"],
+                        None,
+                    ))
+                    .await;
                     reply["status"] = json!("Received");
                     let release = poll(&reply, &row);
                     let mut status = release.clone();
@@ -303,11 +458,27 @@ pub(super) async fn roundtrip(
                     expired["status"] = json!("Expired");
                     assert!(step(&repeat.private, poll(&expired, &row)).await.is_err());
                     snapshot = repeat.private.to_vec();
+                    Box::pin(payout::claim_tlc(
+                        &snapshot,
+                        &row,
+                        observation,
+                        &test["locked"],
+                        Some(secret),
+                    ))
+                    .await;
                     reply["status"] = json!("Paid");
                 } else {
+                    Box::pin(payout::claim_tlc(
+                        &snapshot,
+                        &row,
+                        observation,
+                        &test["locked"],
+                        None,
+                    ))
+                    .await;
                     let cancelled =
                         v2::payment::resolution(material(), None, TIME, 1_000_000, Some(0));
-                    Box::pin(expired_refund(
+                    let (saved, actor) = Box::pin(expired_refund(
                         &snapshot,
                         row.clone(),
                         &reply,
@@ -316,6 +487,9 @@ pub(super) async fn roundtrip(
                         &cancelled,
                     ))
                     .await;
+                    let retry =
+                        v2::payment::attempt(material(), None, TIME, 1_000_000, 0, false, 1);
+                    Box::pin(retried(saved, actor, reply.clone(), poll, retry)).await;
                     reply["status"] = json!("Success");
                     reply["payment_preimage"] = json!(Hash256::from([42; 32]));
                     assert!(step(&snapshot, poll(&reply, &row)).await.is_err());
@@ -325,7 +499,15 @@ pub(super) async fn roundtrip(
             let mut request = poll(&reply, &row);
             request["evidence"]["node"]["signing"] = json!(vector["status"].to_string());
             if i == 0 {
-                assert!(after_expiry(&snapshot, request.clone()).await.is_err());
+                // A dispatched melt may outlive the quote, never the invoice.
+                assert_eq!(
+                    after_expiry(&snapshot, request.clone()).await.is_ok(),
+                    inbound
+                );
+                let mut expired = request.clone();
+                expired["evidence"]["node"]["protection"]["protected_until"] =
+                    json!(TIME + 904_000);
+                assert!(at_time(&snapshot, expired, TIME + 900_000).await.is_err());
                 for (field, value) in [
                     ("payment_amount", json!("0x1")),
                     ("inbound", json!(!inbound)),

@@ -106,6 +106,82 @@ impl Journal {
             transaction: tx,
         })
     }
+    // RC2 charges each side the fee it advertised. A peer may reduce its
+    // own CKB output, never the reviewed local payout or either UDT amount.
+    fn with_peer_fee(&self, mut review: CloseReview, tx: &FundingTx) -> Result<CloseReview> {
+        let peer = &self
+            .proposal
+            .as_ref()
+            .and_then(|p| p.opening_context.as_ref())
+            .ok_or(CONFLICT)?
+            .remote_shutdown_script;
+        let index = review
+            .transaction
+            .outputs
+            .iter()
+            .position(|o| o.lock == *peer)
+            .ok_or(CONFLICT)?;
+        if peer == &self.policy.shutdown || tx.outputs.len() != 2 {
+            return Err(CONFLICT);
+        }
+        let capacity = tx.outputs[index].capacity;
+        let remote = &mut review.transaction.outputs[index];
+        review.remote_fee = remote
+            .capacity
+            .value()
+            .checked_sub(capacity.value())
+            .ok_or(CONFLICT)?;
+        remote.capacity = capacity;
+        let total = review
+            .local_fee
+            .checked_add(review.remote_fee)
+            .ok_or(CONFLICT)?;
+        if total == 0 || total > self.policy.max_close_fee || &review.transaction != tx {
+            return Err(CONFLICT);
+        }
+        Ok(review)
+    }
+
+    pub(super) async fn peer_close(
+        &self,
+        state: &State,
+        session: &HostedSession<Transaction>,
+        node: &Node,
+        deps: Vec<CellDep>,
+        now: u64,
+    ) -> Result<CloseReview> {
+        let wire = self.closing_status(state, session, node, now).await?;
+        let ChannelSigningStatus::SignatureRequired {
+            transition: ChannelSigningTransition::SendClosingSigned,
+            content,
+            settlement: None,
+            ..
+        } = wire.status
+        else {
+            return Err(PENDING);
+        };
+        let Musig2SignableContent::CooperativeCloseTransaction { transaction } = content.content
+        else {
+            return Err(CONFLICT);
+        };
+        let mut review = self.close_review(self.policy.commitment_fee_rate, deps)?;
+        let wallet = review
+            .transaction
+            .outputs
+            .iter_mut()
+            .find(|o| o.lock == self.policy.shutdown)
+            .ok_or(CONFLICT)?;
+        wallet.capacity = wallet
+            .capacity
+            .value()
+            .checked_add(review.local_fee)
+            .ok_or(CONFLICT)?
+            .into();
+        review.local_fee = 0;
+        review.fee_rate = 0;
+        self.with_peer_fee(review, &transaction)
+    }
+
     pub(super) async fn sign_close(
         &mut self,
         state: &State,
@@ -114,7 +190,7 @@ impl Journal {
         now: u64,
     ) -> Result<Value> {
         let approval = self.approved_close.as_ref().ok_or(CONFLICT)?;
-        let wire = self.closing_status(state, session, node, now).await?;
+        let wire = self.closing_status(state, session, &node, now).await?;
         let ChannelSigningStatus::SignatureRequired {
             request_id,
             transition: ChannelSigningTransition::SendClosingSigned,
@@ -134,10 +210,21 @@ impl Journal {
             .v2
             .as_ref()
             .is_none_or(|v| v.channel_id != wire.channel_id)
-            || transaction != &approval.transaction
         {
             return Err(CONFLICT);
         }
+        let remote_fee = if transaction == &approval.transaction {
+            approval.remote_fee
+        } else {
+            if approval.remote_fee != 0 || approval.local_fee == 0 {
+                return Err(CONFLICT);
+            }
+            self.with_peer_fee(
+                self.close_review(approval.fee_rate, approval.transaction.cell_deps.clone())?,
+                transaction,
+            )?
+            .remote_fee
+        };
         let digest = fiber_types::blake2b_hash_with_salt(
             &serde_json::to_vec(&(&approval, &wire)).map_err(|_| INVALID)?,
             b"fibernuts-close/v1",
@@ -157,9 +244,9 @@ impl Journal {
             .await
             .map_err(|_| CONFLICT)?
             .authorize_close(CloseAuthorization {
-                fee: approval.local_fee,
+                fee: approval.local_fee.checked_add(remote_fee).ok_or(CONFLICT)?,
                 local_fee_share: approval.local_fee,
-                remote_fee_share: approval.remote_fee,
+                remote_fee_share: remote_fee,
             })
             .await
             .map_err(|_| CONFLICT)?;

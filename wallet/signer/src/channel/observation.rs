@@ -233,24 +233,33 @@ impl Journal {
             self.retire_refunds(row);
         }
         if let Some(row) = all.as_ref() {
-            if !self.matches_actor(state, row)? || !clear(row) {
-                return Err(CONFLICT);
-            }
             if self.point.stage == Closed {
                 let ChannelState::Closed(flags) = row.state else {
                     return Err(CONFLICT);
                 };
-                if !matches!(
-                    flags.0,
-                    CloseFlags::COOPERATIVE
-                        | CloseFlags::UNCOOPERATIVE_LOCAL
-                        | CloseFlags::UNCOOPERATIVE_REMOTE
-                ) || row.shutdown_transaction_hash != self.spend.map(|h| h.0.into())
+                let confirmed = self
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|e| e.get("wallet_rusd").is_some());
+                let valid = if flags.0 == CloseFlags::COOPERATIVE {
+                    clear(row) && self.matches_actor(state, row)?
+                } else {
+                    force_flags(flags)
+                        && (confirmed || flags.0 & CloseFlags::WAITING_ONCHAIN_SETTLEMENT == 0)
+                        && inventory::matches_binding(state, self.bound(state)?, row)
+                        && self.closed_balances(row)?
+                };
+                if !valid
+                    || row.shutdown_transaction_hash != self.spend.map(|h| h.0.into())
                     || pending.is_some()
+                    || row.failure_detail.is_some()
                 {
                     return Err(CONFLICT);
                 }
                 return Ok(());
+            }
+            if !self.matches_actor(state, row)? || !clear(row) {
+                return Err(CONFLICT);
             }
         }
         if let Some(row) = pending {
@@ -270,6 +279,13 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+fn force_flags(flags: CloseFlags) -> bool {
+    matches!(
+        flags.0 & !CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE
+    )
 }
 
 pub(super) fn clear(row: &Channel) -> bool {
@@ -444,6 +460,18 @@ impl Journal {
         session: &HostedSession<Transaction>,
         spend: &Mined,
     ) -> Result<fiber_lsp_sdk::RecoveryRecord> {
+        let (record, penalty) = self.identify_spend(session, spend).await?;
+        if penalty {
+            return Err(CONFLICT);
+        }
+        Ok(record)
+    }
+
+    async fn identify_spend(
+        &self,
+        session: &HostedSession<Transaction>,
+        spend: &Mined,
+    ) -> Result<(fiber_lsp_sdk::RecoveryRecord, bool)> {
         spend.check()?;
         let signer = session
             .channel_signer(self.binding()?.channel_id.into())
@@ -460,20 +488,19 @@ impl Journal {
             .rev()
             .find(|r| fiber_types::compute_tx_message(&r.transaction) == message)
             .ok_or(CONFLICT)?;
-        if self
-            .commitment(session, record.reference.for_remote)
-            .await?
-            != record.reference.tx_hash.into()
-            || signer
-                .revocation_records()
-                .await
-                .map_err(|_| CONFLICT)?
-                .iter()
-                .any(|rev| rev.context.revoked == record.reference)
-        {
+        if !record.reference.for_remote && record.complete_signature.is_none() {
             return Err(CONFLICT);
         }
-        Ok(record)
+        // A newer signed state does not revoke its predecessor. The durable
+        // revocation receipt determines whether a peer spend is a breach.
+        let revoked = signer.revocation_records().await.map_err(|_| CONFLICT)?;
+        let penalty = revoked
+            .iter()
+            .find(|r| r.context.revoked == record.reference);
+        if penalty.is_some_and(|r| !record.reference.for_remote || r.signature.is_none()) {
+            return Err(CONFLICT);
+        }
+        Ok((record, penalty.is_some()))
     }
 
     pub(super) async fn check_exit(
@@ -685,7 +712,15 @@ impl Journal {
                     return Ok(Value::Null);
                 }
                 let outpoint = point(binding.funding_tx_hash, 0)?;
-                let row = node.map(|n| n.row(self, state)).transpose();
+                let row = node
+                    .map(|n| {
+                        if spend.is_some() {
+                            n.bound_row(self, state)
+                        } else {
+                            n.row(self, state)
+                        }
+                    })
+                    .transpose();
                 if let Some(spend) = spend {
                     spend.check()?;
                     if live.is_some()
@@ -710,14 +745,18 @@ impl Journal {
                                 .await
                         }
                         Err(e) => Err(e),
-                        _ => Ok(false),
+                        _ => Ok(None),
                     };
-                    let paid = settled == Ok(true);
+                    let paid = matches!(settled, Ok(Some(_)));
                     if self.spend.is_none() || paid {
                         self.evidence =
                             Some(json!({"funding":funding.anchor(),"spend":spend.anchor(),
                             "settlements":settlements.iter().map(Mined::anchor).collect::<Vec<_>>(),
                             "sponsors":sponsors.iter().map(Mined::anchor).collect::<Vec<_>>() }));
+                    }
+                    if let Ok(Some(amount)) = settled {
+                        self.evidence.as_mut().ok_or(CONFLICT)?["wallet_rusd"] =
+                            json!(amount.to_string());
                     }
                     let first_spend = self.spend.replace(spend.hash).is_none();
                     let revision = self.point.revision;
@@ -787,6 +826,23 @@ impl Journal {
                             }
                         }
                         (Some(_), Ok(Some(r)))
+                            if stage == ChannelReady
+                                && matches!(r.state,
+                            ChannelState::ShuttingDown(flags) if flags.0 & fiber_json_types::ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION == 0)
+                                && clear(&r)
+                                && r.shutdown_transaction_hash.is_none()
+                                && r.failure_detail.is_none()
+                                && !self.payment_pending()
+                                && self.exit(session).await.is_ok_and(|h| {
+                                    r.latest_commitment_transaction_hash == Some(h.0.into())
+                                }) =>
+                        {
+                            (
+                                ChannelReady,
+                                Some(Problem::Recoverable(Reason::PeerClosing)),
+                            )
+                        }
+                        (Some(_), Ok(Some(r)))
                             if matches!(
                                 r.state,
                                 ChannelState::ShuttingDown(_) | ChannelState::Closed(_)
@@ -810,20 +866,14 @@ impl Journal {
         spend: &Mined,
         settlements: &[Mined],
         sponsors: &[Mined],
-    ) -> Result<bool> {
+    ) -> Result<Option<u128>> {
         let ChannelState::Closed(flags) = row.state else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !matches!(
-            flags.0,
-            CloseFlags::COOPERATIVE
-                | CloseFlags::UNCOOPERATIVE_LOCAL
-                | CloseFlags::UNCOOPERATIVE_REMOTE
-        ) || row.shutdown_transaction_hash != Some(spend.hash.0.into())
-            || !clear(row)
+        if row.shutdown_transaction_hash != Some(spend.hash.0.into())
             || row.failure_detail.is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let ctx = self
             .proposal
@@ -832,7 +882,9 @@ impl Journal {
             .ok_or(CONFLICT)?;
         if flags.0 == CloseFlags::COOPERATIVE {
             let tx = &spend.transaction;
-            if !settlements.is_empty()
+            if (row.local_balance, row.remote_balance) != self.balances()?
+                || !clear(row)
+                || !settlements.is_empty()
                 || !sponsors.is_empty()
                 || tx.inputs.len() != 1
                 || tx.inputs[0].since.value() != 0
@@ -866,13 +918,17 @@ impl Journal {
                     .and_then(|(x, y)| x.checked_add(y))
                     .is_some_and(|fee| fee <= self.policy.max_close_fee)
                 {
-                    return Ok(true);
+                    return Ok(Some(row.local_balance));
                 }
             }
             return Err(CONFLICT);
         }
-        let remote = flags.0 == CloseFlags::UNCOOPERATIVE_REMOTE;
-        if self.published(session, spend).await?.reference.for_remote != remote {
+        let remote = flags.0 & CloseFlags::UNCOOPERATIVE_REMOTE != 0;
+        let (record, penalty) = self.identify_spend(session, spend).await?;
+        if !force_flags(flags)
+            || record.reference.for_remote != remote
+            || !self.closed_balances(row)?
+        {
             return Err(CONFLICT);
         }
         let mut parents = HashMap::new();
@@ -891,7 +947,7 @@ impl Journal {
         for (index, tx) in std::iter::once(spend).chain(settlements).enumerate() {
             tx.check()?;
             if tx.confirmations < self.policy.confirmations {
-                return Ok(false);
+                return Ok(None);
             }
             // Each residual commitment is a distinct obligation. A repeated
             // transaction or unrelated wallet output cannot satisfy it twice.
@@ -956,14 +1012,45 @@ impl Journal {
         let mut required = ctx
             .local_reserved_ckb_amount
             .saturating_sub(self.policy.max_close_fee);
-        if let Some((_, signed)) = &self.payout_signature {
+        let mut withdrew_balance = false;
+        let mut remaining_tlc = false;
+        let mut reviewed_fee = 0u64;
+        for signed in self
+            .earlier_payouts
+            .iter()
+            .chain(self.payout_signature.iter().map(|(_, p)| p.as_ref()))
+        {
             let approved = &signed.signed_transaction;
             if !settlements
                 .iter()
                 .any(|tx| tx.hash == funding::hash(approved))
             {
-                return Ok(false);
+                continue;
             }
+            if let [_, sponsor] = &approved.inputs[..] {
+                // A TLC claim only returns the extra wallet input, less its
+                // reviewed fee. It cannot discharge the channel reserve.
+                let point = &sponsor.previous_output;
+                let cost = parents
+                    .get(&point.tx_hash.0)
+                    .and_then(|p| p.transaction.outputs.get(point.index.value() as usize))
+                    .and_then(|out| {
+                        out.capacity
+                            .value()
+                            .checked_sub(approved.outputs.last()?.capacity.value())
+                    })
+                    .filter(|fee| *fee <= self.policy.max_close_fee)
+                    .ok_or(CONFLICT)?;
+                reviewed_fee = reviewed_fee.checked_add(cost).ok_or(INVALID)?;
+                continue;
+            }
+            withdrew_balance = true;
+            remaining_tlc = approved
+                .witnesses
+                .first()
+                .and_then(|w| w.as_bytes().get(17))
+                .copied()
+                != Some(0);
             // RC2 leaves exactly the occupied capacity for the last party,
             // which can be less than its opening reserve. Only the exact
             // authorized withdrawal of that mined residual can use this floor.
@@ -974,18 +1061,56 @@ impl Journal {
                 required = output.capacity.value();
             }
         }
-        Ok(pending.is_empty()
-            && paid == row.local_balance
-            && capacity
-                .checked_sub(sponsored)
-                .is_some_and(|net| net >= required))
+        if capacity
+            .checked_sub(sponsored)
+            .is_none_or(|net| net < required.saturating_sub(reviewed_fee))
+        {
+            return Ok(None);
+        }
+        if penalty {
+            // A valid punishment pays the whole revoked channel to our lock.
+            // Never sign a normal withdrawal for a revoked commitment.
+            let total = ctx
+                .local_amount
+                .checked_add(ctx.remote_amount)
+                .ok_or(INVALID)?;
+            return Ok(
+                (paid == total && pending.is_empty() && settlements.len() == 1).then_some(paid),
+            );
+        }
+        let data = &record.settlement.data;
+        if data.tlcs.len() > 1 {
+            return Err(CONFLICT);
+        }
+        let exact = paid == data.local_amount;
+        let with_tlc = data
+            .tlcs
+            .first()
+            .is_some_and(|t| data.local_amount.checked_add(t.payment_amount) == Some(paid));
+        if !(exact || with_tlc) || (self.payout_signature.is_some() && !withdrew_balance) {
+            return Ok(None);
+        }
+        // The SDK permits a balance unlock with a remaining TLC only after
+        // expiry. An unreleased incoming payment now belongs to the peer.
+        // Keep watching every outbound refund or released payment still due.
+        let peer_only = data.tlcs.first().is_some_and(|tlc| {
+            tlc.tlc_id.is_received() == record.reference.for_remote
+                && !self.released_invoice(tlc.payment_hash)
+        });
+        let claim_due = remaining_tlc && !with_tlc && !peer_only && !pending.is_empty();
+        if (!pending.is_empty() || flags.0 & CloseFlags::WAITING_ONCHAIN_SETTLEMENT != 0)
+            && (!withdrew_balance || pending.len() > 1 || claim_due)
+        {
+            return Ok(None);
+        }
+        Ok(Some(paid))
     }
 
     pub(super) async fn closing_status(
         &self,
         state: &State,
         session: &HostedSession<Transaction>,
-        node: Node,
+        node: &Node,
         now: u64,
     ) -> Result<GetChannelSigningStatusResult> {
         let row = node.row(self, state)?;
@@ -1024,12 +1149,22 @@ impl Journal {
     ) -> Result<Value> {
         let row = node.row(self, state)?;
         let retry = self.point.stage == Closing && self.close.is_some() && !self.close_ack;
+        let escalating = force && self.escalating();
+        let exit = self.exit(session).await?;
+        let stalled = force
+            && matches!(row.state, ChannelState::ShuttingDown(flags)
+            if flags.0 & fiber_json_types::ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION == 0)
+            && clear(&row)
+            && row.failure_detail.is_none()
+            && row.shutdown_transaction_hash.is_none()
+            && row.latest_commitment_transaction_hash == Some(exit.0.into());
         if !(self.point.stage == ChannelReady
             || (force && self.point.stage == ChannelPending)
-            || retry)
+            || retry
+            || escalating)
             || self.spend.is_some()
             || self.point.problem == Some(Problem::Recoverable(Reason::ChainConflict))
-            || !live_exit(&row, self.exit(session).await?)
+            || !(live_exit(&row, exit) || stalled)
             || (!force
                 && (fee_rate == 0
                     || fee_rate > self.policy.max_close_fee_rate
@@ -1047,8 +1182,12 @@ impl Journal {
             params["close_script"] = json!(self.policy.shutdown);
             params["fee_rate"] = json!(format!("0x{fee_rate:x}"));
         }
-        if self.close.as_ref().is_some_and(|saved| *saved != params) {
+        if !escalating && self.close.as_ref().is_some_and(|saved| *saved != params) {
             return Err(CONFLICT);
+        }
+        if escalating {
+            self.close_ack = false;
+            self.point.bump()?;
         }
         self.close = Some(params.clone());
         self.point.advance(Closing, None)?;

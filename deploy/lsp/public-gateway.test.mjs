@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -11,10 +12,12 @@ import { WebSocketServer } from "ws";
 import { JsonRpcTransformers } from "@ckb-ccc/core/advanced";
 import { provider } from "../../wallet/src/hosted/provider.ts";
 import { acceptor, temporaryId } from "./acceptor.mjs";
-import { independentChain, liquidity, monitor, observe } from "./protection.mjs";
-import { publicGateway } from "./public-gateway.mjs";
+import { independentChain } from "./chain-observer.mjs";
+import { liquidity, monitor, observe } from "./protection.mjs";
+import { publicGateway, webService } from "./public-gateway.mjs";
 import { waitForSigning } from "./signing-events.mjs";
 import { initialize, selfService } from "./self-service.mjs";
+import { database } from "./tenant-registry.mjs";
 import { asset, genesis } from "./tenant-scope.mjs";
 
 const random = (bytes = 32) => randomBytes(bytes).toString("hex");
@@ -27,7 +30,7 @@ test("a loopback signing subscription only wakes on this tenant channel and clos
   await once(server, "listening");
   t.after(() => server.close());
   const token = random(), channel_id = "0x" + random();
-  for (const mode of ["pending", "disconnect", "other channel"]) {
+  for (const mode of ["pending", "cleared", "removed", "disconnect", "other channel"]) {
     const connection = once(server, "connection");
     const event = waitForSigning(channel_id, token, server.address().port);
     const [ws, request] = await connection;
@@ -45,12 +48,14 @@ test("a loopback signing subscription only wakes on this tenant channel and clos
         type: "channel_signing", data: { channel_id: id, status: { type } },
       } },
     }));
-    notify(channel_id, "sub", "NoSignatureRequired");
+    if (mode === "cleared") notify(channel_id, "sub", "NoSignatureRequired");
+    if (mode === "removed") ws.send(JSON.stringify({ jsonrpc: "2.0", method: "subscribe",
+      params: { subscription: "sub", result: { type: "removed", data: { channel_id } } } }));
     notify(channel_id, "other", "SignatureRequired");
     notify("0x" + random(), "sub", "SignatureRequired");
     if (mode === "pending") notify(channel_id, "sub", "SignatureRequired");
     if (mode === "disconnect") ws.terminate();
-    assert.equal(await event, mode === "pending");
+    assert.equal(await event, ["pending", "cleared", "removed"].includes(mode));
     await closed;
   }
 });
@@ -85,6 +90,104 @@ test("signup requires the existing ledger, limits registrations and preserves ch
   assert.throws(() => restart.challenge({ binding: random() }), { status: 503 });
 });
 
+test("a separate SQLite writer can finish while the gateway waits on the accounts ledger", async t => {
+  const dir = directory(t);
+  initialize(dir);
+  const service = selfService({ dir, site });
+  t.after(() => service.close());
+  const writer = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("BEGIN EXCLUSIVE");
+    process.stdout.write("locked");
+    setTimeout(() => { db.exec("COMMIT"); db.close(); }, 150);
+  `, join(dir, "accounts.sqlite")]);
+  const done = once(writer, "exit");
+  await once(writer.stdout, "data");
+  const binding = random();
+  assert.equal(service.challenge({ binding }).binding, binding);
+  assert.equal((await done)[0], 0);
+});
+
+test("idle sweep skips unresolved work and continues past an RC2 busy veto", async t => {
+  const dir = directory(t);
+  initialize(dir);
+  const accounts = database(join(dir, "accounts.sqlite"));
+  const tenants = [];
+  const evicted = [];
+  for (const state of ["busy", "aborted", "expired", "online", "unresolved", "opening"]) {
+    const tenant = random(), root = "03" + random(), channel_id = "0x" + random();
+    accounts.prepare("INSERT INTO accounts VALUES(?,?,?,?,?)").run(tenant, random(), random(), JSON.stringify({ root }), "{}");
+    const local = database(join(dir, tenant + ".sqlite"));
+    local.exec("CREATE TABLE openings(channel TEXT,expires INTEGER); CREATE TABLE retired_channels(channel TEXT PRIMARY KEY)");
+    const bound = !["opening", "expired"].includes(state);
+    local.prepare("INSERT INTO openings VALUES(?,?)").run(bound ? channel_id : null, state === "opening" ? Date.now() + 3_600_000 : 0);
+    if (bound && state !== "unresolved") local.prepare("INSERT INTO retired_channels VALUES(?)").run(channel_id);
+    local.close();
+    tenants.push({ tenant_id: tenant, root_signer_pubkey: root, runtime_status: "active",
+      channels: bound ? [{ channel_id, online: state === "online" }] : [] });
+  }
+  accounts.close();
+  const service = selfService({ dir, site, async rpc(name, params) {
+    if (name === "lsp_list_tenants") return { tenants };
+    assert.equal(name, "lsp_evict_tenant");
+    evicted.push(params.tenant_id);
+    if (evicted.length === 1) throw new Error("busy");
+  } });
+  t.after(() => service.close());
+  await service.idle();
+  assert.deepEqual(evicted, []);
+  await service.idle(Date.now() + 901_000);
+  assert.deepEqual(evicted, tenants.slice(0, 3).map(t => t.tenant_id));
+});
+
+async function listen(t, server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return (path, { method = "POST", origin = site, body = "{}", headers = {} } = {}) =>
+    new Promise((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1", port: server.address().port, method, path, agent: false,
+        headers: { Host: new URL(provider.origin).host, ...(origin && { Origin: origin }), "Content-Type": "application/json", ...headers },
+      }, res => {
+        let data = "";
+        res.on("data", chunk => { data += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode, data, headers: res.headers }));
+      });
+      req.on("error", reject);
+      req.end(method === "POST" ? body : "");
+    });
+}
+
+test("health and payment coverage remain available while public requests are busy", { timeout: 10_000 }, async t => {
+  const full = Promise.withResolvers(), finish = Promise.withResolvers();
+  let count = 0;
+  const call = await listen(t, webService({
+    site, origin: provider.origin, info: async () => ({}),
+    routes: {
+      "/internal/coverage": async () => ({}),
+      "/v1/protection": async () => {
+        if (++count === 24) full.resolve();
+        await finish.promise;
+        return {};
+      },
+    },
+  }));
+  const internal = { origin: null, headers: { Host: "127.0.0.1:8095" } };
+  const clients = Array.from({ length: 24 }, () => call("/v1/protection"));
+  try {
+    // Fail promptly if an ordinary request was refused before the queue filled.
+    assert.equal(await Promise.race([full.promise, ...clients]), undefined);
+    assert.equal((await call("/v1/info", { method: "GET" })).status, 429);
+    assert.equal((await call("/healthz", { method: "GET", origin: null })).status, 200);
+    assert.equal((await call("/internal/coverage", internal)).status, 200);
+  } finally {
+    finish.resolve();
+    assert.ok((await Promise.all(clients)).every(reply => reply.status === 200));
+  }
+});
+
 test("public HTTP routes pin the browser and never expose internal RPC or error details", async t => {
   const dir = directory(t);
   initialize(dir);
@@ -96,28 +199,14 @@ test("public HTTP routes pin the browser and never expose internal RPC or error 
     },
     coverage() {}, accept() {}, rpc: () => assert.fail("No authenticated request"),
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const call = (path, { method = "POST", origin = site, body = "{}", headers = {} } = {}) =>
-    new Promise((resolve, reject) => {
-      const req = request({
-        host: "127.0.0.1", port: server.address().port, method, path, agent: false,
-        headers: { Host: new URL(provider.origin).host, Origin: origin, "Content-Type": "application/json", ...headers },
-      }, res => {
-        let data = "";
-        res.on("data", chunk => { data += chunk; });
-        res.on("end", () => resolve({ status: res.statusCode, data, headers: res.headers }));
-      });
-      req.on("error", reject);
-      req.end(method === "POST" ? body : "");
-    });
+  const call = await listen(t, server);
   const path = "/v1/challenge";
   const binding = random();
   const result = await call(path, { body: JSON.stringify({ binding }) });
   assert.equal(result.status, 200);
   assert.equal(result.headers["access-control-allow-origin"], site);
   assert.equal(result.headers["cache-control"], "no-store");
+  assert.equal(result.headers["access-control-max-age"], "600");
   assert.equal(JSON.parse(result.data).binding, binding);
   assert.equal((await call(path, { method: "OPTIONS" })).status, 204);
   for (const p of ["/", "/rpc", "/internal/coverage", path + "?q=1"]) assert.equal((await call(p)).status, 404);
@@ -133,6 +222,8 @@ test("public HTTP routes pin the browser and never expose internal RPC or error 
   assert.equal(unavailable.data, "{}");
   for (let i = 0; i < 30; i++) await call(path);
   assert.equal((await call(path)).status, 429);
+  up = true;
+  assert.equal((await call("/healthz", { method: "GET" })).status, 200);
 });
 
 test("only a matching private RUSD offer can receive a zero-RUSD acceptance", async () => {
@@ -184,6 +275,28 @@ test("the largest available single route is measured independently in each direc
     { pending_tlcs: [{ ...removed, payment_hash: null }] }]) {
     assert.deepEqual(liquidity([row, { ...refunded, ...change }]), { outbound: "80", inbound: "3" });
   }
+});
+
+test("the monitor paginates skewed indexers and requires agreement about a live recovery cell", async () => {
+  const out_point = { tx_hash: "0x" + random(), index: "0x0" };
+  const output = { type: null, lock: wallet, capacity: "0x500000000" };
+  const candidate = { out_point, output, output_data: "0x", block_number: "0xa", tx_index: "0x1" };
+  let spent = false, pages = 0;
+  const check = () => independentChain(async (url, method, params) => {
+    if (method === "get_live_cell") {
+      assert.deepEqual(params, [out_point, true, true]);
+      if (spent && url === provider.rpc) return { status: "dead" };
+      return { status: "live", cell: { output, data: { content: "0x" } } };
+    }
+    assert.equal(method, "get_cells");
+    pages++;
+    if (url === provider.rpc && !params[3]) return { objects: Array(64).fill({ ...candidate, tx_index: "0x0" }), last_cursor: "0x01" };
+    return { objects: [candidate] };
+  }).recovery(wallet, { inputs: [] });
+  await check();
+  assert.equal(pages, 3);
+  spent = true;
+  await assert.rejects(check(), { status: 503 });
 });
 
 test("the observer refuses stale, wrong-network or conflicting chain views", async () => {
@@ -243,6 +356,9 @@ test("a protection lease requires a bound live output, adequate recovery and no 
   const returned = { ...row, offered_tlc_balance: "0x0", received_tlc_balance: "0x0",
     pending_tlcs: [{ ...removed, status: { Inbound: "RemoveAckConfirmed" } }] };
   assert.equal((await observe(watch, [returned], chain)).committed, true);
+  const newer = { ...removed, status: { Inbound: "Committed" }, id: "0x2", expiry: Date.now() + 20_000_000 };
+  assert.equal((await observe(watch, [{ ...returned, received_tlc_balance: newer.amount,
+    pending_tlcs: [...returned.pending_tlcs, newer] }], chain)).committed, true);
   await assert.rejects(observe(watch, [{ ...returned, received_tlc_balance: "0x1" }], chain));
   await observer.poll();
   observer.close();
@@ -251,4 +367,37 @@ test("a protection lease requires a bound live output, adequate recovery and no 
   const restarted = open();
   t.after(() => restarted.close());
   await assert.rejects(restarted.protect(body));
+});
+
+test("both CKB nodes must confirm a local withdrawal descended from the recorded close", async () => {
+  const median = "0x" + Date.now().toString(16);
+  const close = "0x" + random(), alternate = "0x" + random(), block = "0x" + random();
+  const transactions = new Map();
+  function spend(tx_hash, index = "0x0") {
+    const tx = { version: "0x0", cell_deps: [], header_deps: [], witnesses: [],
+      inputs: [{ previous_output: { tx_hash, index }, since: "0x0" }],
+      outputs: [{ capacity: "0x880000000", lock: wallet, type: rusd }], outputs_data: ["0x01" + "00".repeat(15)] };
+    const hash = JsonRpcTransformers.transactionTo(tx).hash();
+    transactions.set(hash, { ...tx, hash });
+    return hash;
+  }
+  const child = spend(close), balance = spend(spend(child)), unrelated = spend(alternate), invalid = spend(child, "0x1");
+  let conflict = false, tip = "0x11";
+  const verify = hashes => independentChain(async (url, method, [param]) => {
+    if (method === "get_block_hash") return param === "0x0" ? genesis : block;
+    if (method === "get_tip_block_number") return tip;
+    if (method === "get_block_median_time") return median;
+    assert.equal(method, "get_transaction");
+    if (!transactions.has(param)) return { tx_status: { status: "rejected" } };
+    return { transaction: transactions.get(param), tx_status: { status: "committed", block_number: "0xf",
+      block_hash: conflict && url === provider.rpc ? alternate : block } };
+  }).withdrawn(close, hashes);
+  assert.ok(await verify([alternate, balance]));
+  assert.equal(await verify([unrelated]), false);
+  await assert.rejects(verify([invalid]), { status: 409 });
+  conflict = true;
+  await assert.rejects(verify([balance]), { status: 503 });
+  conflict = false;
+  tip = "0x10";
+  await assert.rejects(verify([balance]), { status: 503 });
 });
