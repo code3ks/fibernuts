@@ -45,8 +45,12 @@ type LiveCell = { status: string; cell: { output: Cell["output"]; data: { conten
 type Query = [method: string, ...params: unknown[]];
 type Header = { number: string; hash: string };
 interface Mined { transaction: FundingTransaction; hash: string; confirmations: number; block_hash: string }
-interface PaymentScan { receipt: Receipt; funding: Mined; live: Cell; median: number }
-const NEXT_SCAN_MS = 4_000;
+interface PaymentScan { receipt: Receipt; funding: Mined; live: Cell; header: Header; median?: number }
+export function freshPaymentScan(at: number) {
+  const age = Date.now() - at;
+  return age >= 0 && age < 4_000;
+}
+
 type Observation =
   | { type: "absent"; inputs: Cell[] }
   | { type: "pending"; transaction: FundingTransaction }
@@ -459,28 +463,39 @@ export class ChainReader {
       "SignerConflict");
     // A slow signer still needs the current pool and block checks. Only
     // reusing this work on the next turn depends on the elapsed time.
-    next.early = { binding: tip.binding, at: tip.at,
-      scan: await next.paymentCells(binding, tip.header, tip.receipt) };
+    next.early = { binding: tip.binding, at: tip.at, scan: await next.paymentCells(binding, tip) };
     return next;
   }
 
-  private async paymentCells(binding: Binding, header: Header, committed?: Receipt): Promise<PaymentScan> {
+  private async paymentCells(binding: Binding, committed?: { header: Header; receipt: Receipt }): Promise<PaymentScan> {
     hash(binding.funding_tx_hash);
+    const point = { tx_hash: binding.funding_tx_hash, index: "0x0" };
+    const genesis: Query = ["get_block_hash", "0x0"];
+    const pool: Query = ["get_live_cell", point, true, true];
+    let header: Header, receipt: Receipt | null, cell: LiveCell, chain: string, median: number | undefined;
+    let heights: string[] = [], blocks: string[] = [];
+    if (committed) {
+      // Recheck the tip and the immutable transaction's block before releasing a signature.
+      ({ header, receipt } = committed);
+      heights = [...new Set([header.number, receipt.tx_status.block_number!])];
+      let time: string;
+      [chain, cell, time, ...blocks] = await this.read<[string, LiveCell, string, ...string[]]>(
+        genesis, pool, ["get_block_median_time", header.hash],
+        ...heights.map((height): Query => ["get_block_hash", height]));
+      median = quantity(time);
+      check(median > 0, "ChainConflict");
+    } else {
+      // The enrolled outpoint is already known. Only the median time
+      // and the canonical block checks need the first batch's results.
+      [chain, cell, header, receipt] = await this.read<[string, LiveCell, Header, Receipt | null]>(
+        genesis, pool, ["get_tip_header"], ["get_transaction", point.tx_hash]);
+    }
+    check(chain === PUDGE, "ScopeMismatch");
     this.tip = quantity(header?.number);
     check(this.tip > 0, "ChainConflict");
     hash(header.hash);
     this.anchors.clear();
     this.anchors.set(header.number, header.hash);
-    const point = { tx_hash: binding.funding_tx_hash, index: "0x0" };
-    // The funding transaction is immutable at its block hash. Only carry it
-    // forward if the final canonicality check includes that block every time.
-    const heights = committed ? [...new Set([header.number, committed.tx_status.block_number!])] : [];
-    const [source, cell, time, ...blocks] = await this.read<[string | Receipt | null, LiveCell, string, ...string[]]>(
-      committed ? ["get_block_hash", "0x0"] : ["get_transaction", point.tx_hash],
-      ["get_live_cell", point, true, true], ["get_block_median_time", header.hash],
-      ...heights.map((height): Query => ["get_block_hash", height]));
-    if (committed) check(source === PUDGE, "ScopeMismatch");
-    const receipt = committed ?? source;
     check(receipt && typeof receipt === "object", "ChainConflict");
     const funding = this.located(point.tx_hash, receipt);
     const live = this.cell(point, cell);
@@ -489,9 +504,7 @@ export class ChainReader {
     const output = funding.transaction.outputs?.[0];
     check(output && live.data === funding.transaction.outputs_data?.[0] && live.output.capacity === output.capacity &&
       matches(live.output.lock, output.lock) && matches(live.output.type, output.type), "ChainConflict");
-    const median = quantity(time);
-    check(median > 0, "ChainConflict");
-    return { receipt, funding, live, median };
+    return { receipt, funding, live, header, median };
   }
 
   async payment(binding: Binding) {
@@ -502,8 +515,7 @@ export class ChainReader {
     if (early) {
       check(early.binding.channel_id === binding.channel_id && early.binding.funding_tx_hash === binding.funding_tx_hash,
         "SignerConflict");
-      const age = Date.now() - early.at;
-      if (age >= 0 && age < NEXT_SCAN_MS) scan = early.scan;
+      if (freshPaymentScan(early.at)) scan = early.scan;
     }
     // A suspended tab may outlive the entire speculative read. A new scan
     // gets its own deadline while still respecting the original logout signal.
@@ -514,17 +526,15 @@ export class ChainReader {
   }
 
   private async observePayment(binding: Binding, scan?: PaymentScan) {
-    if (!scan) {
-      const [genesis, header] = await this.read<[string, Header]>(["get_block_hash", "0x0"], ["get_tip_header"]);
-      check(genesis === PUDGE, "ScopeMismatch");
-      scan = await this.paymentCells(binding, header);
-    }
-    const { receipt, funding, live, median } = scan;
+    const { receipt, funding, live, header, median: prior } = scan ?? await this.paymentCells(binding);
     const anchors = [...this.anchors];
     const at = Date.now();
     const [tip, cell, ...blocks] = await this.read<[Header, LiveCell, ...string[]]>(
       ["get_tip_header"], ["get_live_cell", live.out_point, true, true],
-      ...anchors.map(([height]): Query => ["get_block_hash", height]));
+      ...anchors.map(([height]): Query => ["get_block_hash", height]),
+      ...(prior === undefined ? [["get_block_median_time", header.hash] as Query] : []));
+    const median = prior ?? quantity(blocks.pop());
+    check(median > 0, "ChainConflict");
     hash(tip?.hash);
     check(quantity(tip.number) >= this.tip && (!this.anchors.has(tip.number) || this.anchors.get(tip.number) === tip.hash) &&
       anchors.every(([, block], i) => blocks[i] === block), "ChainConflict");

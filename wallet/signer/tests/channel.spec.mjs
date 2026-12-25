@@ -209,6 +209,7 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           return { id, jsonrpc: "2.0", result };
         }
         if (url === "https://chain.invalid") {
+          if (window.pauseChain) await window.pauseChain.promise;
           if (window.chainUnavailable) throw new Error("Synthetic chain outage");
           const body = JSON.parse(init.body);
           return Response.json(Array.isArray(body) ? body.map(chainResult) : chainResult(body));
@@ -224,7 +225,16 @@ async function withChannel(baseURL, run, wallet, enrollDevice, payments) {
           window.stopBeforeSignature = false;
           throw new Error("Synthetic disconnect before dispatch");
         }
-        const response = await send(url, init);
+        if (window.legacyGateway && method === "submit_payment_signature") {
+          if ("include_status" in params) throw new Error("Unsupported signature option");
+          window.legacyGateway.signatures++;
+        }
+        let response = await send(url, init);
+        if (window.legacyGateway) {
+          const headers = new Headers(response.headers);
+          headers.delete("FiberNuts-Payment-Receipt");
+          response = new Response(response.body, { headers, status: response.status });
+        }
         if (method === "open_channel_with_external_funding" && response.ok && window.proposalTimeout) {
           window.proposalTimeout = false;
           return Response.json({}, { status: 504 });
@@ -288,6 +298,10 @@ for (const provider of ["rei", "utxoGlobal"]) {
 
 test("a closed channel keeps its original cash-out change recoverable after reload", async ({ baseURL }) => {
   await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "popup", { closeWhileRecovering: true });
+});
+
+test("keyboard funding approval and channel close keep a single action through slow responses", async ({ baseURL }) => {
+  await exerciseSetup(baseURL, await simulatedJoyId(), withChannel, "close");
 });
 
 test("RC2 refunds an interrupted add after a wallet disconnect before the next payment", async ({ baseURL }) => {

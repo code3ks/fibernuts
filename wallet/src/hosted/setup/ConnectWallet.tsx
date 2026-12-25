@@ -104,6 +104,7 @@ export function ConnectWallet({ view, online, compact }: { view: Progress; onlin
       </div>
     </>}
     <Button icon={Wallet} variant={account || compact ? "secondary" : "primary"} disabled={disabled}
+      locked={online && (view.paying === "auto" || view.busy === "check")}
       busy={!account && !!signerInfo} onClick={connect}>{account ? "Switch wallet" : "Connect wallet"}</Button>
     {issue && <p role="alert">{issue}</p>}
   </section>;

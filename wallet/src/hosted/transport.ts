@@ -53,6 +53,7 @@ export async function readJson(response: Response): Promise<unknown> {
 
 export class Transport {
   private snapshots = false;
+  private receipts = false;
 
   constructor(
     private readonly vault: Vault, private readonly profile: HostedProfile, private readonly approval: Approval,
@@ -65,10 +66,32 @@ export class Transport {
     if (!this.snapshots) return null;
     const raw = await this.send("get_payment_status", { operation, channel_id,
       ...(payment && { payment: payment.id, payment_hash: payment.hash }) }, signal);
-    const data = JSON.parse(raw);
-    const { all, pending, signing, tower, online, result } = data ?? {};
+    return this.parseStatus(JSON.parse(raw), channel_id, payment);
+  }
+
+  async submitPaymentSignature(params: { operation: string; channel_id: string; payment: string; payment_hash: string; request: unknown },
+    payment: PaymentView, signal: AbortSignal, until: number) {
+    check(params.payment === payment.id && params.payment_hash === payment.hash, "SignerConflict");
+    const combined = this.receipts;
+    const raw = await this.send("submit_payment_signature", combined ? { ...params, include_status: true } : params, signal, until);
+    const reply = JSON.parse(raw);
+    const receipt = combined ? reply?.receipt : reply;
+    check(receipt && Object.keys(receipt).length === 1 &&
+      (receipt.type === "Applied" || receipt.type === "AlreadyApplied"), "UnknownData");
+    if (!combined) return null;
+    check(Object.keys(reply).length === 2 && reply.status, "UnknownData");
+    return this.parseStatus(reply.status, params.channel_id, payment);
+  }
+
+  private parseStatus(data: unknown, channel_id: string, payment?: PaymentView) {
+    check(data && typeof data === "object", "UnknownData");
+    const { all, pending, signing, tower, online, result } = data as {
+      all?: { channels?: { channel_id: string; state?: { state_name: string } }[] };
+      pending?: { channels?: unknown[] }; signing?: { channel_id: string }; tower?: { channel_id: string };
+      online?: boolean; result?: { invoice?: { data?: { payment_hash: string } }; payment_hash?: string };
+    };
     check(Array.isArray(all?.channels) && Array.isArray(pending?.channels), "UnknownData");
-    const matching = all.channels.filter((row: { channel_id: string }) => row?.channel_id === channel_id);
+    const matching = all.channels.filter(row => row?.channel_id === channel_id);
     check(matching.length === 1 &&
       signing?.channel_id === channel_id && tower?.channel_id === channel_id && typeof online === "boolean" &&
       Object.keys(data).length === (payment ? 6 : 5) && (payment
@@ -221,6 +244,7 @@ export class Transport {
       // Expiry during the commit cannot invalidate an already accepted reply.
       if (method !== "head") await vault.moveCursor({ head: id, pending: null });
       this.snapshots = response.headers.get("FiberNuts-Payment-Status") === "1";
+      this.receipts = this.snapshots && response.headers.get("FiberNuts-Payment-Receipt") === "1";
       return result;
     } catch (error) {
       if (!handedOff && vault.cursor.head === head && vault.cursor.pending === id) {

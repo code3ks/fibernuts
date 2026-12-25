@@ -20,6 +20,7 @@ function provider(view: Progress) {
 
 export function actionLabel(action: Exclude<Action, "connect">, view: Progress) {
   switch (action) {
+    case "check": return view.payment && !view.payment.finished ? "Check channel status" : labels.check;
     case "signIn": return (view.fault ? "Retry sign-in with " : "Sign in with ") + provider(view);
     case "submit": return view.busy === "submit" ? "Submitting funding" : labels.submit;
     case "load": return view.signingUp ? "Refresh sign-in" : labels.load;
@@ -172,7 +173,7 @@ export function guidance(view: Progress, action: Action, isReady: boolean, watch
     case "sync": return ["Confirm the saved approval", "The LSP has not confirmed the new deadline. Retry with the same expiry."];
     case "review": return view.busy === "review"
       ? ["Preparing wallet approval", "Checking the funding inputs and both channel commitments. Your wallet will ask you to sign separately."]
-      : ["Review channel funding", "Continue to sign both channel commitments in this browser. Confirm funding in your wallet within 5 minutes of the proposal."];
+      : ["Review channel funding", "Sign both commitments here. Approve in your wallet within 5 minutes of the proposal."];
     case "wallet": {
       const deadline = view.fundingCheckAt
         ? "Fiber can cancel this proposal around " + new Date(view.fundingCheckAt).toLocaleTimeString() + "."

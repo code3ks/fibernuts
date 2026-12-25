@@ -238,7 +238,16 @@ export class Settlement {
   }
 
   review(account: Account, start?: Start) {
-    return this.#exclusive(() => this.#review(account, start));
+    return this.#exclusive(async () => {
+      const terms = await this.#review(account, start);
+      // Keep a short-lived first quote inside this review. A replacement
+      // still needs explicit confirmation, even if its fee is unchanged.
+      if (!terms.reserved && terms.operation.kind === "add" &&
+          reviewDeadline(this.#payment(), terms.operation) <= Date.now() + ADD_REVIEW_MARGIN_MS) {
+        return this.#refresh(account, terms);
+      }
+      return terms;
+    });
   }
 
   discard(account: Account) {

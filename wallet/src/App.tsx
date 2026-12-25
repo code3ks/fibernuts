@@ -1125,11 +1125,14 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
 
   let content;
   if (screen === "home") {
+    const checkingStored = inFlightOperationIds.size > 0 && [...inFlightOperationIds].every(id =>
+      snapshot.operations.some(op => op.id === id && canCheckAtMint(op)));
     content = <HomeScreen
-      balance={awaitingProofUnit ? null : balance} proofCount={snapshot.proofs.length} ticker={ticker} mintName={mintName}
+      balance={awaitingProofUnit ? null : balance} ticker={ticker} mintName={mintName}
       status={status} connectionError={connectionError} operations={orderedOperations}
       onNavigate={navigate} onOpenOperation={openOperation} onRetry={() => setReloadKey((value) => value + 1)}
-      mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint} busy={inFlightOperationIds.size > 0} />}
+      mintSwitcher={<MintSwitcher {...MINTS} mintUrl={mintUrl} onSelect={changeMint}
+        busy={inFlightOperationIds.size > 0} checking={checkingStored} />}
       channelSetup={hosted && <hosted.Entry onOpen={() => navigate("setup")} />}
     />;
   } else if (screen === "setup" && hosted) {
@@ -1154,7 +1157,9 @@ function WalletSession({ mintUrl, onSelectMint, hosted }: {
   } else if (screen === "operation" && selectedOperation) {
     content = <OperationDetailScreen operation={selectedOperation} ticker={ticker} online={status === "online"} checking={inFlightOperationIds.has(selectedOperation.id)} onRefresh={refreshOperation} onReclaim={reclaimOperation} onDiscard={discardIncomingToken} />;
   } else if (screen === "mint") {
-    content = <MintScreen mintUrl={mintUrl} ticker={ticker} context={settlementContext} status={status} profile={profile} connectionError={connectionError} onChangeMint={changeMint} onRetry={() => setReloadKey((value) => value + 1)} />;
+    content = <MintScreen mintUrl={mintUrl} ticker={ticker} context={settlementContext} status={status} profile={profile}
+      balance={awaitingProofUnit ? null : balance} proofCount={snapshot.proofs.length}
+      connectionError={connectionError} onChangeMint={changeMint} onRetry={() => setReloadKey((value) => value + 1)} />;
   } else {
     content = <ActivityScreen operations={orderedOperations} onOpen={openOperation} />;
   }

@@ -46,10 +46,12 @@ describe("payment protection", () => {
   it.each(["missing", "repeated", "foreign", "error", "single"])("rejects a %s batch reply without retry", async fault => {
     const chain = reader(() => undefined);
     const hash = { jsonrpc: "2.0", id: 1, result: PUDGE };
-    const header = { jsonrpc: "2.0", id: 2, result: { number: "0x13", hash: id("5") } };
+    const live = { jsonrpc: "2.0", id: 2, result: null };
+    const header = { jsonrpc: "2.0", id: 3, result: { number: "0x13", hash: id("5") } };
+    const tx = { jsonrpc: "2.0", id: 4, result: null };
     vi.mocked(fetch).mockResolvedValueOnce(Response.json(fault === "single" ? hash :
-      fault === "missing" ? [hash] : fault === "repeated" ? [hash, hash] :
-      [hash, fault === "error" ? { ...header, error: {} } : { ...header, id: 3 }]));
+      fault === "missing" ? [hash, live, header] : fault === "repeated" ? [hash, live, header, header] :
+      [hash, live, header, fault === "error" ? { ...tx, error: {} } : { ...tx, id: 5 }]));
     await expect(chain.payment(binding)).rejects.toMatchObject({ reason: "UnknownData" });
     expect(fetch).toHaveBeenCalledOnce();
   });
@@ -130,7 +132,7 @@ describe("payment protection", () => {
         if (state === "signed out") {
           session.abort();
           await expect(next.payment(binding)).rejects.toMatchObject({ reason: "Unavailable" });
-          expect(fetch).toHaveBeenCalledTimes(4);
+          expect(fetch).toHaveBeenCalledTimes(3);
           return;
         }
         if (state === "live" || stale) {
@@ -163,9 +165,11 @@ describe("payment protection", () => {
     const result = await chain.payment(binding);
     expect(result.median).toBe(0x123);
     expect(result.chain.observation.funding.confirmations).toBe(4);
-    expect(fetch).toHaveBeenCalledTimes(3);
-    const queries = vi.mocked(fetch).mock.calls.flatMap(([, init]) => JSON.parse(String(init?.body)));
-    expect(queries.find(q => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+    const batches = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(batches).toHaveLength(2);
+    for (const queries of batches) {
+      expect(queries.find((q: { method: string }) => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+    }
   });
 });
 

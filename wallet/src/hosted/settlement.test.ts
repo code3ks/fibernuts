@@ -141,6 +141,24 @@ describe("channel budgets include routing fees", () => {
 });
 
 describe("hosted settlement", () => {
+  it("replaces a short first invoice once within the review and never confirms either quote", async () => {
+    const { review, account, wallet, payment, channel, quote } = fixture(false);
+    payment.expires = Date.now() + 45_000;
+    channel.preparePayment.mockImplementation(async () => {
+      channel.payment = { ...payment, id: "review-" + wallet.requestMint.mock.calls.length, finished: false };
+      return { invoice: quote.request, quote: { id: quote.quote, invoice: quote.request, expires: quote.expiry * 1000 } };
+    });
+    channel.discardOffer.mockImplementationOnce(async (_point, _id, release) => {
+      release();
+      channel.payment!.finished = true;
+    });
+    expect(await review()).toMatchObject({ renewed: true, reserved: false, operation: { id: "review-2" } });
+    expect(wallet.requestMint).toHaveBeenCalledTimes(2);
+    expect(channel.discardOffer).toHaveBeenCalledOnce();
+    expect(channel.dispatchPayment).not.toHaveBeenCalled();
+    expect(account.snapshot().operations).toHaveLength(0);
+  });
+
   it.each(["review", "confirmation", "evidence"])("refreshes a stale add during %s without spending", async stage => {
     const { account, review, service, channel, payment, wallet } = fixture(false);
     const terms = await review();

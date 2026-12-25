@@ -1,4 +1,4 @@
-import { ChainReader, MissingFundingCell, script, type Cell, type FundingTransaction, type Script } from "./chain";
+import { ChainReader, freshPaymentScan, MissingFundingCell, script, type Cell, type FundingTransaction, type Script } from "./chain";
 import { check, SignerError, type Approval, type HostedProfile, type OpeningIntent, type PublicIdentity } from "./profile";
 import type { OpeningStatus, Transport } from "./transport";
 import type { Vault } from "./vault";
@@ -118,6 +118,8 @@ interface NodeStatus extends OpeningStatus {
   protection?: Awaited<ReturnType<ProtectionMonitor>>;
 }
 
+type PaymentStatus = Awaited<ReturnType<Transport["paymentStatus"]>>;
+
 interface Owner {
   profile: HostedProfile;
   approval: Approval;
@@ -154,7 +156,10 @@ function gatewayResult<T>(gateway: PromiseSettledResult<T>, chain: PromiseSettle
 
 export class HostedChannel {
   readonly #owner: Owner;
-  readonly #scans = new WeakMap<object, { payment: string; signal: AbortSignal; reader: ChainReader }>();
+  readonly #scans = new WeakMap<object, {
+    payment: string; hash: string; prepared: string; revision: number; session: symbol;
+    signal: AbortSignal; reader: ChainReader; status: PaymentStatus; at: number;
+  }>();
   constructor(owner: Owner) { this.#owner = owner; }
 
   /** Local identity for reviews that must expire on logout or credential renewal. */
@@ -316,13 +321,14 @@ export class HostedChannel {
   }
 
   async #evidence(signal: AbortSignal, monitor: ProtectionMonitor, payment?: PaymentView,
-    reader = new ChainReader(this.#config, signal)) {
+    reader = new ChainReader(this.#config, signal), received?: PaymentStatus) {
     const point = this.checkpoint;
     check(point?.binding && point.stage === "ChannelReady", "SignerConflict");
     const { operation, binding } = point;
     const { rpc } = this.#owner;
     const snapshot = async () => {
       const params = payment && this.#params(payment);
+      if (received) return received;
       const status = await rpc.paymentStatus(operation, binding.channel_id, signal, payment);
       if (status) return status;
       const node = await this.#node(signal);
@@ -450,10 +456,14 @@ export class HostedChannel {
       const rpc = this.#owner.rpc;
       const saved = this.#scans.get(series);
       this.#scans.delete(series);
-      const reader = saved?.signal === signal && saved.payment === payment.id
-        ? saved.reader : new ChainReader(this.#config, signal);
+      // A receipt may supply the next provider observation once, within
+      // this uninterrupted signing loop. Chain and monitor reads stay fresh.
+      const next = saved?.signal === signal && saved.session === this.session && saved.payment === payment.id &&
+        saved.hash === payment.hash && saved.prepared === prepared && saved.revision === expected.revision &&
+        freshPaymentScan(saved.at) ? saved : undefined;
+      const reader = next?.reader ?? new ChainReader(this.#config, signal);
       check(payment.prepared === prepared, "SignerConflict");
-      const scan = await this.#evidence(signal, monitor, payment, reader).catch(async error => {
+      const scan = await this.#evidence(signal, monitor, payment, reader, next?.status).catch(async error => {
         // Look for a confirmed spend before interpreting a dead funding
         // cell or missing signing queue as a connectivity problem.
         if (error instanceof MissingFundingCell) {
@@ -475,9 +485,10 @@ export class HostedChannel {
         signal.throwIfAborted();
         check(gatewayResult(current, next) === evidence.node.signing, "SignerConflict");
         if (next.status === "rejected") throw next.reason;
-        const receipt = await rpc.send("submit_payment_signature", this.#params(payment, action.signature), signal, until);
-        check(receipt === '{"type":"Applied"}' || receipt === '{"type":"AlreadyApplied"}', "UnknownData");
-        this.#scans.set(series, { payment: payment.id, signal, reader: next.value });
+        const at = Date.now();
+        const status = await rpc.submitPaymentSignature(this.#params(payment, action.signature), payment, signal, until);
+        this.#scans.set(series, { payment: payment.id, hash: payment.hash, prepared, revision: this.checkpoint!.revision,
+          session: this.session, signal, reader: next.value, status, at });
       } else if (action?.settle) {
         check(action.until && payment.inbound, "SignerConflict");
         const receipt = await rpc.send("settle_invoice", this.#params(payment, action.settle), signal,

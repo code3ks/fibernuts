@@ -3,6 +3,7 @@ import { deriveKeysetId, getPubKeyFromPrivKey } from "@cashu/cashu-ts";
 import { expect } from "@playwright/test";
 import { simulatedJoyId } from "./joyid.mjs";
 import { simulatedPayments } from "./payments.mjs";
+import { watchAction } from "./action.mjs";
 
 // Public mint identities only. No Cashu operation should be attempted during setup.
 export async function mint(page, host, unit) {
@@ -35,8 +36,13 @@ const press = async (page, name) => {
 const title = (page, name) => expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 15_000 });
 
 export async function layouts(page, stage) {
+  const primary = {
+    "home": "Add cash", "closed terms": "Continue to wallet", "hosted add budget": "Review transfer",
+    "hosted add review": "Confirm add cash", "hosted cash out review": "Confirm cash out",
+    "hosted add interrupted": "Check transfer",
+  }[stage];
   for (const width of [375, 768, 1280]) {
-    await page.setViewportSize({ width, height: 860 });
+    await page.setViewportSize({ width, height: width === 375 ? 812 : 860 });
     await page.evaluate(() => document.fonts.ready);
     const issues = await page.evaluate(() => {
       const blocked = [...document.querySelectorAll("main :is(button, input, summary)")].flatMap(item => {
@@ -53,6 +59,14 @@ export async function layouts(page, stage) {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     expect(issues, stage + " at " + width).toEqual({ overflow: false, blocked: [] });
     await expect(btn(page, "Home")).toBeInViewport();
+    if (primary) {
+      const action = btn(page, primary);
+      await expect(action).toBeInViewport({ ratio: 1 });
+      expect(await action.evaluate(button => {
+        const { left, width, top, bottom } = button.getBoundingClientRect();
+        return [top + 2, bottom - 2].every(y => button.contains(document.elementFromPoint(left + width / 2, y)));
+      }), stage + " unobscured at " + width).toBe(true);
+    }
     if (stage === "home") await expect(btn(page, /Fiber channel setup/)).toBeInViewport({ ratio: 1 });
     if (stage === "wallet") {
       await expect(btn(page, /^Connect /)).toBeInViewport({ ratio: 1 });
@@ -129,6 +143,10 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await layouts(page, "home");
     await page.context().setOffline(true);
     await expect(btn(page, connect)).toBeDisabled();
+    await press(page, /Fiber channel setup/);
+    await expect(page.getByText("You’re offline")).toBeVisible();
+    await expect(page.getByText(/your saved setup|your saved channel/i)).toHaveCount(0);
+    await press(page, "Home");
     await page.context().setOffline(false);
     await expect(btn(page, connect)).toBeEnabled();
     await press(page, /Fiber channel setup/);
@@ -249,8 +267,25 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
       await expect(btn(page, "Request proposal")).toHaveCount(0);
       expect(counts().opens).toBe(0);
     }
-    await press(page, "Check funds");
-    await title(page, "Review the estimate");
+    if (method === "close") {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(() => { window.pauseChain = Promise.withResolvers(); });
+      const end = await watchAction(page, "Check funds", "Request proposal");
+      await press(page, "Check funds");
+      const checking = btn(page, "Check funds");
+      await expect(checking).toHaveAttribute("aria-busy", "true");
+      await expect(checking.locator(".button__spinner")).toHaveCSS("animation-iteration-count", "1");
+      await page.keyboard.press("Enter");
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        window.pauseChain.resolve();
+        resolve();
+      }))));
+      await title(page, "Review the estimate");
+      await end();
+    } else {
+      await press(page, "Check funds");
+      await title(page, "Review the estimate");
+    }
     await page.evaluate(outages => {
       if (outages) window.proposalOutages = outages;
       else window.losePayment = "open_channel_with_external_funding";
@@ -279,8 +314,18 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     expect(counts().opens).toBe(1);
     await expect(page.getByText("181.00004 CKB")).toBeVisible();
     await expect(page.getByText("0.00004 CKB")).toHaveCount(2);
+    await layouts(page, "closed terms");
     await page.locator("summary").first().click();
     await expect(page.getByText("RUSD code hash")).toBeVisible();
+    await expect(page.getByText("Funding output", { exact: false })).toBeVisible();
+    await page.getByText("Raw funding transaction", { exact: true }).click();
+    const transaction = page.locator(".channel-transaction");
+    await expect(transaction).toBeVisible();
+    expect(await transaction.evaluate(element => {
+      const tx = JSON.parse(element.textContent);
+      return tx.inputs.length > 0 && tx.outputs.length === tx.outputs_data.length &&
+        tx.cell_deps.length > 0 && !("witnesses" in tx);
+    })).toBe(true);
     await layouts(page, "terms");
     await page.locator("summary").first().click();
     if (method === "aborted" || method === "interrupted") {
@@ -404,8 +449,10 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
       return;
     }
     if (method === "deadline") nearDeadline();
+    const approvalFrames = method === "close" && await watchAction(page, "Continue to wallet", sign);
     await press(page, "Continue to wallet");
     await title(page, "Approve in " + name);
+    if (approvalFrames) await approvalFrames();
     if (method === "deadline") {
       await expect(page.getByText(/Fiber can cancel this proposal around/)).toBeVisible();
       abortOpening();
@@ -426,6 +473,7 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     provider.mode = "reject";
     await press(page, sign);
     await expect(page.getByText(new RegExp(name + " declined"))).toBeVisible();
+    await expect(page.locator("main button[aria-busy=true]")).toHaveCount(0);
     expect(counts()).toMatchObject({ opens: 1, signatures: 2, submissions: 0 });
     provider.mode = "approve";
     await press(page, "Continue to wallet");
@@ -507,6 +555,31 @@ export async function exerciseSetup(baseURL, provider, withChannel, method, { cl
     await title(page, "Channel ready");
     await expect(monitoring).toHaveCount(0);
     await layouts(page, "ready");
+    if (method === "close") {
+      await press(page, "Close channel");
+      await title(page, "Return funds to your wallet");
+      await expect(page.getByRole("region", { name: "Wallet payout" })).toBeVisible();
+      await layouts(page, "close review");
+      await press(page, "Cancel");
+      await title(page, "Channel ready");
+      expect(counts().closes).toBe(0);
+      await press(page, "Close channel");
+      await title(page, "Return funds to your wallet");
+      const end = await watchAction(page, "Confirm close", "Waiting for settlement");
+      await press(page, "Confirm close");
+      await expect.poll(() => counts().closingPolls).toBeGreaterThan(1);
+      await expect(btn(page, "Confirm close")).toHaveAttribute("aria-busy", "true");
+      await expect(page.getByRole("region", { name: "Channel payments" })).toHaveCount(0);
+      await page.keyboard.press("Enter");
+      await observeClose();
+      await title(page, "Waiting for settlement");
+      await end();
+      await press(page, "Check status");
+      await title(page, "Channel closed");
+      expect(counts().closes).toBe(1);
+      await expect(page.locator("main button[aria-busy=true]")).toHaveCount(0);
+      return;
+    }
     if (payments && provider.id) {
       expect(provider.requests).toBe(requests);
       provider.mode = "approve";
