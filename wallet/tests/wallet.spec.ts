@@ -369,6 +369,49 @@ test("compatible mint exposes online add-cash and cash-out review states", async
   await page.screenshot({ path: testInfo.outputPath("cashout-review-desktop.png"), fullPage: true });
 });
 
+test.describe("mobile connection checks", () => {
+  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, reducedMotion: "reduce" });
+
+  test("only a sustained automatic lock mutes the button and taps cannot restart it", async ({ page }) => {
+    await mockCompatibleMint(page);
+    const gate = holdResponse();
+    let checks = 0;
+    await page.route("**/v1/info", async route => {
+      checks++;
+      await gate.pending;
+      await route.fallback();
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Mint details" }).tap();
+    const button = page.getByRole("button", { name: "Check connection" });
+    await expect(button).toHaveAttribute("aria-disabled", "true");
+    // Sample either side of the delay without relying on browser scheduling.
+    const before = await button.evaluate(element => {
+      const animation = element.getAnimations().find(a => a instanceof CSSAnimation)!;
+      animation.pause();
+      animation.currentTime = 199;
+      const style = getComputedStyle(element);
+      const initial = { border: style.borderStyle, background: style.backgroundColor, height: element.clientHeight };
+      animation.play();
+      return initial;
+    });
+    expect(before.border).toBe("solid");
+    await expect(button).toHaveCSS("border-style", "dashed");
+    await expect(button).not.toHaveCSS("background-color", before.background);
+    await expect(button.locator(".button__spinner")).toHaveCount(0);
+    const initial = checks;
+    expect(initial).toBeGreaterThan(0);
+    await button.tap({ force: true });
+    await expect(button).toHaveCSS("border-style", "dashed");
+    gate.release();
+    await expect(button).toBeEnabled();
+    await expect(button).toHaveCSS("border-style", before.border);
+    await expect(button).toHaveCSS("background-color", before.background);
+    expect(await button.evaluate(element => element.clientHeight)).toBe(before.height);
+    expect(checks).toBe(initial);
+  });
+});
+
 test("connection checks only spin on a manual request and keep keyboard focus", async ({ page }) => {
   await mockCompatibleMint(page);
   let gate = holdResponse();
@@ -389,6 +432,8 @@ test("connection checks only spin on a manual request and keep keyboard focus", 
   gate = holdResponse();
   await button.press("Enter");
   await expect(button).toHaveAttribute("aria-busy", "true");
+  await expect(button).toHaveCSS("border-style", "solid");
+  await expect(button.locator(".button__spinner")).toBeVisible();
   await expect(button).toBeFocused();
   await page.keyboard.press("Enter");
   await expect.poll(() => checks).toBe(initial + 1);
@@ -1299,11 +1344,14 @@ test.describe("optional SUSD mint", () => {
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(other).toBeDisabled();
     await expect(other).toBeFocused();
+    await expect(other).toHaveCSS("border-style", "dashed");
+    await expect(choose(page, "RUSD")).not.toHaveCSS("background-color", await other.evaluate(el => getComputedStyle(el).backgroundColor));
     await expect(page.getByText(/Each mint has its own balance/)).toBeVisible();
     await page.keyboard.press("Enter");
     await expect(choose(page, "RUSD")).toHaveAttribute("aria-pressed", "true");
     gate.release();
     await expect(other).toBeEnabled();
+    await expect(other).toHaveCSS("border-style", "solid");
     await expect(other).toBeFocused();
   });
 

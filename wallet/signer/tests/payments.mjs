@@ -196,12 +196,14 @@ export function simulatedPayments(wallet, refund, benchmark) {
           await budget.fill("0.011");
           await expect(review).toBeDisabled();
           await expect(review).toHaveCSS("opacity", "1");
+          await expect(review).toHaveCSS("border-style", "dashed");
           await expect(review).not.toHaveAttribute("aria-busy", "true");
           await expect(page.getByRole("button", { name: "Close channel", exact: true })).toBeDisabled();
         } finally {
           resume.resolve();
         }
         await expect(review).toBeEnabled();
+        await expect(review).toHaveCSS("border-style", "solid");
         await expect(budget).toBeFocused();
         await expect(budget).toHaveValue("0.011");
       }

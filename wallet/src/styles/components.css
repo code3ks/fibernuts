@@ -273,10 +273,6 @@
   transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
 }
 
-.button:hover:not(:disabled) {
-  background: var(--primary-hover);
-}
-
 .button:active:not(:disabled, [aria-disabled]) {
   transform: translateY(1px);
 }
@@ -287,6 +283,25 @@
 
 button[aria-disabled="true"] {
   cursor: progress;
+}
+
+/* Block input immediately, but let brief automatic checks pass without a flash. */
+button[aria-disabled="true"]:not([aria-busy="true"]) {
+  animation: show-lock 0s 200ms forwards;
+}
+
+button[aria-pressed="true"],
+button[aria-current="page"] {
+  --locked-surface: var(--primary-soft);
+}
+
+@keyframes show-lock {
+  to {
+    color: var(--ink-muted);
+    background-color: var(--locked-surface, var(--surface-muted));
+    border-color: var(--ink-faint);
+    border-style: dashed;
+  }
 }
 
 .button__label {
@@ -304,19 +319,10 @@ button[aria-disabled="true"] {
   background: var(--accent);
 }
 
-.button--accent:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
-
 .button--secondary {
   color: var(--ink);
   background: var(--surface);
   border-color: var(--border-strong);
-}
-
-.button--secondary:hover:not(:disabled) {
-  background: var(--surface-muted);
-  border-color: var(--ink-faint);
 }
 
 .button--danger {
@@ -325,19 +331,34 @@ button[aria-disabled="true"] {
   border-color: #ddb1ad;
 }
 
-.button--danger:hover:not(:disabled) {
-  color: #fff;
-  background: var(--failed);
-}
-
 .button--ghost {
   color: var(--primary);
   background: transparent;
   border-color: transparent;
 }
 
-.button--ghost:hover:not(:disabled) {
-  background: var(--primary-soft);
+@media (hover: hover) {
+  .button:hover:not(:disabled, [aria-disabled]) {
+    background: var(--primary-hover);
+  }
+
+  .button--accent:hover:not(:disabled, [aria-disabled]) {
+    background: var(--accent-hover);
+  }
+
+  .button--secondary:hover:not(:disabled, [aria-disabled]) {
+    background: var(--surface-muted);
+    border-color: var(--ink-faint);
+  }
+
+  .button--danger:hover:not(:disabled, [aria-disabled]) {
+    color: #fff;
+    background: var(--failed);
+  }
+
+  .button--ghost:hover:not(:disabled, [aria-disabled]) {
+    background: var(--primary-soft);
+  }
 }
 
 .button--full {
@@ -1724,7 +1745,7 @@ button[aria-disabled="true"] {
     text-align: left;
   }
 
-  .desktop-nav__item:hover {
+  .desktop-nav__item:hover:not([aria-disabled]) {
     color: var(--ink);
     background: var(--surface);
   }
@@ -1734,7 +1755,7 @@ button[aria-disabled="true"] {
     background: var(--primary);
   }
 
-  .desktop-nav__item--active:hover {
+  .desktop-nav__item--active:hover:not([aria-disabled]) {
     color: #fff;
     background: var(--primary-hover);
   }
