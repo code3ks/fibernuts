@@ -4,6 +4,12 @@ import { join } from "node:path";
 import { channel, MissingPayment } from "./tenant-scope.mjs";
 import { checkProvider, Denied, enroll, registry, setSuspended } from "./tenant-registry.mjs";
 
+export const paymentHeaders = {
+  "Access-Control-Expose-Headers": "FiberNuts-Payment-Status, FiberNuts-Payment-Receipt",
+  "FiberNuts-Payment-Status": "1",
+  "FiberNuts-Payment-Receipt": "1",
+};
+
 // Only an exact hash-scoped answer can be treated as an absent payment.
 export function absentSession(params, error) {
   return error?.code === -32000 && channel(params?.payment_hash) &&
@@ -72,9 +78,7 @@ export function gateway({ tls, wallet, ledger, approval, rpc, channels = false, 
         "Cache-Control": "no-store", "Content-Type": "application/json",
         "Access-Control-Allow-Origin": wallet, "Access-Control-Allow-Headers": "Authorization, Content-Type",
         "Access-Control-Allow-Methods": "POST", "Access-Control-Max-Age": "600", "X-Content-Type-Options": "nosniff",
-        ...(channels && mintNode && status === 200 && {
-          "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
-        }),
+        ...(channels && mintNode && status === 200 && paymentHeaders),
       });
       res.end(JSON.stringify(data));
     };

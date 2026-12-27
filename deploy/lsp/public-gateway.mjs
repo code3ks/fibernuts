@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { provider } from "../../wallet/src/hosted/provider.ts";
 import { parseJson, selfService } from "./self-service.mjs";
-import { fiberRpc } from "./tenant-gateway.mjs";
+import { fiberRpc, paymentHeaders } from "./tenant-gateway.mjs";
 import { checkProvider, Denied } from "./tenant-registry.mjs";
 import { requireThat } from "./tenant-scope.mjs";
 import { waitForSigning } from "./signing-events.mjs";
@@ -23,9 +23,7 @@ export function webService({ site, origin, routes, info }) {
         "Cache-Control": "no-store", "Content-Type": "application/json", "X-Content-Type-Options": "nosniff",
         "Access-Control-Allow-Origin": site, "Access-Control-Allow-Methods": "POST",
         "Access-Control-Allow-Headers": "Authorization, Content-Type", "Access-Control-Max-Age": "600",
-        ...(req.url === "/v1/tenant" && status === 200 && {
-          "Access-Control-Expose-Headers": "FiberNuts-Payment-Status", "FiberNuts-Payment-Status": "1",
-        }),
+        ...(req.url === "/v1/tenant" && status === 200 && paymentHeaders),
       });
       res.end(JSON.stringify(value));
     };

@@ -101,7 +101,9 @@ export function paymentLedger(db, approval, mintNode) {
   return async ({ method, params }, guard, rpc, status, wait) => {
     const snapshot = method === "get_payment_status";
     const beforeDispatch = snapshot && params?.payment === undefined;
-    fields(params, beforeDispatch ? "operation channel_id" :
+    const withStatus = method === "submit_payment_signature" && params?.include_status === true;
+    fields(params, withStatus ? "operation channel_id payment payment_hash request include_status" :
+      beforeDispatch ? "operation channel_id" :
       snapshot ? "operation channel_id payment payment_hash" : "operation channel_id payment payment_hash request");
     const { operation, channel_id, payment, payment_hash, request } = params;
     const current = opening.get();
@@ -137,6 +139,25 @@ export function paymentLedger(db, approval, mintNode) {
       return result;
     }
     requireThat(transfer, 409);
+    const lookup = async () => {
+      if (transfer.sent === -1 && !transfer.inbound) return { payment_hash, status: "Unsent" };
+      requireThat(transfer.sent === 1, 409);
+      try {
+        const result = await rpc(transfer.inbound ? "get_invoice" : "get_payment", { payment_hash });
+        if (!transfer.inbound) observed.run(payment);
+        return result;
+      } catch (error) {
+        if (transfer.inbound || !(error instanceof MissingPayment)) throw error;
+        // An old gateway may have crashed after recording the send. Require
+        // repeated explicit absence across the entire signed request window.
+        // The signer must separately verify both unchanged commitments.
+        guard();
+        const now = Date.now();
+        if (now - missing.get(payment, now).seen < 30_000) throw error;
+        return { payment_hash, status: "SessionAbsent" };
+      }
+    };
+    const observe = () => paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait, lookup);
     if (snapshot || method === "get_invoice" || method === "get_payment") {
       if (!snapshot) requireThat(!!transfer.inbound === (method === "get_invoice") && equal(request, { payment_hash }));
       // Looking up a confirmed but undispatched payment fences every delayed
@@ -146,26 +167,7 @@ export function paymentLedger(db, approval, mintNode) {
         requireThat(cancelUnsent.run(payment).changes === 1, 409);
         transfer.sent = -1;
       }
-      const lookup = async () => {
-        if (transfer.sent === -1 && !transfer.inbound) return { payment_hash, status: "Unsent" };
-        requireThat(transfer.sent === 1, 409);
-        try {
-          const result = await rpc(transfer.inbound ? "get_invoice" : "get_payment", { payment_hash });
-          if (!transfer.inbound) observed.run(payment);
-          return result;
-        } catch (error) {
-          if (transfer.inbound || !(error instanceof MissingPayment)) throw error;
-          // An old gateway may have crashed after recording the send. Require
-          // repeated explicit absence across the entire signed request window.
-          // The signer must separately verify both unchanged commitments.
-          guard();
-          const now = Date.now();
-          if (now - missing.get(payment, now).seen < 30_000) throw error;
-          return { payment_hash, status: "SessionAbsent" };
-        }
-      };
-      if (snapshot) return paymentStatus(approval, channel_id, transfer, payment_hash, rpc, status, wait, lookup);
-      return lookup();
+      return snapshot ? observe() : lookup();
     }
     requireThat(transfer.sent === 1, 409);
     if (method === "cancel_invoice") {
@@ -226,6 +228,8 @@ export function paymentLedger(db, approval, mintNode) {
     const applied = await rpc("submit_channel_signature", request);
     requireThat(["Applied", "AlreadyApplied"].includes(applied?.type), 502);
     if (cleared) balance.run(...cleared);
-    return applied;
+    // A failed observation after acceptance is a lost reply. The caller
+    // must reconcile the recorded request before taking another step.
+    return withStatus ? { receipt: applied, status: await observe() } : applied;
   };
 }

@@ -160,6 +160,24 @@ async function listen(t, server) {
     });
 }
 
+test("only successful tenant replies expose payment status and receipt capabilities to the wallet", async t => {
+  const call = await listen(t, webService({
+    site, origin: provider.origin, info: async () => ({}),
+    routes: { "/v1/tenant": async () => ({}) },
+  }));
+  const path = "/v1/tenant";
+  const { status, headers } = await call(path, { headers: { "Content-Type": "application/jose" } });
+  assert.equal(status, 200);
+  assert.equal(headers["access-control-allow-origin"], site);
+  const capabilities = ["FiberNuts-Payment-Status", "FiberNuts-Payment-Receipt"];
+  assert.deepEqual(headers["access-control-expose-headers"].split(", "), capabilities);
+  for (const name of capabilities) assert.equal(headers[name.toLowerCase()], "1");
+  for (const reply of [await call(path), await call(path, { method: "OPTIONS" }), await call("/v1/info", { method: "GET" })]) {
+    assert.equal(reply.headers["access-control-expose-headers"], undefined);
+    for (const name of capabilities) assert.equal(reply.headers[name.toLowerCase()], undefined);
+  }
+});
+
 test("health and payment coverage remain available while public requests are busy", { timeout: 10_000 }, async t => {
   const full = Promise.withResolvers(), finish = Promise.withResolvers();
   let count = 0;

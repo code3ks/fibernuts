@@ -1005,6 +1005,60 @@ test("payment status is scoped to the funded opening and wakes only for an autho
   assert.ok(!calls.includes("settle_invoice"));
 });
 
+for (const scenario of ["legacy", "combined", "lost"]) test("signature receipt and subsequent status (" + scenario + ")", async t => {
+  const request_id = "0x" + hash();
+  let applied = 0;
+  const { dispatch, scope, script, rows, fund, restart, approval, calls } = await paymentFixture(t, method => {
+    if (method === "new_invoice") return {};
+    if (method === "get_channel_signing_status") return { channel_id, status: applied ?
+      { type: "NoSignatureRequired" } : { type: "SignatureRequired", request_id, transition: "SendRevokeAndAck",
+        settlement: null, content: { v2: { channel_id } } } };
+    if (method === "submit_channel_signature") {
+      applied++;
+      return { type: "Applied" };
+    }
+    if (method === "get_watchtower_signing_status") return { channel_id, status: { type: "NoSignatureRequired" } };
+    if (method === "lsp_list_tenants") return { tenants: [{ tenant_id: approval.tenant, root_signer_pubkey: approval.root,
+      channels: [{ channel_id, funding_udt_type_script: script, online: true }] }] };
+    if (method === "get_invoice") {
+      assert.equal(applied, 1);
+      if (scenario === "lost" && calls.filter(m => m === method).length === 1) throw new Denied(503);
+      return { invoice: { data: { payment_hash } }, status: "Received" };
+    }
+    assert.fail(method);
+  });
+  const { channel_id, payment_hash } = scope;
+  await fund();
+  rows.push({ channel_id, state: { state_name: "ChannelReady" } });
+  await dispatch("new_invoice", { ...scope, request: { payment_hash, amount: "0xf4240", udt_type_script: script,
+    hash_algorithm: "ckb_hash", currency: "Fibt", expiry: "0x384", final_expiry_delta: "0x5265c00", allow_mpp: false } });
+  const request = { channel_id, request_id, partial_signature: "0x" + hash(), next_material: null };
+  const submit = options => dispatch("submit_payment_signature", { ...scope, request, ...options });
+  await assert.rejects(submit({ include_status: 1 }), denied(403));
+  await assert.rejects(submit({ include_status: true, payment_hash: "0x" + hash() }), denied(409));
+  assert.equal(applied, 0);
+  if (scenario === "legacy") {
+    assert.deepEqual(JSON.parse((await submit({})).result), { type: "Applied" });
+    assert.ok(!calls.includes("get_invoice"));
+  } else {
+    let status;
+    if (scenario === "lost") {
+      await assert.rejects(submit({ include_status: true }), denied(503));
+      restart();
+      status = JSON.parse((await dispatch("get_payment_status", scope)).result);
+    } else {
+      const combined = JSON.parse((await submit({ include_status: true })).result);
+      assert.deepEqual(combined.receipt, { type: "Applied" });
+      status = combined.status;
+    }
+    assert.equal(status.signing.status.type, "NoSignatureRequired");
+    assert.equal(status.result.status, "Received");
+    assert.equal(status.online, true);
+    assert.ok(!calls.includes("settle_invoice"));
+  }
+  assert.equal(applied, 1);
+});
+
 test("a paid invoice waits for the final commitment, but a held or cleared invoice returns immediately", async t => {
   let state = "Received", waits = 0;
   const { dispatch, scope, script, rows, fund, approval } = await paymentFixture(t, method => {
