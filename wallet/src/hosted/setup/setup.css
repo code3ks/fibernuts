@@ -9,22 +9,39 @@
 
 .channel-entry {
   display: grid;
-  grid-template-columns: 24px 1fr 18px;
-  gap: 12px;
-  align-items: center;
-  text-align: left;
-  color: var(--primary);
-  background: var(--primary-soft);
-  padding: 16px;
+  gap: 6px;
+  padding: 8px 16px 16px;
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-medium);
   scroll-margin: 100px 0 88px;
 }
 
-.channel-entry:hover { border-color: var(--primary); }
-.channel-entry small { display: block; color: var(--ink-muted); margin-top: 4px; line-height: 1.5; }
+.channel-entry > button {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  text-align: left;
+}
 
-.channel-setup { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.channel-entry > button:hover { text-decoration: underline; }
+.channel-entry p { font-size: 13px; color: var(--ink-muted); }
+.channel-entry .ckb-account { margin-top: 6px; }
+
+.channel-setup { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: 12px; }
+.channel-setup .intro-copy { gap: 4px; }
+.channel-setup .intro-copy p { font-size: 14px; line-height: 1.45; }
+.channel-setup :is(h2, h3)[tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 3px;
+  width: fit-content;
+}
 .channel-setup :is(button, summary, input, h2) { scroll-margin: 110px 0 88px; }
 .channel-steps {
   display: grid;
@@ -47,10 +64,13 @@
   line-height: 1.55;
 }
 
-.channel-trust, .channel-actions { display: grid; gap: 10px; }
+.channel-actions { display: grid; gap: 10px; }
 .channel-trust strong { color: var(--ink); }
-.channel-terms p { margin: 10px 0; }
-.channel-terms details + details { border-top: 1px solid var(--border); }
+.channel-terms p { margin-top: 8px; line-height: 1.45; }
+.channel-terms { padding: 14px 16px 6px; }
+.channel-funding { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.channel-terms .review-receipt__amount { margin: 0; }
+.channel-terms .review-receipt__amount strong { font-size: 34px; }
 .channel-setup summary {
   min-height: 44px;
   padding: 13px 0;
@@ -66,23 +86,34 @@
 .channel-identifiers { padding-bottom: 12px; font-size: 12px; }
 .channel-identifiers dt { color: var(--ink-muted); margin: 8px 0 3px; }
 .channel-identifiers dd { font-family: var(--font-mono); }
-.channel-terms .detail-list dd { font-variant-numeric: tabular-nums; }
+.channel-transaction { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--font-mono); }
+.channel-terms .detail-list dd { font-variant-numeric: tabular-nums; text-align: right; }
+.channel-terms .detail-list > div { padding: 7px 0; }
 
 @media (max-width: 480px) {
   .channel-terms { padding: 12px 14px 6px; }
   .channel-terms .detail-list > div {
-    grid-template-columns: minmax(88px, 0.85fr) minmax(0, 1.45fr);
+    grid-template-columns: minmax(88px, 1fr) minmax(0, 1.55fr);
     gap: 8px;
-    padding: 9px 0;
+    padding: 5px 0;
   }
-  .channel-terms .detail-list dd { text-align: right; }
 }
 
-.channel-payment { display: grid; gap: 14px; }
+.channel-payment { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-bottom: 14px; }
+.channel-payment p { margin: 0; }
 .channel-payment h3 { scroll-margin: 110px 0 88px; font-size: 20px; }
 .channel-payment .review-receipt__amount { flex-wrap: wrap; }
 .channel-payment .detail-list dd { overflow-wrap: anywhere; }
 
 .on-chain { display: flex; gap: 12px; align-items: center; justify-content: space-between; font-size: 14px; }
 .on-chain small { display: block; font-size: 13px; color: var(--ink-muted); line-height: 1.5; margin-top: 4px; }
-.on-chain button { min-height: 44px; flex: none; color: var(--primary); font-weight: 600; }
+.on-chain button {
+  min-height: 44px;
+  flex: none;
+  color: var(--primary);
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  padding: 8px 12px;
+}

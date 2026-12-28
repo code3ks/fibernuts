@@ -21,10 +21,13 @@ pub(super) fn decode(raw: &str) -> Result<BTreeMap<String, Channel>> {
     let rows = wire["channels"].as_array().ok_or(INVALID)?;
     for (channel, row) in list.channels.iter_mut().zip(rows) {
         // RC2 emits a composite flag when either bit is set, but parsing that
-        // label sets both. Recover only exact single-bit encodings from the SDK.
+        // label sets both. Match the exact SDK wire image over the four defined flag bits.
         if row["state"] != json!(channel.state) {
-            for bit in [1, 2, 4, 8] {
+            for bit in 1..=15 {
                 let candidate = match channel.state {
+                    ChannelState::NegotiatingFunding(_) => {
+                        ChannelState::NegotiatingFunding(NegotiatingFundingFlags(bit))
+                    }
                     ChannelState::SigningCommitment(_) => {
                         ChannelState::SigningCommitment(SigningCommitmentFlags(bit))
                     }

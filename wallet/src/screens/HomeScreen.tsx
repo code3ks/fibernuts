@@ -10,7 +10,6 @@ import { Button, Notice } from "../components/Primitives";
 
 export function HomeScreen({
   balance,
-  proofCount,
   ticker,
   mintName,
   mintSwitcher,
@@ -23,7 +22,6 @@ export function HomeScreen({
   onRetry,
 }: {
   balance: number | null;
-  proofCount: number;
   ticker: string;
   mintName: string;
   mintSwitcher: ReactNode;
@@ -70,14 +68,10 @@ export function HomeScreen({
             <strong>{balance === null ? "—" : fmt(balance)}</strong>
             <span>{ticker}</span>
           </div>
-          <p className="balance-receipt__units">
-            {balance === null
-              ? "The mint must confirm the unit of the stored proofs."
-              : `${balance} ecash units - ${proofCount} ${proofCount === 1 ? "proof" : "proofs"} - 1 unit = 0.01 ${ticker}`}
-          </p>
+          {balance === null && <p className="balance-receipt__units">Waiting for the mint to confirm the unit.</p>}
           <div className="balance-receipt__issuer">
             <p>
-              Issued by <strong>{mintName}</strong>. The mint claims custody of the backing {ticker}.
+              Issued by <strong>{mintName}</strong>
             </p>
             <button type="button" onClick={() => onNavigate("mint")}>
               Mint details
@@ -85,16 +79,13 @@ export function HomeScreen({
           </div>
         </section>
 
-        {channelSetup}
         {balance === 0 ? (
-          <section className="empty-balance">
-            <Landmark size={30} aria-hidden="true" />
-            <h2>No ecash stored yet</h2>
-            <p>Add cash to have the active mint issue {ticker} ecash after a settled Fiber payment.</p>
-            <Button icon={Plus} onClick={() => onNavigate("add")} disabled={status !== "online"}>
+          <div className="invoice-action">
+            <Button icon={Plus} aria-describedby="invoice-hint" onClick={() => onNavigate("add")} disabled={status !== "online"}>
               Add cash
             </Button>
-          </section>
+            <p className="field__hint" id="invoice-hint">Pay a Fiber invoice from another wallet to receive {ticker} ecash.</p>
+          </div>
         ) : (
           <div className="wallet-actions">
             <button type="button" className="wallet-action wallet-action--pay" onClick={() => onNavigate("pay")}>
@@ -105,12 +96,15 @@ export function HomeScreen({
               <ArrowDownLeft size={22} aria-hidden="true" />
               <span>Request</span>
             </button>
-            <Button variant="secondary" icon={Plus} onClick={() => onNavigate("add")} disabled={status !== "online"}>
+            <Button variant="secondary" icon={Plus} aria-describedby={channelSetup ? "invoice-hint" : undefined}
+              onClick={() => onNavigate("add")} disabled={status !== "online"}>
               Add cash
             </Button>
-            <Button variant="secondary" icon={Landmark} onClick={() => onNavigate("cashout")} disabled={status !== "online"}>
+            <Button variant="secondary" icon={Landmark} aria-describedby={channelSetup ? "invoice-hint" : undefined}
+              onClick={() => onNavigate("cashout")} disabled={status !== "online"}>
               Cash out
             </Button>
+            {channelSetup && <p className="field__hint" id="invoice-hint">Add cash and Cash out use an external Fiber invoice.</p>}
           </div>
         )}
 
@@ -126,6 +120,7 @@ export function HomeScreen({
             <OperationList operations={attention} onOpen={onOpenOperation} compact />
           </section>
         ) : null}
+        {channelSetup}
       </div>
 
       <aside className="home-layout__activity">
@@ -153,8 +148,8 @@ export function HomeScreen({
         </section>
 
         <div className="trust-note">
-          <strong>Bearer payments with bounded custodial trust.</strong>
-          <span>No on-chain transfer graph. Blind signatures reduce mint-side linkability.</span>
+          <strong>The mint controls redemption.</strong>
+          <span>Keep this browser’s data. Clearing it can permanently erase your ecash.</span>
         </div>
       </aside>
     </div>

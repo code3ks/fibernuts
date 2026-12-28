@@ -25,7 +25,7 @@ pub(super) fn policy() -> Value {
         "funding_deps":deps,"wallet_deps":wallet_deps,
         "epoch_duration_ms":2000,"commitment_cell_deps":1,"minimum_shutdown_fee":100000000,
         "commitment_delay_epoch":0x10000000001u64,"commitment_fee_rate":1000,"funding_fee_rate":3000,
-        "max_fee":5000,"max_reserve":19_000_000_000u64,"max_close_fee":10000,"max_close_fee_rate":1000,"confirmations":4,
+        "max_fee":5000,"max_reserve":19_000_000_000u64,"max_close_fee":10000,"max_close_fee_rate":2000,"confirmations":4,
     })
 }
 
@@ -77,6 +77,28 @@ pub(super) async fn prepare() -> (Transition, Transition) {
     assert!(act(&sent.private, json!({"kind":"decline"})).await.is_err());
     assert!(act(&sent.private, start()).await.is_err());
     (ready, sent)
+}
+
+#[tokio::test]
+async fn only_an_exact_unbound_stop_with_empty_inventory_releases_an_attempted_opening() {
+    let (_, sent) = prepare().await;
+    let params = output(&sent)["value"].clone();
+    let stopped = json!({"operation":params["intent"]["operation"],"tenant":params["intent"]["tenant"],
+        "signer":params["request"]["external_channel_signer"]["base_public_keys"]["tlc_base_key"]});
+    let list = json!({"channels":[]}).to_string();
+    let command = json!({"kind":"retire_unbound","stopped":stopped,"all":list,"pending":list});
+    for field in ["signer", "tenant", "operation"] {
+        let mut wrong = command.clone();
+        wrong["stopped"][field] = json!("other");
+        assert!(act(&sent.private, wrong).await.is_err());
+    }
+    let mut malformed = command.clone();
+    malformed["pending"] = json!(r#"{"channels":[{}]}"#);
+    assert!(act(&sent.private, malformed).await.is_err());
+    let retired = next(&sent.private, command.clone(), "FundingReview").await;
+    assert!(act(&retired.private, json!({"kind":"open"})).await.is_err());
+    let fresh = next(&retired.private, start(), "Unregistered").await;
+    assert!(act(&fresh.private, command).await.is_err());
 }
 
 #[tokio::test]
@@ -784,6 +806,38 @@ async fn close_and_abort(
     );
     let force =
         json!({"kind":"close","force":true,"fee_rate":0,"node":node_view(pending,row,false)});
+    let retry = next(&cooperative.private, coop.clone(), "Closing").await;
+    let acknowledged = next(&retry.private, json!({"kind":"close_accepted"}), "Closing").await;
+    let mut stalled = row.clone();
+    let phase = ChannelState::ShuttingDown(fiber_json_types::ShuttingDownFlags(5));
+    stalled["state"] = json!(phase);
+    let peer = next(
+        ready,
+        reconcile(
+            observation,
+            &node_view(ready, &stalled, phase.is_pending()),
+            false,
+        ),
+        "ChannelReady",
+    )
+    .await;
+    assert_eq!(
+        checkpoint(&peer.private)["problem"]["reason"],
+        "PeerClosing"
+    );
+    assert!(act(&peer.private, json!({"kind":"review_peer_close","cell_deps":policy()["funding_deps"],"node":node_view(ready,&stalled,phase.is_pending())})).await.is_err());
+    let mut escalation = force.clone();
+    escalation["node"] = node_view(ready, &stalled, phase.is_pending());
+    for before in [&cooperative.private, &acknowledged.private, &peer.private] {
+        let unilateral = next(before, escalation.clone(), "Closing").await;
+        assert_eq!(output(&unilateral)["value"]["force"], true);
+        assert!(act(&unilateral.private, coop.clone()).await.is_err());
+    }
+    stalled["state"] = json!(ChannelState::ShuttingDown(
+        fiber_json_types::ShuttingDownFlags(8)
+    ));
+    escalation["node"] = node_view(ready, &stalled, phase.is_pending());
+    assert!(act(&acknowledged.private, escalation).await.is_err());
     let closing = next(pending, force.clone(), "Closing").await;
     let same = next(&closing.private, force.clone(), "Closing").await;
     assert_eq!(output(&same)["value"], output(&closing)["value"]);

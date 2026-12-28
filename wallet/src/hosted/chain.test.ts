@@ -20,7 +20,7 @@ const mined = (hash: string, input: OutPoint) => ({
   tx_status: { status: "committed", block_hash: id("4"), block_number: "0x10" },
 });
 
-function reader(reply: (method: string, param: unknown) => unknown) {
+function reader(reply: (method: string, param: unknown, cursor: unknown) => unknown) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     expect(url).toBe(config.rpc);
     expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error",
@@ -30,7 +30,7 @@ function reader(reply: (method: string, param: unknown) => unknown) {
     expect(raw).not.toContain(binding.channel_id);
     const body = JSON.parse(raw);
     const respond = ({ method, id, params }: { method: string; id: number; params: unknown[] }) => {
-      const result = reply(method, params[0]) ?? (method === "get_tip_block_number" ? "0x13" :
+      const result = reply(method, params[0], params[3]) ?? (method === "get_tip_block_number" ? "0x13" :
         method === "get_tip_header" ? { number: "0x13", hash: "0x" + "4".repeat(64) } :
         method === "get_block_hash" ? params[0] === "0x0" ? PUDGE : "0x" + "4".repeat(64) : null);
       return { jsonrpc: "2.0", id, result };
@@ -46,10 +46,12 @@ describe("payment protection", () => {
   it.each(["missing", "repeated", "foreign", "error", "single"])("rejects a %s batch reply without retry", async fault => {
     const chain = reader(() => undefined);
     const hash = { jsonrpc: "2.0", id: 1, result: PUDGE };
-    const header = { jsonrpc: "2.0", id: 2, result: { number: "0x13", hash: id("5") } };
+    const live = { jsonrpc: "2.0", id: 2, result: null };
+    const header = { jsonrpc: "2.0", id: 3, result: { number: "0x13", hash: id("5") } };
+    const tx = { jsonrpc: "2.0", id: 4, result: null };
     vi.mocked(fetch).mockResolvedValueOnce(Response.json(fault === "single" ? hash :
-      fault === "missing" ? [hash] : fault === "repeated" ? [hash, hash] :
-      [hash, fault === "error" ? { ...header, error: {} } : { ...header, id: 3 }]));
+      fault === "missing" ? [hash, live, header] : fault === "repeated" ? [hash, live, header, header] :
+      [hash, live, header, fault === "error" ? { ...tx, error: {} } : { ...tx, id: 5 }]));
     await expect(chain.payment(binding)).rejects.toMatchObject({ reason: "UnknownData" });
     expect(fetch).toHaveBeenCalledOnce();
   });
@@ -130,7 +132,7 @@ describe("payment protection", () => {
         if (state === "signed out") {
           session.abort();
           await expect(next.payment(binding)).rejects.toMatchObject({ reason: "Unavailable" });
-          expect(fetch).toHaveBeenCalledTimes(4);
+          expect(fetch).toHaveBeenCalledTimes(3);
           return;
         }
         if (state === "live" || stale) {
@@ -163,9 +165,11 @@ describe("payment protection", () => {
     const result = await chain.payment(binding);
     expect(result.median).toBe(0x123);
     expect(result.chain.observation.funding.confirmations).toBe(4);
-    expect(fetch).toHaveBeenCalledTimes(3);
-    const queries = vi.mocked(fetch).mock.calls.flatMap(([, init]) => JSON.parse(String(init?.body)));
-    expect(queries.find(q => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+    const batches = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(batches).toHaveLength(2);
+    for (const queries of batches) {
+      expect(queries.find((q: { method: string }) => q.method === "get_live_cell").params).toEqual([point(binding.funding_tx_hash), true, true]);
+    }
   });
 });
 
@@ -189,7 +193,7 @@ describe("commitment withdrawal", () => {
         }
         if (method === "get_transactions") {
           const tx_hash = [origin, ...(state === "peer first" ? [child] : [])][searches++];
-          return { objects: tx_hash ? [{ io_type: "input", tx_hash }] : [] };
+          return { objects: tx_hash ? [{ cells: [["input", "0x0"]], tx_hash }] : [] };
         }
         if (method === "get_live_cell") return (param as OutPoint).tx_hash === funding || state === "pool spend"
           ? { status: "dead", cell: null } : { status: "live", cell: { output: commitment, data: { content: coin.data } } };
@@ -261,7 +265,8 @@ describe("wallet cell discovery", () => {
     let page = 0;
     const chain = reader((method, param) => {
       if (method === "get_cells") {
-        expect(param).toEqual({ script: lock, script_type: "lock", script_search_mode: "exact", with_data: true });
+        expect(param).toMatchObject({ script: lock, script_type: "lock", script_search_mode: "exact", with_data: true,
+          filter: { output_data_len_range: ["0x0", "0x11"], block_range: ["0x0", "0x14"] } });
         if (!page++) return { objects: Array.from({ length: 32 }, (_, i) => unrelated(i)), last_cursor: "0x70" };
         return { objects: [indexed, { ...indexed, out_point: point(id("3")), tx_index: "0x0" },
           { ...indexed, out_point: point(id("4")), output: { ...indexed.output, type: null } },
@@ -285,12 +290,28 @@ describe("wallet cell discovery", () => {
     ["wrong lock", [{ ...indexed, output: { ...indexed.output, lock: { ...lock, args: "0xff" } } }], live],
     ["duplicate", [indexed, indexed], live],
     ["malformed RUSD", [{ ...indexed, output_data: indexed.output_data + "00" }], live],
-    ["spent", [indexed], { cell: null, status: "dead" }],
     ["changed", [indexed], { ...live, cell: { ...live.cell, output: { ...indexed.output, type: null } } }],
-    ["future", [{ ...indexed, block_number: "0x18" }], live],
   ])("fails closed on %s cells", async (_, objects, reply) => {
     const chain = reader(method => method === "get_cells" ? { objects } : method === "get_live_cell" ? reply : null);
     await expect(chain.fundingCells(lock)).rejects.toMatchObject({ reason: expect.stringMatching(/ChainConflict|UnknownData/) });
+  });
+
+  it("discovers more than 256 cells in batches and skips newer blocks and pending spends", async () => {
+    let cursor = 0;
+    const chain = reader((method, param) => {
+      if (method === "get_cells") {
+        const objects = Array.from({ length: cursor === 288 ? 2 : 32 }, () => {
+          const next = cursor++;
+          return { ...indexed, out_point: point("0x" + next.toString(16).padStart(64, "0")),
+            block_number: next === 6 ? "0x14" : "0x12" };
+        });
+        return { objects, last_cursor: "0x" + cursor.toString(16).padStart(4, "0") };
+      }
+      if (method === "get_live_cell") return Number((param as OutPoint).tx_hash) === 2
+        ? { cell: null, status: "dead" } : live;
+    });
+    expect(await chain.fundingCells(lock)).toHaveLength(288);
+    expect(vi.mocked(fetch).mock.calls.length).toBeLessThan(35);
   });
 
   it("checks genesis before disclosing a wallet lock", async () => {
@@ -366,7 +387,7 @@ describe("independent CKB observations", () => {
   it("never treats a missing cell or a different index as proof of a competing spend", async () => {
     const chain = reader((method, param) => {
       if (method === "get_live_cell") return { status: "unknown", cell: null };
-      if (method === "get_transactions") return { objects: [{ tx_hash: id("5"), io_type: "input" }] };
+      if (method === "get_transactions") return { objects: [{ tx_hash: id("5"), cells: [["input", "0x0"]] }] };
       if (method === "get_transaction" && param === id("5")) return mined(id("5"), point(id("1")));
     });
     await expect(chain.scan(binding, [coin])).rejects.toMatchObject({ reason: "ChainConflict" });
@@ -375,7 +396,7 @@ describe("independent CKB observations", () => {
   it("locates a conflict by its exact input and checks the reported block", async () => {
     const chain = reader((method, param) => {
       if (method === "get_live_cell") return { status: "dead", cell: null };
-      if (method === "get_transactions") return { objects: [{ tx_hash: id("5"), io_type: "input" }] };
+      if (method === "get_transactions") return { objects: [{ tx_hash: id("5"), cells: [["input", "0x0"]] }] };
       if (method === "get_transaction" && param === id("5")) return mined(id("5"), coin.out_point);
     });
     expect((await chain.scan(binding, [coin])).observation).toMatchObject({
@@ -383,12 +404,32 @@ describe("independent CKB observations", () => {
     });
   });
 
+  it("paginates grouped inputs past busy wallets without accepting a different outpoint", async () => {
+    let pages = 0;
+    const chain = reader((method, param, cursor) => {
+      if (method === "get_live_cell") return { status: "dead", cell: null };
+      if (method === "get_transactions") {
+        expect(param).toMatchObject({ group_by_transaction: true, filter: { block_range: ["0x0", "0x14"] } });
+        expect(cursor).toBe(pages ? "0x0" + pages : undefined);
+        const page = pages++;
+        if (page === 5) return { objects: [{ tx_hash: id("5"), cells: [["input", "0x0"]] }] };
+        return { last_cursor: "0x0" + pages, objects: Array.from({ length: 32 }, (_, i) => ({
+          tx_hash: "0x" + (page * 32 + i).toString(16).padStart(64, "0"), cells: [["input", "0x0"], ["output", "0x0"]],
+        })) };
+      }
+      if (method === "get_transaction" && param !== binding.funding_tx_hash)
+        return mined(String(param), param === id("5") ? coin.out_point : point(id("1")));
+    });
+    expect((await chain.scan(binding, [coin])).observation).toMatchObject({ type: "conflict", spender: { hash: id("5") } });
+    expect(pages).toBe(6);
+  });
+
   it("follows a spent funding output to its residual commitment and payout", async () => {
     const chain = reader((method, param) => {
       if (method === "get_live_cell") return { status: "dead", cell: null };
       if (method === "get_transactions") {
         const commitment = (param as { script: typeof lock }).script.code_hash === id("3");
-        return { objects: [{ tx_hash: commitment ? id("6") : id("5"), io_type: "input" }] };
+        return { objects: [{ tx_hash: commitment ? id("6") : id("5"), cells: [["input", "0x0"]] }] };
       }
       if (method !== "get_transaction") return;
       if (param === id("a")) return mined(id("a"), coin.out_point);

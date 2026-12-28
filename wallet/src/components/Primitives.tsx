@@ -53,30 +53,40 @@ type ButtonVariant = "primary" | "accent" | "secondary" | "danger" | "ghost";
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   busy?: boolean;
+  locked?: boolean;
   icon?: LucideIcon;
   children: ReactNode;
 }
 
 export function Button({
   variant = "primary",
-  busy = false,
+  busy,
+  locked,
   icon: Icon,
   children,
   className = "",
   disabled,
+  onClick,
   type = "button",
   ...props
 }: ButtonProps) {
+  // A short network lock must preserve keyboard focus. Only a user action shows a spinner.
+  const pending = busy || locked;
   return (
     <button
       {...props}
       type={type}
       className={`button button--${variant} ${className}`.trim()}
       aria-busy={busy || undefined}
-      disabled={busy || disabled}
+      aria-disabled={pending || undefined}
+      disabled={disabled && !pending}
+      onClick={pending ? event => event.preventDefault() : onClick}
     >
-      {busy ? <LoaderCircle className="button__spinner" size={18} aria-hidden="true" /> : Icon ? <Icon size={18} aria-hidden="true" /> : null}
-      <span>{children}</span>
+      {Icon && (busy ? <LoaderCircle className="button__spinner" size={18} aria-hidden="true" /> : <Icon size={18} aria-hidden="true" />)}
+      <span className={!Icon && busy !== undefined ? "button__label" : undefined}>
+        {!Icon && busy && <LoaderCircle className="button__spinner" size={18} aria-hidden="true" />}
+        {children}
+      </span>
     </button>
   );
 }

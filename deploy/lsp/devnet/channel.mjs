@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual as equal } from "node:util";
 import { acceptor } from "../acceptor.mjs";
+import { absentSession } from "../tenant-gateway.mjs";
 import { waitForSigning } from "../signing-events.mjs";
 
 const { DRILL_DIR: dir, DRILL_FORGE: forge, DRILL_AGENT: agent } = process.env;
@@ -43,14 +44,16 @@ async function until(readStatus) {
   throw new Error();
 }
 
-async function rpc(url, method, params = [], token) {
+async function rpc(url, method, params = [], token, expectMissing = false) {
   const response = await fetch(url, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(12_000),
     headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) },
     body: JSON.stringify({ id: 1, jsonrpc: "2.0", method, params }),
   });
   const body = await response.json();
-  check(response.ok && body.jsonrpc === "2.0" && body.id === 1 && !body.error);
+  check(response.ok && body.jsonrpc === "2.0" && body.id === 1);
+  if (expectMissing) return check(method === "get_payment" && absentSession(params[0], body.error));
+  check(!body.error);
   return body.result;
 }
 
@@ -255,6 +258,9 @@ async function compare(chain, { endpoint, admin, args }, expectedFunding) {
     const reply = await query(method, [{ channel_id }], tenant_token);
     check(reply.channel_id === channel_id && reply.status.type === "NoSignatureRequired");
   }
+  stage = "missing payment receipt";
+  await rpc(endpoint, "get_payment", [{ payment_hash: "0x" + randomBytes(32).toString("hex") }], tenant_token, true);
+  stage = "signer recovery";
   const digest = createHash("sha256").update(JSON.stringify(state)).digest("hex");
   if (process.argv[2] === "open") {
     writeFileSync(dir + "/baseline", digest, { flag: "wx" });

@@ -167,7 +167,8 @@ export function CashOutScreen({
         )}
         {error && !paid && !failed && !changePending ? <Notice tone="recoverable">{error}</Notice> : null}
         <div className="split-actions">
-          {!paid && !failed ? <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} disabled={!online || checking.has(operation.id)} onClick={() => void refresh()}>Check status</Button> : <span />}
+          {!paid && !failed ? <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} locked={online && checking.has(operation.id)}
+            disabled={!online} onClick={() => void refresh()}>Check status</Button> : <span />}
           <Button icon={paid ? CheckCircle2 : undefined} onClick={onDone}>{paid || failed ? "Done" : "Return to wallet"}</Button>
         </div>
         <ProgressSteps

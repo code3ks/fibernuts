@@ -36,6 +36,7 @@ export interface PublicIdentity {
   openingAttempted?: boolean;
   renewalPending?: boolean;
   payment?: PaymentView | null;
+  closing?: { spent: boolean; signed: boolean; force: boolean; accepted: boolean } | null;
   balances?: { local: string; remote: string } | null;
 }
 
@@ -61,12 +62,12 @@ export interface OpeningIntent {
 }
 
 export type SignerFault = "Busy" | "StorageFailure" | "ScopeMismatch" | "SignerConflict"
-  | "ChallengeExpired" | "SlowDown"
+  | "ChallengeExpired" | "SlowDown" | "SelectAccount"
   | "AuthExpired" | "ReapprovalRequired" | "SignedOut" | "Unavailable" | "UnknownData" | "RecoveryRequired"
   | "InsufficientCapacity" | "InsufficientRecovery" | "InsufficientRUSD" | "ChainConflict" | "ProtectionUnavailable" | "RouteCapacity";
 
 export class SignerError extends Error {
-  constructor(readonly reason: SignerFault, readonly service?: "chain" | "lsp" | "proposal") {
+  constructor(readonly reason: SignerFault, readonly service?: "chain" | "lsp" | "proposal" | "mint") {
     super(reason);
   }
 }

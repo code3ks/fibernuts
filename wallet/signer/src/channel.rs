@@ -50,6 +50,7 @@ pub(super) enum Reason {
     UnknownOutcome,
     ChainConflict,
     ProtectionUnavailable,
+    PeerClosing,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,8 @@ pub(super) struct Journal {
         [u8; 32],
         Box<fiber_json_types::SubmitWatchtowerSignatureParams>,
     )>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_payouts: Vec<fiber_json_types::SubmitWatchtowerSignatureParams>,
     spend: Option<Hash256>,
     evidence: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -193,6 +196,29 @@ impl Journal {
             self.point.advance(SignerRestored, None)?;
         }
         Ok(())
+    }
+
+    pub(super) fn close_status(&self) -> Option<Value> {
+        if self.point.stage != Closing {
+            return None;
+        }
+        Some(
+            json!({"spent":self.spend.is_some(),"signed":self.closing_signature.is_some(),
+            "force":self.close.as_ref().is_some_and(|c|c["force"]==true),"accepted":self.close_ack}),
+        )
+    }
+
+    fn escalating(&self) -> bool {
+        self.point.stage == Closing
+            && self.spend.is_none()
+            && self.closing_signature.is_none()
+            && self.close.as_ref().is_some_and(|c| c["force"] == false)
+    }
+
+    fn stop_receipt(&self) -> Value {
+        let request = json!(self.request);
+        json!({"operation":self.point.operation, "tenant":self.point.tenant,
+            "signer":request["external_channel_signer"]["base_public_keys"]["tlc_base_key"]})
     }
 
     pub(super) fn recovering_proposal(&self) -> bool {
@@ -274,6 +300,7 @@ impl Journal {
                 && self.close.as_ref().is_none_or(|c| c["force"] != false)
             || (self.closing_signature.is_some() && self.approved_close.is_none())
             || (self.payout_signature.is_some() && self.spend.is_none())
+            || (!self.earlier_payouts.is_empty() && self.payout_signature.is_none())
             || (p.stage >= Closing && self.close.is_none() && self.spend.is_none())
             || (p.stage >= FundingSubmitted && self.evidence.is_none())
             || (!current && !p.terminal())
@@ -284,7 +311,10 @@ impl Journal {
         }
         match p.problem {
             Some(Problem::Failed(Failure::UserDeclined))
-                if p.stage == FundingReview && !self.attempted => {}
+                if p.stage == FundingReview
+                    && ((!self.attempted && self.evidence.is_none())
+                        || (self.attempted
+                            && self.evidence.as_ref() == Some(&self.stop_receipt()))) => {}
             Some(Problem::Failed(Failure::FundingAborted))
                 if matches!(p.stage, FundingDispatchRecorded | FundingSubmitted)
                     && self.evidence.as_ref().is_some_and(|e| {
@@ -391,6 +421,11 @@ pub(super) enum Action {
         expires: u64,
     },
     Decline,
+    RetireUnbound {
+        stopped: Value,
+        all: String,
+        pending: String,
+    },
     Open,
     Bind {
         proposal: String,
@@ -418,6 +453,10 @@ pub(super) enum Action {
     },
     Submitted {
         receipt: String,
+    },
+    ReviewPeerClose {
+        cell_deps: Vec<ckb_jsonrpc_types::CellDep>,
+        node: Node,
     },
     ReviewClose {
         fee_rate: u64,
@@ -523,6 +562,7 @@ pub(super) async fn apply(
             approved_close: None,
             closing_signature: None,
             payout_signature: None,
+            earlier_payouts: Vec::new(),
             spend: None,
             evidence: None,
             transfers: Vec::new(),
@@ -534,7 +574,8 @@ pub(super) async fn apply(
     // wallet commit. Only the existing transfer may finish or be discarded.
     let completing = matches!(record.point.stage, Closing | Closed)
         && matches!(&action, Action::Payment { command } if matches!(command.as_ref(),
-            payment::Command::Discard { .. } | payment::Command::Finish { .. }));
+            payment::Command::Discard { .. } | payment::Command::Finish { .. }
+            | payment::Command::Poll { evidence: None, .. }));
     if record.point.terminal() && !completing {
         return Err(CONFLICT);
     }
@@ -601,6 +642,31 @@ pub(super) async fn apply(
                 record.point.bump()?;
                 record.renewal_pending = false;
             }
+            Value::Null
+        }
+        Action::RetireUnbound {
+            stopped,
+            all,
+            pending,
+        } if record.recovering_proposal() => {
+            let (actors, openings) = super::inventory::current(state, &all, &pending)?;
+            if stopped != record.stop_receipt()
+                || !actors.is_empty()
+                || !openings.is_empty()
+                || super::inventory::active(state).next().is_some()
+                || record.point.binding.is_some()
+            {
+                return Err(CONFLICT);
+            }
+            session
+                .abandon_pending_channel_opening()
+                .await
+                .map_err(|_| CONFLICT)?;
+            state.opening = None;
+            record.evidence = Some(stopped);
+            record
+                .point
+                .advance(stage, Some(Problem::Failed(Failure::UserDeclined)))?;
             Value::Null
         }
         Action::Decline if stage == FundingReview && !record.attempted => {
@@ -718,10 +784,19 @@ pub(super) async fn apply(
             }
             value
         }
+        Action::ReviewPeerClose { cell_deps, node } if stage == ChannelReady => {
+            json!(
+                record
+                    .peer_close(state, session, &node, cell_deps, now)
+                    .await?
+            )
+        }
         Action::ReviewClose {
             fee_rate,
             cell_deps,
-        } if stage == ChannelReady && record.point.problem.is_none() => {
+        } if (stage == ChannelReady && record.point.problem.is_none())
+            || (stage == Closing && record.escalating() && !record.close_ack) =>
+        {
             json!(record.close_review(fee_rate, cell_deps)?)
         }
         Action::Close {
@@ -731,20 +806,40 @@ pub(super) async fn apply(
             node,
         } if !record.payment_pending() => {
             let approved = approval.map(|value| *value);
+            let escalating = force && record.escalating();
             if force != approved.is_none()
-                || (record.close.is_some() && record.approved_close != approved)
+                || (!escalating && record.close.is_some() && record.approved_close != approved)
             {
                 return Err(CONFLICT);
             }
             if let Some(review) = &approved {
-                if *review != record.close_review(fee_rate, review.transaction.cell_deps.clone())? {
+                let deps = review.transaction.cell_deps.clone();
+                let expected = if fee_rate == 0 {
+                    if stage != ChannelReady {
+                        return Err(CONFLICT);
+                    }
+                    record.peer_close(state, session, &node, deps, now).await?
+                } else {
+                    record.close_review(fee_rate, deps)?
+                };
+                if *review != expected {
                     return Err(CONFLICT);
                 }
             }
             record.approved_close = approved;
-            record
-                .close(state, session, force, fee_rate, node, now)
-                .await?
+            if !force && fee_rate == 0 {
+                // RC2 has already sent our zero-fee shutdown response.
+                record.close = Some(
+                    json!({"channel_id":record.binding()?.channel_id, "force":false, "peer":true}),
+                );
+                record.close_ack = true;
+                record.point.advance(Closing, None)?;
+                Value::Null
+            } else {
+                record
+                    .close(state, session, force, fee_rate, node, now)
+                    .await?
+            }
         }
         Action::CloseAccepted
             if stage == Closing && record.close.is_some() && !record.close_ack =>
@@ -763,7 +858,7 @@ pub(super) async fn apply(
             tower,
             chain,
             intent,
-        } if stage == Closing && !record.unsettled_payment() => {
+        } if stage == Closing && record.spend.is_some() => {
             Box::pin(record.payout(session, &tower, *chain, *intent, now)).await?
         }
         Action::Problem { reason } => {

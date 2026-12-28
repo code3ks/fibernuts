@@ -3,10 +3,43 @@ import type { ccc } from "@ckb-ccc/connector-react";
 // CCC 2.2.2 renders the picker in open shadow roots. The header icons have
 // click handlers only, and the wallet buttons suppress browser focus rings.
 export function enableDialogKeys(modal: ccc.WebComponentConnector) {
+  // CCC exposes the displayed wallet separately from its connection. Show
+  // selection without revoking the old connection when the picker is cancelled.
+  const { signer, wallet } = modal;
+  if (wallet) modal.wallet = undefined;
+  let dispose: (() => void) | undefined;
+  let active = true;
+  async function waitForScene() {
+    type Component = HTMLElement & { updateComplete: Promise<boolean> };
+    await modal.updateComplete;
+    const picker = modal.shadowRoot?.querySelector<Component>("ccc-selecting-scene");
+    await picker?.updateComplete;
+    const scene = picker?.shadowRoot;
+    const dialog = scene?.querySelector<Component>("ccc-dialog");
+    await dialog?.updateComplete;
+    if (!active) return;
+    if (!scene || !dialog?.shadowRoot?.querySelector(".close")) return modal.close();
+    window.removeEventListener("keydown", opening);
+    dispose = bindPicker(modal, scene);
+  }
+  function opening(event: KeyboardEvent) {
+    if (event.key === "Escape") modal.close();
+    if (event.key === "Tab") event.preventDefault();
+  }
+  window.addEventListener("keydown", opening);
+  void waitForScene().catch(() => { if (active) modal.close(); });
+  return () => {
+    active = false;
+    window.removeEventListener("keydown", opening);
+    dispose?.();
+    if (wallet && !modal.wallet && modal.signer === signer) modal.wallet = wallet;
+  };
+}
+
+function bindPicker(modal: ccc.WebComponentConnector, scene: ShadowRoot) {
   const container = modal.shadowRoot?.querySelector<HTMLElement>(".main");
   if (container) container.style.transition = matchMedia("(prefers-reduced-motion: reduce)").matches ? "none" : "";
-  const scene = modal.shadowRoot?.querySelector("ccc-selecting-scene")?.shadowRoot;
-  const header = scene?.querySelector("ccc-dialog")?.shadowRoot;
+  const header = scene.querySelector("ccc-dialog")?.shadowRoot;
   const close = header?.querySelector<HTMLElement>(".close");
   const back = header?.querySelector<HTMLElement>(".back");
   function label(icon: HTMLElement | null | undefined, name: string) {
@@ -26,7 +59,7 @@ export function enableDialogKeys(modal: ccc.WebComponentConnector) {
   const list = document.createElement("div");
   list.style.cssText = "display:flex;flex-wrap:wrap;gap:0 16px";
   installs.append(list);
-  scene?.querySelector("ccc-dialog")?.append(installs);
+  scene.querySelector("ccc-dialog")?.append(installs);
   const links = [
     ["MetaMask", "https://metamask.io/download/"],
     ["OKX Wallet", "https://www.okx.com/download"],
@@ -44,10 +77,10 @@ export function enableDialogKeys(modal: ccc.WebComponentConnector) {
   });
   const update = () => {
     if (back) back.style.visibility = back.classList.contains("active") ? "visible" : "hidden";
-    const names = Array.from(scene?.querySelectorAll("ccc-button") ?? [], el => el.textContent ?? "");
+    const names = Array.from(scene.querySelectorAll("ccc-button"), el => el.textContent ?? "");
     for (const link of links) link.style.display = names.some(name => name.includes(link.textContent!)) ? "none" : "inline-flex";
     installs.hidden = !!back?.classList.contains("active") || links.every(link => link.style.display === "none");
-    const retry = scene?.querySelector("ccc-connecting")?.shadowRoot?.querySelector("ccc-button-pill");
+    const retry = scene.querySelector("ccc-connecting")?.shadowRoot?.querySelector("ccc-button-pill");
     const button = retry?.shadowRoot?.querySelector("button");
     if (button) button.style.minHeight = "40px";
   };
@@ -57,7 +90,7 @@ export function enableDialogKeys(modal: ccc.WebComponentConnector) {
     frame = requestAnimationFrame(update);
   });
   if (back) observer.observe(back, { attributes: true, attributeFilter: ["class"] });
-  if (scene) observer.observe(scene, { childList: true, subtree: true });
+  observer.observe(scene, { childList: true, subtree: true });
   update();
 
   const keyboard = (event: KeyboardEvent) => {
@@ -67,7 +100,7 @@ export function enableDialogKeys(modal: ccc.WebComponentConnector) {
       event.preventDefault();
       active.click();
     }
-    if (event.key !== "Tab" || !scene) return;
+    if (event.key !== "Tab") return;
     const options = Array.from(scene.querySelectorAll("ccc-button"), item => item.shadowRoot?.querySelector("button"));
     const retry = scene.querySelector("ccc-connecting")?.shadowRoot?.querySelector("ccc-button-pill");
     const buttons = [...options, ...links, retry?.shadowRoot?.querySelector("button"), back, close]

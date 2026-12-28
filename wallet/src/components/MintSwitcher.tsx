@@ -3,11 +3,12 @@ import { Check } from "lucide-react";
 import type { MintChoice } from "../lib/mint-profiles";
 import { Notice } from "./Primitives";
 
-export function MintSwitcher({ choices, error, mintUrl, busy, onSelect }: {
+export function MintSwitcher({ choices, error, mintUrl, busy, checking, onSelect }: {
   choices: MintChoice[];
   error?: string;
   mintUrl: string;
   busy: boolean;
+  checking: boolean;
   onSelect: (url: string) => void;
 }) {
   if (error) return <Notice tone="recoverable">{error}</Notice>;
@@ -25,8 +26,10 @@ export function MintSwitcher({ choices, error, mintUrl, busy, onSelect }: {
               type="button"
               aria-label={`${label} ${choice.mintUrl}`}
               aria-pressed={selected}
-              disabled={busy}
-              onClick={() => { if (!selected) onSelect(choice.mintUrl); }}
+              disabled={busy && !checking}
+              aria-disabled={checking || undefined}
+              title={checking ? "Checking a saved transfer. Wait before switching mints." : undefined}
+              onClick={() => { if (!busy && !selected) onSelect(choice.mintUrl); }}
             >
               <strong>
                 {label}
@@ -38,7 +41,7 @@ export function MintSwitcher({ choices, error, mintUrl, busy, onSelect }: {
         })}
       </div>
       <p className="field__hint" role="status">
-        {busy ? "Finish the current operation before switching mints."
+        {busy && !checking ? "Finish the current operation before switching mints."
           : current?.unit === "susd" ? "Sapa USD is experimental testnet cash with no mainnet value."
           : "Each mint has its own balance. Switching keeps your cash where it is."}
       </p>

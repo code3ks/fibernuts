@@ -5,7 +5,8 @@ mod signing;
 
 use super::*;
 use fiber_json_types::{
-    Channel, ChannelSigningStatus, Htlc, OutboundTlcStatus, SubmitChannelSignatureParams, TlcStatus,
+    Channel, ChannelSigningStatus, Htlc, InboundTlcStatus, OutboundTlcStatus,
+    SubmitChannelSignatureParams, TlcStatus,
 };
 use fiber_lsp_sdk::{ChannelSigner, PaymentAuthorization};
 use fiber_types::Pubkey;
@@ -14,6 +15,19 @@ use zeroize::Zeroize;
 
 type Session = HostedSession<Transaction>;
 type Signer = ChannelSigner<Transaction>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AbsentDispatch {
+    payment_hash: fiber_json_types::Hash256,
+    status: AbsentReason,
+}
+
+#[derive(Deserialize, Serialize)]
+enum AbsentReason {
+    Unsent,
+    SessionAbsent,
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
 enum Status {
@@ -29,6 +43,15 @@ enum Status {
     Failed,
 }
 
+// Keep proof exposure in the authenticated channel journal. A restored
+// Cashu snapshot alone cannot prove that the mint never received a melt.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum MeltHandoff {
+    Reserved,
+    Submitted { at: u64 },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Transfer {
@@ -40,7 +63,11 @@ pub(super) struct Transfer {
     invoice: Option<String>,
     quote: Option<Quote>,
     prepared: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    melt: Option<MeltHandoff>,
     accepted: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refunds: Vec<(u64, u64)>,
     status: Status,
     released: bool,
     balanced: bool,
@@ -92,6 +119,10 @@ pub(crate) enum Command {
         prepared: String,
         evidence: Evidence,
     },
+    HandoffMelt {
+        id: String,
+        prepared: String,
+    },
     Poll {
         id: String,
         prepared: String,
@@ -115,7 +146,7 @@ impl Transfer {
             "inbound":self.terms.inbound, "hash":self.terms.payment_hash,
             "expires":self.terms.expires_at_ms, "fee":self.fee().to_string(),
             "prepared":self.prepared, "status":self.status, "released":self.released,
-            "signedUpdates":self.signatures.len(),
+            "signedUpdates":self.signatures.len(), "melt":self.melt,
             "balanced":self.balanced, "finished":self.finished,
         })
     }
@@ -130,10 +161,18 @@ impl Transfer {
         .ok_or(CONFLICT)
     }
 
+    fn retry(&self, next: (u64, u64)) -> bool {
+        !self.terms.inbound
+            && !self.released
+            && matches!(self.status, Status::Created | Status::Inflight)
+            && self
+                .accepted
+                .is_some_and(|prior| next.0 > prior.0 && self.refunds.contains(&prior))
+    }
+
     fn matches_tlc(&self, t: &Htlc) -> bool {
         t.payment_hash == self.terms.payment_hash.into()
             && t.amount == self.terms.amount
-            && self.accepted.is_none_or(|id| id == (t.id, t.expiry))
             && self.terms.inbound == matches!(t.status, TlcStatus::Inbound(_))
             && t.expiry <= self.terms.max_tlc_expiry_ms
             && t.forwarding_channel_id.is_none()
@@ -141,21 +180,45 @@ impl Transfer {
     }
 
     fn check_row(&self, row: &Channel) -> Result<()> {
-        if row.pending_tlcs.len() > 1 || row.pending_tlcs.iter().any(|t| !self.matches_tlc(t)) {
-            return Err(CONFLICT);
+        let mut active = false;
+        let mut ids = std::collections::BTreeSet::new();
+        for t in &row.pending_tlcs {
+            if !self.matches_tlc(t) || !ids.insert(t.id) {
+                return Err(CONFLICT);
+            }
+            // During a retry RC2 can still expose the removal from the
+            // preceding lane. Only the SDK-checked cancellation can overlap.
+            if self.refunded(t) || (self.refunds.contains(&(t.id, t.expiry)) && Self::removing(t)) {
+                continue;
+            }
+            let id = (t.id, t.expiry);
+            if active || (self.accepted.is_some_and(|a| a != id) && !self.retry(id)) {
+                return Err(CONFLICT);
+            }
+            active = true;
         }
         Ok(())
     }
 
+    fn removing(t: &Htlc) -> bool {
+        use OutboundTlcStatus::{RemoteRemoved, RemoveWaitAck, RemoveWaitPrevAck};
+        matches!(
+            t.status,
+            TlcStatus::Outbound(RemoteRemoved | RemoveWaitPrevAck | RemoveWaitAck)
+        )
+    }
+
     fn refunded(&self, t: &Htlc) -> bool {
-        self.status == Status::Failed
-            && self.accepted.is_some()
+        let id = (t.id, t.expiry);
+        self.matches_tlc(t)
             && !self.released
+            && (self.refunds.contains(&id)
+                || (self.status == Status::Failed && self.accepted == Some(id)))
             && matches!(
                 t.status,
                 TlcStatus::Outbound(OutboundTlcStatus::RemoveAckConfirmed)
+                    | TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
             )
-            && self.matches_tlc(t)
     }
 
     async fn update(&mut self, state: &State, signer: &Signer, raw: &str, now: u64) -> Result<()> {
@@ -165,7 +228,9 @@ impl Transfer {
             self.receive(state, raw, false, now)?
         } else {
             let r = self.result(raw)?;
-            if r.status != PaymentStatus::Failed && r.fee != self.fee() {
+            // RC2 excludes failed attempts from the active fee while their
+            // removal signatures are still pending. The TLC debit stays exact.
+            if r.fee != self.fee() && !(r.fee == 0 && r.status != PaymentStatus::Success) {
                 return Err(CONFLICT);
             }
             match r.status {
@@ -188,10 +253,7 @@ impl Transfer {
         };
         if matches!(self.status, Status::Paid | Status::Success | Status::Failed)
             && self.status != next
-            || matches!(
-                (self.status, next),
-                (Status::Inflight, Status::Created) | (Status::Received, Status::Open)
-            )
+            || matches!((self.status, next), (Status::Received, Status::Open))
         {
             return Err(CONFLICT);
         }
@@ -238,17 +300,95 @@ impl Journal {
     }
 
     pub(crate) fn payment_view(&self) -> Option<Value> {
-        self.transfers.last().map(Transfer::view)
+        let transfer = self.transfers.last()?;
+        let mut view = transfer.view();
+        if self.point.stage == Closed && transfer.prepared.is_some() && !transfer.balanced {
+            // A confirmed withdrawal is independent of the last Fiber status.
+            // Do not invent a preimage, a payment success or a signed balance.
+            let paid = self.evidence.as_ref()?.get("wallet_rusd")?.as_str()?;
+            let (local, remote) = self.balances().ok()?;
+            view["onchain"] = json!(if paid == local.to_string() {
+                "Returned"
+            } else if transfer
+                .after((local, remote))
+                .is_ok_and(|v| paid == v.0.to_string())
+            {
+                "Transferred"
+            } else {
+                "Recovered"
+            });
+        }
+        Some(view)
+    }
+
+    pub(super) fn released_invoice(&self, hash: fiber_types::Hash256) -> bool {
+        self.transfers
+            .iter()
+            .any(|t| t.terms.inbound && t.terms.payment_hash == hash && t.released)
     }
 
     pub(super) fn payment_pending(&self) -> bool {
         self.transfers.last().is_some_and(|t| !t.finished)
     }
 
-    pub(super) fn unsettled_payment(&self) -> bool {
-        self.transfers
+    // A forced close can freeze the actor before or after the last transfer.
+    // An old actor is never used to calculate the actual on-chain payout.
+    pub(super) fn closed_balances(&self, row: &Channel) -> Result<bool> {
+        let balances = self.balances()?;
+        let observed = (row.local_balance, row.remote_balance);
+        let Some(t) = self
+            .transfers
             .last()
-            .is_some_and(|t| t.prepared.is_some() && !t.balanced)
+            .filter(|t| t.prepared.is_some() && !t.balanced)
+        else {
+            return Ok(observation::clear(row) && observed == balances);
+        };
+        t.check_row(row)?;
+        if !observation::clear(row) {
+            let mut locked = 0u128;
+            for tlc in &row.pending_tlcs {
+                if t.refunded(tlc) {
+                    continue;
+                }
+                // A peer can publish the prior exit before either side commits
+                // the announcement. Only the original balance is recoverable.
+                let announced = matches!(
+                    tlc.status,
+                    TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced)
+                        | TlcStatus::Inbound(
+                            InboundTlcStatus::RemoteAnnounced
+                                | InboundTlcStatus::AnnounceWaitPrevAck
+                        )
+                ) && t.accepted.is_none()
+                    && t.signatures.is_empty()
+                    && !t.released
+                    && observed == balances;
+                if !announced && t.accepted != Some((tlc.id, tlc.expiry)) {
+                    return Ok(false);
+                }
+                // RC2 excludes a failed RemoveWaitAck from the locked total
+                // even while retaining the actor row. Never infer a live refund.
+                if matches!(
+                    tlc.status,
+                    TlcStatus::Outbound(OutboundTlcStatus::RemoveWaitAck)
+                ) && row.offered_tlc_balance == 0
+                    && !t.released
+                    && observed == balances
+                {
+                    continue;
+                }
+                locked = locked.checked_add(tlc.amount).ok_or(INVALID)?;
+            }
+            let pair = if t.terms.inbound {
+                (0, locked)
+            } else {
+                (locked, 0)
+            };
+            if pair != (row.offered_tlc_balance, row.received_tlc_balance) {
+                return Ok(false);
+            }
+        }
+        Ok(observed == balances || (!t.signatures.is_empty() && observed == t.after(balances)?))
     }
 
     // Only an independently reconciled pair of signed exit states changes the
@@ -406,6 +546,7 @@ impl Journal {
                         return Err(CONFLICT);
                     }
                     t.quote = Some(quote);
+                    t.melt = Some(MeltHandoff::Reserved);
                     Value::Null
                 } else {
                     if t.quote.as_ref() != Some(&quote) {
@@ -421,6 +562,20 @@ impl Journal {
                 t.status = Status::Dispatched;
                 Ok(request)
             }
+            Command::HandoffMelt { id, prepared } => {
+                let t = self.current(&id)?;
+                if !t.terms.inbound
+                    || !matches!(t.melt, Some(MeltHandoff::Reserved))
+                    || t.prepared.as_ref() != Some(&prepared)
+                    || t.status != Status::Dispatched
+                    || now >= t.terms.expires_at_ms
+                    || t.quote.as_ref().is_none_or(|q| now >= q.expires)
+                {
+                    return Err(CONFLICT);
+                }
+                t.melt = Some(MeltHandoff::Submitted { at: now });
+                Ok(Value::Null)
+            }
             Command::Poll {
                 id,
                 prepared,
@@ -431,6 +586,35 @@ impl Journal {
                 if t.prepared.as_ref() != Some(&prepared) || t.balanced {
                     return Err(CONFLICT);
                 }
+                // An unsent or absent session is not a failed Fiber receipt.
+                // A new dispatch can be retired only before any authorized
+                // channel update, with the original live, signed balances.
+                if let Ok(missing) = decode_rpc::<AbsentDispatch>(&result) {
+                    if t.terms.inbound
+                        || t.status != Status::Dispatched
+                        || t.accepted.is_some()
+                        || !t.signatures.is_empty()
+                        || t.released
+                        || missing.payment_hash != t.terms.payment_hash.into()
+                    {
+                        return Err(CONFLICT);
+                    }
+                    let evidence = evidence.ok_or(PENDING)?;
+                    self.ready(state, session, &evidence, now).await?;
+                    let (row, _) = evidence.node.payment_status(self, state, now)?;
+                    if !signing::settled(&signer, &row).await? {
+                        return Err(PENDING);
+                    }
+                    let t = self.current(&id)?;
+                    signer
+                        .authorize_cancellation(t.terms.payment_hash)
+                        .await
+                        .map_err(|_| CONFLICT)?;
+                    t.status = Status::Failed;
+                    t.balanced = true;
+                    self.point.advance(ChannelReady, None)?;
+                    return Ok(Value::Null);
+                }
                 t.update(state, &signer, &result, now).await?;
                 // An unavailable chain or monitor must not hide a held invoice.
                 // Status alone can never sign, release a preimage or move value.
@@ -439,14 +623,29 @@ impl Journal {
                 };
                 let (mut row, status) = evidence.node.payment_status(self, state, now)?;
                 let live = evidence.chain.payment_cell(self)?;
+                if matches!(
+                    self.point.problem,
+                    Some(Problem::Recoverable(
+                        Reason::UnknownOutcome | Reason::SignerUnavailable
+                    ))
+                ) {
+                    self.point.advance(ChannelReady, None)?;
+                }
                 let t = self.current(&id)?;
-                t.check_row(&row)?;
+                if matches!(t.melt, Some(MeltHandoff::Reserved))
+                    && (t.status != Status::Failed
+                        || !matches!(status.status, ChannelSigningStatus::NoSignatureRequired))
+                {
+                    return Err(PENDING);
+                }
                 if !matches!(status.status, ChannelSigningStatus::NoSignatureRequired) {
                     t.authorize_refund(&signer, &row, &status.status, balances)
                         .await?;
+                    t.check_row(&row)?;
                     let signature = t.sign(session, status, now).await?;
                     return Ok(json!({"signature":signature}));
                 }
+                t.check_row(&row)?;
                 if t.status == Status::Received {
                     return t.release(&signer, &row, live, evidence.median, now).await;
                 }
@@ -469,8 +668,13 @@ impl Journal {
                 Ok(Value::Null)
             }
             Command::Finish { id, prepared } => {
+                let withdrawn = self.point.stage == Closed
+                    && self
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| e.get("wallet_rusd").is_some());
                 let t = self.current(&id)?;
-                if !t.balanced || t.prepared.as_ref() != Some(&prepared) {
+                if !(t.balanced || withdrawn) || t.prepared.as_ref() != Some(&prepared) {
                     return Err(CONFLICT);
                 }
                 t.finished = true;

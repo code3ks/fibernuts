@@ -33,6 +33,10 @@ describe("JoyID RUSD preflight", () => {
     expect(() => checkRecoveryCapacity([...cells, cell("4", 100n * ckb), cell("5", 100n * ckb)], partial))
       .toThrow("InsufficientRecovery");
     checkRecoveryCapacity([...cells, cell("4", 200n * ckb)], partial);
+    const fragmented = [token, ...Array.from({ length: 10 }, (_, i) => cell(String(i), 100n * ckb))];
+    const planned = fundingPlan(fragmented, "999999", policy);
+    checkRecoveryCapacity(fragmented, planned);
+    expect(planned.selected).toHaveLength(5);
     checkRecoveryCapacity(cells, fundingPlan(cells, "1000000", policy));
   });
 

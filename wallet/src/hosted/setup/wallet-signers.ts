@@ -108,6 +108,10 @@ export class WalletSigners extends ccc.SignersController {
   }
 }
 
+export function selectionOf(signer?: ccc.Signer) {
+  return signer instanceof AccountSigner ? signer.selection : undefined;
+}
+
 export async function readAccount(selected: ccc.Signer, name: string, disconnect: () => void): Promise<WalletAccount> {
   if (!(selected instanceof AccountSigner) || !selected.selection || !await selected.isConnected()) throw new Error();
   const signer = selected.source;

@@ -131,3 +131,60 @@ test("tampering with encrypted state prevents restore and never generates a repl
     await expect(restore()).rejects.toThrow("StorageFailure");
   });
 });
+
+test("independent signers survive a missing wallet hint and require a choice for multiple matches", async ({ baseURL }) => {
+  await withProvider(baseURL, async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { HostedSigner } = await import("/src/hosted/client.ts");
+      const { Vault } = await import("/src/hosted/vault.ts");
+      const first = window.client.channel.profile;
+      const original = window.client.approval;
+      await window.client.close();
+      const legacy = async abort => {
+        const db = await new Promise((resolve, reject) => {
+          const request = indexedDB.open("fibernuts.hosted-signer");
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = reject;
+        });
+        try {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction("profiles", "readwrite");
+            tx.oncomplete = resolve;
+            tx.onabort = abort ? resolve : reject;
+            const store = tx.objectStore("profiles");
+            const request = store.get(original.context);
+            request.onsuccess = () => {
+              const record = request.result;
+              delete record.device.wallet;
+              store.put(record, original.context);
+              if (abort) tx.abort();
+            };
+          });
+        } finally { db.close(); }
+      };
+      await legacy(true);
+      const unchanged = (await Vault.savedWallets()).length;
+      await legacy(false);
+      const other = { ...first.wallet, args: "0x5678" };
+      const second = { ...first, wallet: other, shutdown: other };
+      const signer = await HostedSigner.create(second);
+      const alternate = signer.approval;
+      await signer.close();
+      const visible = (await Vault.savedWallets()).length;
+      const reason = async task => {
+        try { await task; return "accepted"; } catch (e) { return e.reason; }
+      };
+      const ambiguous = await reason(HostedSigner.existing([second, first]));
+      const restored = await HostedSigner.existing([first, second], original.profile);
+      const same = restored.approval.root === original.root;
+      await restored.close();
+      const account = await HostedSigner.existing([first, second], alternate.profile);
+      const separate = original.root !== account.approval.root && alternate.root === account.approval.root;
+      await account.close();
+      const wrong = await reason(HostedSigner.create({ ...first, origin: "https://other.invalid" }));
+      return { unchanged, visible, ambiguous, same, separate, wrong, count: (await Vault.savedWallets()).length };
+    });
+    expect(result).toEqual({ unchanged: 1, visible: 1, ambiguous: "SelectAccount", same: true,
+      separate: true, wrong: "SignerConflict", count: 2 });
+  });
+});

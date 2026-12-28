@@ -1,5 +1,5 @@
 import { CheckCircle2, Link2, RefreshCw, Server, ShieldAlert } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { Button, Notice, StatusBadge } from "../components/Primitives";
 import { SettlementFacts } from "../components/SettlementFacts";
@@ -14,6 +14,8 @@ export function MintScreen({
   context,
   status,
   profile,
+  balance,
+  proofCount,
   connectionError,
   onChangeMint,
   onRetry,
@@ -23,12 +25,18 @@ export function MintScreen({
   context: SettlementContext;
   status: MintConnectionStatus;
   profile: MintProfile | null;
+  balance: number | null;
+  proofCount: number;
   connectionError?: string | null;
   onChangeMint: (url: string) => void;
   onRetry: () => void;
 }) {
   const [draft, setDraft] = useState(mintUrl);
   const [error, setError] = useState<string | null>(null);
+  const [manualCheck, setManualCheck] = useState(false);
+  useEffect(() => {
+    if (status !== "connecting") setManualCheck(false);
+  }, [status]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -58,6 +66,8 @@ export function MintScreen({
         </section>
         <SettlementFacts context={context} mintUrl={mintUrl} unit={ticker} />
         <dl className="detail-list mint-facts">
+          <div><dt>Stored ecash</dt><dd>{balance === null ? "Unit unconfirmed" : `${balance} units · 1 unit = 0.01 ${ticker}`}</dd></div>
+          <div><dt>Stored proofs</dt><dd>{proofCount}</dd></div>
           <div><dt>Fiber add cash</dt><dd>{profile ? (profile.supportsFiberMint ? "Advertised" : "Not advertised") : "Unavailable"}</dd></div>
           <div><dt>Fiber cash out</dt><dd>{profile ? (profile.supportsFiberMelt ? "Advertised" : "Not advertised") : "Unavailable"}</dd></div>
           <div><dt>Lost-response recovery</dt><dd>{profile ? (profile.supportsRestore ? "NUT-09 advertised" : "Not advertised") : "Unavailable"}</dd></div>
@@ -68,7 +78,8 @@ export function MintScreen({
           <div><dt>Public key</dt><dd className="mono detail-list__clip">{profile?.pubkey || "Unavailable"}</dd></div>
         </dl>
         {connectionError ? <Notice tone="recoverable" title={status === "incompatible" ? "Mint is incompatible" : "Mint could not be reached"}>{connectionError}</Notice> : null}
-        <Button variant="secondary" icon={RefreshCw} busy={status === "connecting"} disabled={!navigator.onLine} onClick={onRetry}>Check connection</Button>
+        <Button variant="secondary" icon={RefreshCw} busy={manualCheck} locked={status === "connecting"}
+          disabled={!navigator.onLine} onClick={() => { setManualCheck(true); onRetry(); }}>Check connection</Button>
       </div>
 
       <aside className="mint-layout__aside">

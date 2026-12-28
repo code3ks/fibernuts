@@ -59,12 +59,31 @@ pub(in crate::tests) fn resolution(
     total: u128,
     refund_fee: Option<u128>,
 ) -> Value {
-    let cancelled = refund_fee.is_some();
-    let debit = CENT + refund_fee.unwrap_or_default();
+    attempt(
+        material,
+        incoming,
+        now,
+        total,
+        refund_fee.unwrap_or_default(),
+        refund_fee.is_some(),
+        0,
+    )
+}
+
+pub(in crate::tests) fn attempt(
+    material: ChannelOpenSignerMaterial,
+    incoming: Option<Hash256>,
+    now: u64,
+    total: u128,
+    fee: u128,
+    cancelled: bool,
+    id: u64,
+) -> Value {
+    let debit = CENT + fee;
     let opening = peer_opening(material.clone(), total);
     let inbound = incoming.is_some();
     let hash = incoming.unwrap_or_else(|| HashAlgorithm::CkbHash.hash([41; 32]).into());
-    let expiry = now + 90_000_000;
+    let expiry = now + 90_000_000 + id;
     let local: Pubkey = material.base_public_keys.funding_pubkey.try_into().unwrap();
     let base: Pubkey = material.base_public_keys.tlc_base_key.try_into().unwrap();
     let local_key =
@@ -76,20 +95,21 @@ pub(in crate::tests) fn resolution(
         serde_json::from_value(opening["proposal"]["channel_id"].clone()).unwrap();
     let mut vectors = vec![];
     let mut latest = Value::Null;
+    let mut locked = Value::Null;
     for resolving in [false, true] {
-        let version = 2 + u64::from(inbound) * 2 + u64::from(resolving);
-        let local_amount = if resolving && (inbound || cancelled) {
+        let version = 2 + (u64::from(inbound) + id) * 2 + u64::from(resolving);
+        let local_amount = if resolving && (inbound != cancelled) {
             total
         } else {
             total - debit
         };
-        let remote_amount = if resolving && !inbound && !cancelled {
-            CENT
+        let remote_amount = if resolving && (inbound == cancelled) {
+            debit
         } else {
             0
         };
         for (remote, revoke) in [(false, false), (false, true), (true, false), (true, true)] {
-            let index = 2 + usize::from(inbound) * 8 + vectors.len();
+            let index = 2 + (usize::from(inbound) + id as usize) * 8 + vectors.len();
             let mut keys = if remote {
                 [local, remote_key]
             } else {
@@ -131,9 +151,9 @@ pub(in crate::tests) fn resolution(
                 keys.sort();
                 let tlc = SettlementTlc {
                     tlc_id: if remote == inbound {
-                        TLCId::Received(0)
+                        TLCId::Received(id)
                     } else {
-                        TLCId::Offered(0)
+                        TLCId::Offered(id)
                     },
                     hash_algorithm: HashAlgorithm::CkbHash,
                     payment_hash: hash,
@@ -165,6 +185,16 @@ pub(in crate::tests) fn resolution(
                 let tx = template.as_builder().raw(raw).build();
                 if !remote {
                     latest = json!(format!("0x{}", hex::encode(tx.calc_tx_hash().as_slice())));
+                    if !resolving {
+                        let witness = fiber_types::settlement_data_to_witness(
+                            &data,
+                            remote,
+                            base,
+                            peer.tlc_base_key.pubkey(),
+                        );
+                        locked = json!({"tx":ckb_jsonrpc_types::Transaction::from(tx.clone()),
+                            "witness":hex::encode(witness)});
+                    }
                 }
                 let settlement = SigningSettlement {
                     local_amount,
@@ -176,7 +206,7 @@ pub(in crate::tests) fn resolution(
                         vec![]
                     } else {
                         vec![SigningSettlementTlc {
-                            tlc_id: 0,
+                            tlc_id: id,
                             local_key_commitment_number: 1,
                             inbound,
                             payment_hash: hash.into(),
@@ -254,9 +284,9 @@ pub(in crate::tests) fn resolution(
     } else {
         TlcStatus::Outbound(OutboundTlcStatus::Committed)
     };
-    let tlc = json!({"id":"0x0","amount":format!("0x{debit:x}"),"payment_hash":hash,"expiry":format!("0x{expiry:x}"),
+    let tlc = json!({"id":format!("0x{id:x}"),"amount":format!("0x{debit:x}"),"payment_hash":hash,"expiry":format!("0x{expiry:x}"),
         "forwarding_channel_id":null,"forwarding_tlc_id":null,"status":status});
-    json!({"hash":hash,"vectors":vectors,"tlc":tlc,"invoice":invoice(hash,inbound,now,false,if inbound {900} else {1800}),
+    json!({"hash":hash,"locked":locked,"vectors":vectors,"tlc":tlc,"invoice":invoice(hash,inbound,now,false,if inbound {900} else {1800}),
         "long":invoice(hash,false,now,false,3600)["invoice_address"],
         "short":invoice(hash,false,now,false,300)["invoice_address"],
         "cancelled":invoice(HashAlgorithm::CkbHash.hash([42; 32]).into(),false,now,false,1800)["invoice_address"],

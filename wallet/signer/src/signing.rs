@@ -23,6 +23,8 @@ pub(super) struct BoundOpening {
 pub(super) struct Review {
     request: [u8; 32],
     envelope: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment: Option<[u8; 32]>,
     approval: String,
     response: Option<SubmitChannelSignatureParams>,
 }
@@ -120,7 +122,31 @@ pub(super) async fn process(
             "channel": channel, "request": request_id, "transition": transition, "outpoint": bound.outpoint,
         })
     };
+    // A reconnect may rotate the request and nonce before confirmation.
+    // Bind every economic and identity field independently of that allocation.
+    let intent = serde_json::to_vec(&(
+        channel,
+        transition,
+        settlement,
+        &content.slot,
+        &content.commitment_counter,
+        &content.key_agg_ctx,
+        &content.content,
+        &content.v2.as_ref().ok_or(INVALID)?.owner,
+    ))
+    .map_err(|_| INVALID)?;
+    let intent = blake2b_hash_with_salt(&intent, b"fibernuts-opening-intent/v1");
     let entry = &mut bound.lanes[lane];
+    if entry.as_ref().is_some_and(|saved| {
+        saved.request != request
+            && confirmation.is_none()
+            && saved.response.is_none()
+            && saved.commitment == Some(intent)
+    }) {
+        // The SDK must independently approve this fresh request below. The
+        // previous approval cannot confirm it, even when amounts are identical.
+        *entry = None;
+    }
     if let Some(saved) = entry.as_ref() {
         if saved.request != request
             || saved.envelope != envelope
@@ -166,6 +192,7 @@ pub(super) async fn process(
     let saved = entry.get_or_insert_with(|| Review {
         request,
         envelope,
+        commitment: Some(intent),
         approval: approval.clone(),
         response: None,
     });

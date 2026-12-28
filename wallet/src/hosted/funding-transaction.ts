@@ -1,7 +1,7 @@
 import { ccc } from "@ckb-ccc/ccc";
 import { JsonRpcTransformers, type JsonRpcTransaction } from "@ckb-ccc/ccc/advanced";
 import { ChainReader, matches, script, type Cell, type FundingTransaction, type Script } from "./chain";
-import type { Binding, ChannelConfig } from "./channel";
+import type { Binding, ChannelConfig, PayoutReview } from "./channel";
 import { bindProfile, check, SignerError, type HostedProfile } from "./profile";
 
 // CCC needs a chain to decode addresses, not an RPC fallback. Only ChainReader
@@ -42,8 +42,21 @@ function output(o: Cell["output"]) {
   return { capacity: o.capacity, lock: cccScript(o.lock), type: o.type && cccScript(o.type) };
 }
 
-export async function signingRequest(wallet: HostedProfile["wallet"], binding: Binding, raw: FundingTransaction,
+export function signingRequest(wallet: HostedProfile["wallet"], binding: Binding, raw: FundingTransaction,
   cells: Cell[], witnessSize: 65 | 85 | 129) {
+  return prepare(wallet, raw, cells, witnessSize, 0, binding.funding_tx_hash);
+}
+
+export function payoutRequest(wallet: HostedProfile["wallet"], review: PayoutReview, commitment: Cell,
+  witnessSize: 65 | 85 | 129) {
+  check(review.wallet_input && !matches(commitment.output.lock, script(wallet)), "SignerConflict");
+  const tx = review.transaction;
+  return prepare(wallet, tx, [commitment, review.wallet_input], witnessSize, 1,
+    JsonRpcTransformers.transactionTo(tx as JsonRpcTransaction).hash());
+}
+
+async function prepare(wallet: HostedProfile["wallet"], raw: FundingTransaction, cells: Cell[],
+  witnessSize: 65 | 85 | 129, position: number, hash: string) {
   const tx = ccc.Transaction.from({
     version: raw.version, headerDeps: raw.header_deps, witnesses: raw.witnesses,
     cellDeps: raw.cell_deps.map(({ out_point, dep_type }) => ({
@@ -58,19 +71,19 @@ export async function signingRequest(wallet: HostedProfile["wallet"], binding: B
     }),
     outputs: raw.outputs.map(output), outputsData: raw.outputs_data,
   });
-  check(tx.hash() === binding.funding_tx_hash && cells.length === raw.inputs.length, "SignerConflict");
+  check(tx.hash() === hash && cells.length === raw.inputs.length, "SignerConflict");
   const bytes = ccc.hexFrom(tx.rawToBytes());
   // The leader placeholder is part of the digest. Never let an extension prepare or rebalance the transaction.
   await tx.prepareSighashAllWitness(wallet, witnessSize, testnet);
   const info = await tx.getSignHashInfo(wallet, testnet);
-  check(info?.position === 0 && matches(cells[0].output.lock, script(wallet)));
-  return { tx, bytes, challenge: info.message.slice(2), raw };
+  check(info?.position === position && matches(cells[position].output.lock, script(wallet)));
+  return { tx, position, bytes, challenge: info.message.slice(2), raw };
 }
 
 export type SigningRequest = Awaited<ReturnType<typeof signingRequest>>;
 
 export function walletResult(request: SigningRequest, response: ccc.Transaction | JsonRpcTransaction) {
-  const { raw, bytes } = request;
+  const { raw, bytes, position } = request;
   // Rei's connector forwards the provider response. Normalize an RPC or CCC
   // transaction before comparing canonical bytes, including every peer witness.
   check(response && typeof response === "object" &&
@@ -80,15 +93,17 @@ export function walletResult(request: SigningRequest, response: ccc.Transaction 
     : ccc.Transaction.from(response);
   check(ccc.hexFrom(returned.rawToBytes()) === bytes &&
     returned.witnesses.length === Math.max(1, raw.witnesses.length) &&
-    returned.witnesses.slice(1).every((witness, i) => witness === raw.witnesses[i + 1]), "SignerConflict");
-  const lock = returned.getWitnessArgs(0)?.lock;
+    returned.witnesses.every((witness, i) => i === position || witness === raw.witnesses[i]), "SignerConflict");
+  const lock = returned.getWitnessArgs(position)?.lock;
   check(lock && lock.length <= 8194 &&
-    ccc.hexFrom(ccc.WitnessArgs.from({ lock }).toBytes()) === returned.witnesses[0], "UnknownData");
+    ccc.hexFrom(ccc.WitnessArgs.from({ lock }).toBytes()) === returned.witnesses[position], "UnknownData");
   return lock;
 }
 
 export function withWalletLock(request: SigningRequest, lock: string): FundingTransaction {
   const witness = ccc.hexFrom(ccc.WitnessArgs.from({ lock }).toBytes());
   // Only this wallet's leader witness can cross the boundary back into Fiber.
-  return { ...request.raw, witnesses: [witness, ...request.raw.witnesses.slice(1)] };
+  const witnesses = request.raw.witnesses.slice();
+  witnesses[request.position] = witness;
+  return { ...request.raw, witnesses };
 }

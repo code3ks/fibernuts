@@ -29,7 +29,8 @@ interface Stored extends RecordHeader {
 }
 
 type Wallet = HostedProfile["wallet"];
-type SavedWallet = { context: string; id: string; wallet: Wallet };
+type IndexedWallet = { context: string; id: string; wallet?: Wallet };
+type SavedWallet = Required<IndexedWallet>;
 
 function sameWallet(a: Wallet, b: Wallet) {
   return a.codeHash === b.codeHash && a.hashType === b.hashType && a.args === b.args;
@@ -74,21 +75,26 @@ function database(): Promise<IDBDatabase> {
 
 // Read only the public lookup hints into the list. Keep the existing database
 // format and never select an account by the order of its encrypted records.
-function readWallets(store: IDBObjectStore, done: (items: SavedWallet[]) => void, conflict: () => void) {
-  const items: SavedWallet[] = [];
+function readWallets(store: IDBObjectStore, done: (items: IndexedWallet[]) => void, conflict: () => void) {
+  const items: IndexedWallet[] = [];
   const ids = new Set<string>(), locks = new Set<string>();
   const cursor = store.openCursor();
   cursor.onsuccess = () => {
     const row = cursor.result;
     if (!row) return done(items);
     const device = (row.value as Stored)?.device;
-    if (!device?.wallet || !digest(device.id) || !digest(device.context) || row.key !== device.context) return conflict();
+    if (!digest(device?.id) || !digest(device.context) || row.key !== device.context || ids.has(device.id)) return conflict();
+    ids.add(device.id);
+    if (device.wallet === undefined) {
+      items.push({ id: device.id, context: device.context });
+      row.continue();
+      return;
+    }
     let wallet: Wallet;
     try { wallet = bindLock(device.wallet); }
     catch { return conflict(); }
     const lock = JSON.stringify(wallet);
-    if (ids.has(device.id) || locks.has(lock)) return conflict();
-    ids.add(device.id);
+    if (locks.has(lock)) return conflict();
     locks.add(lock);
     items.push({ id: device.id, context: device.context, wallet });
     row.continue();
@@ -96,7 +102,7 @@ function readWallets(store: IDBObjectStore, done: (items: SavedWallet[]) => void
 }
 
 // Use both Web Locks and a durable CAS. Never wait for Web Crypto inside a live IDB transaction.
-function access(db: IDBDatabase, key: string, change?: { previous?: Stored; next: Stored; separateWallet?: boolean }) {
+function access(db: IDBDatabase, key: string, change?: { previous?: Stored; next: Stored }) {
   return new Promise<Stored | undefined>((resolve, reject) => {
     const tx = db.transaction("profiles", change ? "readwrite" : "readonly", { durability: "strict" });
     const profiles = tx.objectStore("profiles");
@@ -108,8 +114,8 @@ function access(db: IDBDatabase, key: string, change?: { previous?: Stored; next
       // of the funding script in the same transaction as the initial insert.
       readWallets(profiles, items => {
         const { wallet, id } = change.next.device;
-        if (!wallet || items.some(item => !change.separateWallet || item.context === key ||
-            item.id === id || sameWallet(item.wallet, wallet))) return rejectConflict();
+        if (!wallet || items.some(item => item.context === key || item.id === id ||
+            (item.wallet && sameWallet(item.wallet, wallet)))) return rejectConflict();
         profiles.add(change.next, key);
       }, rejectConflict);
     } else {
@@ -118,7 +124,12 @@ function access(db: IDBDatabase, key: string, change?: { previous?: Stored; next
         old = request.result;
         if (!change) return;
         if (!old || old.revision !== change.previous?.revision || old.tag !== change.previous.tag) return rejectConflict();
-        profiles.put(change.next, key);
+        if (old.device.wallet !== undefined) profiles.put(change.next, key);
+        else readWallets(profiles, items => {
+          const wallet = change.next.device.wallet;
+          if (!wallet || items.some(item => item.wallet && sameWallet(item.wallet, wallet))) return rejectConflict();
+          profiles.put(change.next, key);
+        }, rejectConflict);
       };
     }
     tx.oncomplete = () => resolve(old);
@@ -151,11 +162,11 @@ export class Vault {
     private readonly release: () => void, private current?: Stored, private staged = false,
   ) {}
 
-  static async savedWallets() {
+  private static async index() {
     check(window.isSecureContext && navigator.locks && window.indexedDB && crypto.subtle, "StorageFailure");
     const db = await database();
     try {
-      return await new Promise<SavedWallet[]>((resolve, reject) => {
+      return await new Promise<IndexedWallet[]>((resolve, reject) => {
         const tx = db.transaction("profiles");
         tx.onabort = () => reject(new SignerError("StorageFailure"));
         readWallets(tx.objectStore("profiles"), resolve, () => reject(new SignerError("SignerConflict")));
@@ -163,20 +174,26 @@ export class Vault {
     } finally { db.close(); }
   }
 
+  static async savedWallets() {
+    return (await this.index()).filter((item): item is SavedWallet => !!item.wallet);
+  }
+
   static async profileId(profile: HostedProfile): Promise<string | null> {
     return (await this.matchProfile([profile]))?.id ?? null;
   }
 
-  static async matchProfile(profiles: HostedProfile[]) {
+  static async matchProfile(profiles: HostedProfile[], selected?: string) {
     const contexts = await Promise.all(profiles.map(p => sha256(JSON.stringify(p))));
-    const matches = (await this.savedWallets()).filter(item =>
-      contexts.includes(item.context) || profiles.some(profile => sameWallet(profile.wallet, item.wallet)));
-    if (!matches.length) return null;
-    const { id, wallet, context } = matches[0];
+    const matches = (await this.index()).filter(({ wallet, context, id }) =>
+      (selected === undefined || selected === id) && (contexts.includes(context) ||
+        (wallet && profiles.some(p => sameWallet(p.wallet, wallet)))));
+    if (!matches.length && selected === undefined) return null;
+    check(matches.length <= 1, "SelectAccount");
+    check(matches.length === 1, "SignerConflict");
+    const { id, context, wallet } = matches[0];
     const profile = profiles[contexts.indexOf(context)];
-    // A different operator, asset or policy for a known lock is a conflict,
-    // never an invitation to create a replacement signer.
-    check(matches.length === 1 && profile && sameWallet(profile.wallet, wallet), "SignerConflict");
+    // A hint alone must never select a different deployment for a known lock.
+    check(profile && (!wallet || sameWallet(profile.wallet, wallet)), "SignerConflict");
     return { id, profile };
   }
 
@@ -198,13 +215,16 @@ export class Vault {
         check(current === undefined, "SignerConflict");
       }
       check(!stage || !current, "SignerConflict");
-      const device = current?.device ?? { ...await newDevice(context), wallet: profile.wallet };
+      const device = { ...(current?.device ?? await newDevice(context)), wallet: profile.wallet };
       const vault = new Vault(device, profile.node, db, release, current, stage);
       const identity = current
         ? await vault.step<PublicIdentity>({ type: "inspect" })
         : await vault.step<PublicIdentity>({ type: "create" }, { head: null, pending: null, checkedAt: null });
       check(!identity.checkpoint || (profile.funding && identity.checkpoint.profile === "0x" + device.id &&
         identity.checkpoint.tenant === identity.tenant), "SignerConflict");
+      // Only an exact context and a successful authenticated restore can
+      // supply an older record's missing public hint. Keep its original keys.
+      if (current && current.device.wallet === undefined) await vault.write(null, {});
       return { vault, identity };
     } catch (error) {
       db?.close();
@@ -223,7 +243,7 @@ export class Vault {
   async persist() {
     if (!this.staged) return;
     check(this.current?.revision === 1, "SignerConflict");
-    await access(this.db, this.device.context, { next: this.current, separateWallet: true });
+    await access(this.db, this.device.context, { next: this.current });
     this.staged = false;
   }
 

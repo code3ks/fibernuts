@@ -8,10 +8,14 @@ export function RouteCapacity({ origin, revision }: { origin: string; revision?:
   useEffect(() => {
     const controller = new AbortController();
     set(undefined);
-    void routeLiquidity(origin, controller.signal).then(
-      route => { if (!controller.signal.aborted) set(route); },
-      () => { if (!controller.signal.aborted) set(null); },
-    );
+    // A remount can cancel this display read before it reaches the network.
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      void routeLiquidity(origin, controller.signal).then(
+        route => { if (!controller.signal.aborted) set(route); },
+        () => { if (!controller.signal.aborted) set(null); },
+      );
+    });
     return () => controller.abort();
   }, [origin, revision, attempt]);
   return <section className="on-chain" aria-label="RUSD mint route">

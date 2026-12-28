@@ -4,7 +4,7 @@ import { isChangePending, operationNeedsAttention, recordPaidInvoice, type AddCa
   type ChannelPayment, type WalletOperation } from "../domain/operations";
 import type { SettlementContext } from "../domain/settlement-context";
 import { checkWalletSnapshot, type WalletSnapshot } from "../lib/storage";
-import { asMeltQuote, storeMeltQuote, sumProofs, units, type FibernutsWallet,
+import { asMeltQuote, MeltInputShortfall, storeMeltQuote, sumProofs, units, type FibernutsWallet,
   type MeltExecution, type MintQuote } from "../lib/wallet";
 import type { HostedChannel, PaymentQuote, PaymentView, ProtectionMonitor } from "./channel";
 import { check, sha256, SignerError } from "./profile";
@@ -88,7 +88,7 @@ function receipt(channel: HostedChannel, payment: PaymentView): Receipt {
       "SignerConflict");
   }
   const closing = point?.stage === "Closing" || point?.stage === "Closed";
-  check(point?.binding && (point.stage === "ChannelReady" || (closing && (!payment.prepared || payment.balanced))),
+  check(point?.binding && (point.stage === "ChannelReady" || closing),
     "SignerConflict");
   return { profile: point.profile, tenant: point.tenant, origin, node, channel: point.binding.channel_id,
     chain, mintKey: payment.mintKey, routeFee: payment.fee };
@@ -126,14 +126,22 @@ async function whileSigning<T>(request: Promise<T>, ms: number) {
   } finally { clearTimeout(timer); }
 }
 
+async function mintStatus<T>(request: Promise<T>, signing: boolean) {
+  // Keep signing responsive while an issuer waits for the last commitment.
+  // Once the actor closes, a slow issuer must still have time to answer.
+  const result = await whileSigning(request, signing ? 1500 : 30_000);
+  if (result === null && !signing) throw new SignerError("Unavailable", "mint");
+  return result;
+}
+
 function validate(op: Transfer, channel: HostedChannel, payment: PaymentView) {
   const scope = receipt(channel, payment);
   const { mint, unit } = channel.profile;
   check(op?.hosted && Object.entries(scope).every(([key, value]) => op.hosted[key as keyof Receipt] === value) &&
     op.id === payment.id && op.amount === payment.amount && op.mintUrl === mint && op.unit === unit &&
     op.context && supportsSetup(mint, op.context) && (op.kind === "cashout") === payment.inbound &&
-    (op.kind === "add" || (op.quote.amount === op.amount && op.quote.unit === unit && op.quote.request === op.invoice)) &&
-    (!payment.prepared || payment.prepared === op.hosted.prepared));
+    (op.kind === "add" || (op.quote.amount === op.amount && op.quote.unit === unit && op.quote.request === op.invoice)));
+  check(!payment.prepared || payment.prepared === op.hosted.prepared, "SignerConflict");
   return scope;
 }
 
@@ -168,7 +176,21 @@ function credit(account: Account, op: Transfer, next: WalletOperation, proofs: P
   account.save(next, combined);
 }
 
+function mintCompleted(op: Transfer) {
+  return op.kind === "add" ? op.state === "settled" : op.state === "paid" && op.quote.state === "PAID";
+}
+
+function canResolveUnpaid(payment: PaymentView) {
+  if (payment.released) return false;
+  // A penalty or older commitment can settle a different wallet amount.
+  // The payout closes the channel. Only the original Fiber failure can
+  // resolve an unpaid quote in that case.
+  if (payment.balanced || payment.onchain === "Recovered") return payment.status === "Failed";
+  return payment.onchain === "Returned" && payment.status !== "Success" && payment.status !== "Paid";
+}
+
 export function completed(op: Transfer, payment: PaymentView) {
+  if (payment.onchain) return mintCompleted(op) || (op.state === "failed" && canResolveUnpaid(payment));
   return payment.balanced && (payment.status === "Failed" ? op.state === "failed" && !payment.released :
     op.kind === "add" ? payment.status === "Success" && op.state === "settled" :
       payment.status === "Paid" && payment.released && op.state === "paid");
@@ -216,7 +238,16 @@ export class Settlement {
   }
 
   review(account: Account, start?: Start) {
-    return this.#exclusive(() => this.#review(account, start));
+    return this.#exclusive(async () => {
+      const terms = await this.#review(account, start);
+      // Keep a short-lived first quote inside this review. A replacement
+      // still needs explicit confirmation, even if its fee is unchanged.
+      if (!terms.reserved && terms.operation.kind === "add" &&
+          reviewDeadline(this.#payment(), terms.operation) <= Date.now() + ADD_REVIEW_MARGIN_MS) {
+        return this.#refresh(account, terms);
+      }
+      return terms;
+    });
   }
 
   discard(account: Account) {
@@ -233,6 +264,21 @@ export class Settlement {
 
   reconcile(account: Account) {
     return this.#exclusive(() => this.#reconcile(account));
+  }
+
+  // Losing provider access must not strand a paid quote. This path uses
+  // only the existing signer-bound reservation and its original issuer.
+  recoverAtMint(account: Account) {
+    return this.#exclusive(async () => {
+      const payment = this.#payment();
+      const op = stored(account, this.channel, payment);
+      const stage = this.channel.checkpoint?.stage;
+      const closing = stage === "Closing" || stage === "Closed";
+      check(op && operationNeedsAttention(op) && payment.prepared && !payment.finished && (closing || payment.balanced) &&
+        await commitment(op, receipt(this.channel, payment)) === payment.prepared, "SignerConflict");
+      if (op.kind === "add") await reconcileMint(account, op, payment, closing);
+      else await reconcileMelt(account, op, payment, closing);
+    });
   }
 
   async #review(account: Account, start?: Start): Promise<PaymentReview> {
@@ -294,10 +340,18 @@ export class Settlement {
       check(Number.isSafeInteger(reserve) && reserve >= 0 && Number.isSafeInteger(required) &&
         Number.isSafeInteger(available), "UnknownData");
       if (required > available) throw new CashOutShortfall(id, available, reserve, required);
-      const prepared = await wallet.prepareMelt(quote, snapshot.proofs);
+      const prepared = await wallet.prepareMelt(quote, snapshot.proofs).catch(error => {
+        if (error instanceof MeltInputShortfall && Number.isSafeInteger(required + error.fee) && error.fee > 0) {
+          throw new CashOutShortfall(id, available, reserve + error.fee, required + error.fee);
+        }
+        throw error;
+      });
       const { inputFee, keysetId, outputData, reservedProofs } = prepared;
       checkSelection(snapshot.proofs, reservedProofs, prepared.keep);
       const debit = required + inputFee;
+      if (inputFee >= 0 && Number.isSafeInteger(debit) && debit > available) {
+        throw new CashOutShortfall(id, available, reserve + inputFee, debit);
+      }
       check(Number.isSafeInteger(inputFee) && inputFee >= 0 && Number.isSafeInteger(debit) &&
         Number.isSafeInteger(sumProofs(reservedProofs)) && sumProofs(reservedProofs) >= debit &&
         wallet.recognizesProofKeysets(reservedProofs), "InsufficientRUSD");
@@ -351,7 +405,7 @@ export class Settlement {
     check(channel.checkpoint?.stage === "ChannelReady" && channel.session === review.session &&
       !payment.prepared && !payment.finished && payment.status === "Review", "SignerConflict");
     const current = requireAccount(account, channel);
-    check(current.proofs === review.source, "SignerConflict");
+    if (op.kind === "cashout") check(current.proofs === review.source, "SignerConflict");
     if (review.reserved) {
       check(stored(account, channel, payment) === op && operationNeedsAttention(op), "SignerConflict");
     } else {
@@ -398,78 +452,109 @@ export class Settlement {
     });
     if (until === null) return this.#refresh(account, review);
     this.progress?.();
-    let direct: Promise<MeltExecution | null> | undefined;
+    let direct: Promise<MeltExecution | "interrupted"> | undefined;
     if (op.kind === "cashout") {
       check(until > Date.now() && op.reservedProofs && op.outputData && op.keysetId && op.cashuFee !== undefined &&
         stored(account, channel, this.#payment()) === op, "RecoveryRequired");
-      // CDK can wait for settlement inside this POST. Sign concurrently.
+      check(this.#payment().melt?.state === "submitted", "RecoveryRequired");
       direct = wallet.executeMelt(asMeltQuote(op.quote), {
         inputFee: op.cashuFee, keysetId: op.keysetId, outputData: op.outputData, reservedProofs: op.reservedProofs,
-      }).catch(() => null);
+      }).catch(() => "interrupted" as const);
     }
     return this.#reconcile(account, direct);
   }
 
-  async #reconcile(account: Account, direct?: Promise<MeltExecution | null>) {
+  async #reconcile(account: Account, direct?: Promise<MeltExecution | "interrupted">) {
     const { channel } = this;
     let payment = this.#payment();
     const op = stored(account, channel, payment);
     check(op && payment.prepared && !payment.finished, "SignerConflict");
     const digest = payment.prepared;
+    const closing = () => channel.checkpoint?.stage === "Closing" || channel.checkpoint?.stage === "Closed";
     check(operationNeedsAttention(op) ? await commitment(op, receipt(channel, payment)) === digest :
-      completed(op, payment), "SignerConflict");
+      completed(op, payment) || (closing() && mintCompleted(op)), "SignerConflict");
+    if (!closing() && op.kind === "cashout" && payment.melt?.state === "reserved" && !payment.balanced &&
+        payment.status !== "Failed" && !payment.onchain) {
+      const wallet = connected(account);
+      check(op.reservedProofs?.length && (await wallet.checkMeltQuote(asMeltQuote(op.quote))).state === "UNPAID" &&
+        await wallet.checkProofsState(op.reservedProofs) === "unspent", "RecoveryRequired");
+      await channel.cancelUnpaidInvoice(channel.checkpoint!, payment);
+      payment = this.#payment();
+    }
     let error;
     // Bound each check. A stalled peer, offline mint or suspended browser
     // leaves the operation available for the same status-only recovery.
     try {
       const series = {};
-      for (let i = 0, idle = 0; i < 16 && !payment.balanced && idle < 2; i++) {
+      for (let i = 0, idle = 0; i < 16 && !payment.balanced && !closing() && idle < 2; i++) {
         const { advanced, protectedUntil } = await channel.advancePayment(channel.checkpoint!, payment, digest, this.monitor, series);
         payment = this.#payment();
         this.progress?.(protectedUntil);
         if (advanced) idle = 0;
-        else if (!payment.balanced && ++idle < 2) await new Promise(resolve => setTimeout(resolve, 400));
+        else if (!closing() && !payment.balanced && ++idle < 2) await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      const needStatus = !payment.onchain || (payment.onchain === "Recovered" && operationNeedsAttention(op));
+      if (closing() && !payment.balanced && needStatus && !["Success", "Paid", "Failed"].includes(payment.status)) {
+        await channel.closingPayment(channel.checkpoint!, payment);
       }
     } catch (e) {
       // A mint outage must not turn a conflicting channel observation or a
       // rate limit into a normal network retry.
-      if (e instanceof SignerError && !["Unavailable", "RecoveryRequired", "ProtectionUnavailable"].includes(e.reason)) throw e;
+      if (!closing() && e instanceof SignerError &&
+          !["Unavailable", "RecoveryRequired", "ProtectionUnavailable"].includes(e.reason)) throw e;
       error = e;
     }
     payment = this.#payment();
     check(stored(account, channel, payment) === op && payment.prepared === digest, "SignerConflict");
+    if (!account.wallet && operationNeedsAttention(op) && (payment.balanced || closing()) && !error) {
+      throw new SignerError("Unavailable", "mint");
+    }
     if (account.wallet && operationNeedsAttention(op)) {
-      if (op.kind === "add") await reconcileMint(account, op, payment);
+      if (op.kind === "add") await reconcileMint(account, op, payment, closing());
       else {
         const result = direct && await whileSigning(direct, 400);
-        await reconcileMelt(account, op, payment, result);
+        await reconcileMelt(account, op, payment, closing(), result === "interrupted" ? null : result);
+        // A reload may lose the original rejection. Only cancel an invoice
+        // still open after an entire handoff window, with fresh UNPAID and
+        // unspent checks. A possibly submitted melt still requires a swap.
+        const stalled = !direct && payment.melt?.state === "submitted" && Date.now() - payment.melt.at >= 30_000;
+        if ((result === "interrupted" || stalled) && !closing() &&
+            !payment.balanced && !payment.signedUpdates && !payment.released &&
+            payment.status === "Open" && op.reservedProofs) {
+          const current = stored(account, channel, payment);
+          if (current?.kind === "cashout" && current !== op && current.quote.state === "UNPAID" &&
+              await connected(account).checkProofsState(op.reservedProofs) === "unspent") {
+            await channel.cancelUnpaidInvoice(channel.checkpoint!, payment);
+          }
+        }
       }
     }
     if (error) throw error;
     const latest = stored(account, channel, payment);
-    if (latest && payment.balanced && !operationNeedsAttention(latest)) {
+    if (latest && (payment.balanced || payment.onchain) && !operationNeedsAttention(latest)) {
       check(completed(latest, payment), "SignerConflict");
       await channel.finishPayment(channel.checkpoint!, payment.id, digest);
     }
   }
 }
 
-async function reconcileMint(account: Account, op: Transfer & AddCashOperation, payment: PaymentView) {
+async function reconcileMint(account: Account, op: Transfer & AddCashOperation, payment: PaymentView, closing: boolean) {
   const wallet = connected(account);
   const request = wallet.checkMintQuote(mintQuote(op));
-  const checked = await (payment.balanced ? request : whileSigning(request, 1500));
+  const checked = await mintStatus(request, !closing && !payment.balanced);
   if (!checked) return;
   if (mintState(checked) === "UNPAID") {
     check(op.state === "awaiting_payment", "UnknownData");
-    // The signer verifies removal of the TLC and both original balances.
-    // A deadline alone proves neither cancellation nor return of funds.
-    if (payment.balanced && payment.status === "Failed" && !payment.released) {
+    // A deadline or an unpaid quote alone cannot resolve a channel transfer.
+    if (canResolveUnpaid(payment)) {
       account.save({ ...op, state: "failed", updatedAt: Date.now() });
     }
     return;
   }
-  check(payment.status !== "Failed", "UnknownData");
-  if (payment.status !== "Success" || !payment.balanced) {
+  check(payment.status !== "Failed" || closing, "UnknownData");
+  // A confirmed peer close can interrupt the last acknowledgement. A
+  // matched paid quote still belongs to this browser's original outputs.
+  if (!closing && (payment.status !== "Success" || !payment.balanced)) {
     account.save({ ...op, state: "payment_observed", updatedAt: Date.now() });
     return;
   }
@@ -484,16 +569,16 @@ async function reconcileMint(account: Account, op: Transfer & AddCashOperation, 
 }
 
 async function reconcileMelt(account: Account, op: Transfer & CashOutOperation, payment: PaymentView,
-  result?: MeltExecution | null) {
+  closing: boolean, result?: MeltExecution | null) {
   const wallet = connected(account);
   const original = asMeltQuote(op.quote);
   const status = isChangePending(op) ? Promise.resolve(original) : result?.state === "PAID" ?
     Promise.resolve({ ...original, state: "PAID" as const }) : wallet.checkMeltQuote(original);
-  const checked = await (payment.balanced ? status : whileSigning(status, 1500));
+  const checked = await mintStatus(status, !closing && !payment.balanced);
   if (!checked) return;
   check(original.state !== "PAID" || checked.state === "PAID", "UnknownData");
   if (checked.state === "PAID") {
-    if (payment.status !== "Paid" || !payment.released || !payment.balanced) {
+    if (!closing && (payment.status !== "Paid" || !payment.released || !payment.balanced)) {
       // The mint can finish before the final channel signatures. Only a
       // reconciled channel can advance to the change-only recovery state.
       account.save({ ...op, state: "unknown", quote: { ...op.quote, state: "PAID" }, updatedAt: Date.now() });
@@ -507,8 +592,14 @@ async function reconcileMelt(account: Account, op: Transfer & CashOutOperation, 
     credit(account, op, { ...next, hosted: { ...op.hosted, settledFee: fee } }, change);
     return;
   }
-  if (payment.status === "Failed" && payment.balanced && !payment.released && checked.state === "UNPAID") {
+  if (canResolveUnpaid(payment) && checked.state === "UNPAID") {
     check(op.reservedProofs?.length, "SignerConflict");
+    if (payment.melt?.state === "reserved" && !payment.signedUpdates && !op.recoverySwap) {
+      check(await wallet.checkProofsState(op.reservedProofs) === "unspent", "RecoveryRequired");
+      credit(account, op, { ...op, state: "failed", reservedProofs: undefined, outputData: undefined,
+        keysetId: undefined, updatedAt: Date.now() }, op.reservedProofs);
+      return;
+    }
     let current = op;
     if (!current.recoverySwap) {
       check(await wallet.checkProofsState(op.reservedProofs) === "unspent", "RecoveryRequired");

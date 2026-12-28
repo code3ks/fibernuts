@@ -40,6 +40,7 @@ lsp-ci:
 	bash -n deploy/lsp/verify.sh
 	bash -n deploy/lsp/devnet/verify.sh
 	node --check deploy/lsp/devnet/channel.mjs
+	node --check deploy/lsp/devnet/refunds.mjs
 	npm --prefix deploy/lsp test
 
 signer-ci:

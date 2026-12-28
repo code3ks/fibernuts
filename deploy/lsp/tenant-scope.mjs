@@ -13,13 +13,19 @@ export const channel = value => typeof value === "string" && /^0x[a-f0-9]{64}$/.
 
 // RC2 retains a failed removal until the next commitment. RemoveWaitAck
 // can also report zero locked value, but still requires a signature.
+export function acknowledged(t) {
+  return channel(t?.payment_hash) &&
+    typeof t.amount === "string" && /^0x[1-9a-f][0-9a-f]{0,31}$/.test(t.amount) &&
+    typeof t.id === "string" && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(t.id) &&
+    typeof t.expiry === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(t.expiry) &&
+    (equal(t.status, { Outbound: "RemoveAckConfirmed" }) || equal(t.status, { Inbound: "RemoveAckConfirmed" }));
+}
+
 export function noLockedTransfers(row) {
+  const tlcs = row.pending_tlcs;
   return row.offered_tlc_balance === "0x0" && row.received_tlc_balance === "0x0" &&
-    Array.isArray(row.pending_tlcs) && row.pending_tlcs.every(t => channel(t?.payment_hash) &&
-      typeof t.amount === "string" && /^0x[1-9a-f][0-9a-f]{0,31}$/.test(t.amount) &&
-      typeof t.id === "string" && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(t.id) &&
-      typeof t.expiry === "string" && /^0x[1-9a-f][0-9a-f]{0,15}$/.test(t.expiry) &&
-      (equal(t.status, { Outbound: "RemoveAckConfirmed" }) || equal(t.status, { Inbound: "RemoveAckConfirmed" })));
+    Array.isArray(tlcs) && tlcs.every(acknowledged) &&
+    new Set(tlcs.map(t => t.id + !!t.status.Inbound)).size === tlcs.length;
 }
 
 export class Denied extends Error {
@@ -27,6 +33,11 @@ export class Denied extends Error {
     super("Request rejected");
     this.status = status;
   }
+}
+
+// Only an exact, hash-scoped RC2 response is evidence about session absence.
+export class MissingPayment extends Denied {
+  constructor() { super(503); }
 }
 
 export function requireThat(ok, status = 403) {

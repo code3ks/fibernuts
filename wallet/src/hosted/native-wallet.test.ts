@@ -2,7 +2,7 @@ import { ccc } from "@ckb-ccc/ccc";
 import { JsonRpcTransformers, type JsonRpcTransaction } from "@ckb-ccc/ccc/advanced";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { script, type Cell, type FundingTransaction } from "./chain";
-import { checkFundingProfile, signingRequest, testnet, walletResult } from "./funding-transaction";
+import { checkFundingProfile, payoutRequest, signingRequest, testnet, walletResult } from "./funding-transaction";
 import { fundingPlan } from "./funding-wallet";
 import { nativeDependencies, nativeFunding } from "./native-wallet";
 import { PUDGE, RUSD, type HostedProfile } from "./profile";
@@ -47,7 +47,7 @@ async function fixture() {
   const binding = { channel_id: hash("d"), funding_tx_hash: JsonRpcTransformers.transactionTo(raw as JsonRpcTransaction).hash() };
   const request = await signingRequest(wallet, binding, raw, cells, 65);
   const signed = await signer.signOnlyTransaction(request.tx.clone());
-  return { wallet, profile, policy, cells, request, signed };
+  return { wallet, profile, policy, cells, request, signed, signer };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -80,6 +80,30 @@ describe("native CKB funding", () => {
     expect(() => walletResult(request, signed)).toThrow("UnknownData");
     signed.outputs[0].capacity++;
     expect(() => walletResult(request, signed)).toThrow("SignerConflict");
+  });
+
+  it("signs only the reserved second input of a time-locked withdrawal", async () => {
+    const { signer, wallet, policy, cells } = await fixture();
+    const [source, reserve] = cells;
+    source.output.lock = policy.commitment_lock;
+    const review = {
+      request_id: hash("e"), expires_at_ms: Date.now() + 30000, wallet_input: reserve, fee: 2000, fee_rate: 1000,
+      transaction: { version: "0x0", header_deps: [], cell_deps: policy.wallet_deps,
+        inputs: [{ previous_output: source.out_point, since: "0xa000010000000001" },
+          { previous_output: reserve.out_point, since: "0x4000000000000001" }],
+        outputs: [source.output, { ...reserve.output, type: script(RUSD), capacity: ccc.numToHex(24_199_999_000n) }],
+        outputs_data: ["0x" + "00".repeat(16), source.data], witnesses: ["0xabab", "0x"] },
+    };
+    const request = await payoutRequest(wallet, review, source, 65);
+    expect(request.position).toBe(1);
+    const signed = await signer.signOnlyTransaction(request.tx.clone());
+    const verified = await nativeFunding(wallet, request, walletResult(request, signed));
+    expect(verified.witnesses).toEqual(["0xabab", signed.witnesses[1]]);
+    expect(verified.inputs).toEqual(review.transaction.inputs);
+    expect(review.transaction.witnesses).toEqual(["0xabab", "0x"]);
+    signed.witnesses[0] = "0x00";
+    expect(() => walletResult(request, signed)).toThrow("SignerConflict");
+    expect(() => payoutRequest(wallet, review, reserve, 65)).toThrow("SignerConflict");
   });
 
   it("rejects uncertain wallet selections, changed return locks and dependency kinds", async () => {

@@ -97,7 +97,7 @@ export function OperationDetailScreen({
         </MintProgress>
         {error?.operation === operation ? <Notice tone="recoverable">{error.message}</Notice>
           : operation.error ? <Notice tone={canRefresh ? "recoverable" : presentation.tone}>{operation.error}</Notice> : null}
-        {canRefresh && <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"}
+        {canRefresh && <Button variant="secondary" icon={RefreshCw} busy={action === "refresh"} locked={online && checking}
           disabled={isBusy || !online} onClick={() => void run("refresh")}>Check status</Button>}
         <dl className="detail-list">
           <div><dt>Created</dt><dd>{timestamp(operation.createdAt)}</dd></div>
@@ -152,7 +152,8 @@ export function OperationDetailScreen({
           action={(
             <div className="split-actions">
               <Button variant="secondary" disabled={action === "discard"} onClick={() => setConfirmDiscard(false)}>Keep token</Button>
-              <Button variant="danger" icon={Trash2} disabled={isBusy} busy={action === "discard"} onClick={() => void run("discard")}>Remove token</Button>
+              <Button variant="danger" icon={Trash2} locked={checking} disabled={isBusy} busy={action === "discard"}
+                onClick={() => void run("discard")}>Remove token</Button>
             </div>
           )}
         >
@@ -160,10 +161,10 @@ export function OperationDetailScreen({
         </Notice>
       ) : null}
 
-      {canReclaim && <Button variant="danger" icon={RotateCcw} busy={action === "reclaim"}
+      {canReclaim && <Button variant="danger" icon={RotateCcw} busy={action === "reclaim"} locked={online && checking}
         disabled={isBusy || !online} onClick={() => void run("reclaim")}>Reclaim if unspent</Button>}
       {canDiscard && !confirmDiscard ? (
-        <Button variant="danger" icon={Trash2} disabled={isBusy} onClick={() => setConfirmDiscard(true)}>Remove from this device</Button>
+        <Button variant="danger" icon={Trash2} locked={checking} disabled={isBusy} onClick={() => setConfirmDiscard(true)}>Remove from this device</Button>
       ) : null}
     </div>
   );

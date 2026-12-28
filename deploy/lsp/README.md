@@ -123,14 +123,19 @@ these openings. The reference limits are 128 saved accounts, 20 active tenants a
 15 accepted channels. Capacity and network conditions can prevent new openings.
 
 The gateway advertises payment snapshots on authenticated replies. A wallet that
-receives this header can read the current transfer and both signing queues in one
-request. Older gateways and wallets continue to use individual reads. For a pending
+receives `FiberNuts-Payment-Status: 1` can read the current transfer and both signing
+queues in one request. With `FiberNuts-Payment-Receipt: 1` as well, it can request the
+next snapshot with a signature receipt. Older clients can omit `include_status`.
+When either capability is absent the wallet keeps the corresponding separate reads.
+After a lost receipt, reconcile the original payment before continuing. For a pending
 payment, the gateway can wait up to 700 ms for a tenant-scoped Fiber signing event
 on loopback port 8229. Keep this listener private. The gateway uses `ws` to send
 tenant authorization in a header and limit the message size. It always checks
 the current state by RPC before returning it, including after a lost subscription.
 The wallet independently checks the monitor and the Pudge chain. Its CKB endpoint
-must support JSON-RPC batches. The first scan takes three requests. Consecutive
+must support JSON-RPC batches. The first scan takes two requests. The first reads
+the network, funding transaction, live cell and tip together. The second checks
+the blocks, median time, live cell and tip against that observation. Consecutive
 signing turns can reuse the confirmed funding transaction while its block is
 canonical. Each turn still checks the live cell, including pending spends, and
 rechecks the block hashes before signing.

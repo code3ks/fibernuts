@@ -1,7 +1,7 @@
 import { ccc } from "@ckb-ccc/ccc";
 import { ChainReader, matches, script, type Cell, type FundingTransaction } from "./chain";
-import type { ChannelConfig, Checkpoint, HostedChannel } from "./channel";
-import { signingRequest, walletResult, type SigningRequest } from "./funding-transaction";
+import type { ChannelConfig, Checkpoint, HostedChannel, PayoutReview } from "./channel";
+import { payoutRequest, signingRequest, walletResult, type SigningRequest } from "./funding-transaction";
 import { check, randomId, RUSD, type HostedProfile } from "./profile";
 import { provider, recoveryCapacity } from "./provider";
 
@@ -14,8 +14,8 @@ export class WalletError extends Error {
 
 export function returnPage() {
   const url = new URL(location.href);
-  check(window.isSecureContext && !url.search && !url.hash && !url.username && !url.password);
-  return location.href;
+  check(window.isSecureContext && !url.username && !url.password);
+  return url.origin + url.pathname;
 }
 
 // RC2's SDK pads shutdown args to 58 bytes. Each script consumes its code
@@ -53,6 +53,18 @@ export function fundingPlan(cells: Cell[], amount: string,
     capacity += BigInt(cell.output.capacity);
     selected.push(cell);
   }
+  // Budget for one usable recovery output when the wallet only has
+  // fragmented plain cells. RC2 selects its own inputs, so the monitor
+  // must still confirm the actual change or a separate live reserve.
+  const spare = cells.filter(cell => !selected.includes(cell) && cell.output.type === null && cell.data === "0x");
+  if (!spare.some(cell => BigInt(cell.output.capacity) >= recoveryCapacity)) {
+    for (const cell of spare) {
+      if (capacity >= minimum + recoveryCapacity + cap || selected.length === 64) break;
+      check(BigInt(cell.output.capacity) >= plainCell, "InsufficientCapacity");
+      selected.push(cell);
+      capacity += BigInt(cell.output.capacity);
+    }
+  }
   const plainChangeMinimum = capacity > minimum + cap ? plainCell : 0n;
   const available = capacity - minimum - plainChangeMinimum;
   check(available > 0n && capacity < 1n << 64n && selected.length <= 64, "InsufficientCapacity");
@@ -79,6 +91,11 @@ interface Review {
 
 export interface AccountProof { signature: string; key?: string; assertion?: string }
 
+interface FundingPrompt {
+  sign(tx: ccc.Transaction): Promise<ccc.Transaction>;
+  close(): void;
+}
+
 interface Connection {
   signer: ccc.Signer;
   address: string;
@@ -88,6 +105,7 @@ interface Connection {
   connected(): Promise<void>;
   verifyProfile(profile: HostedProfile, signal?: AbortSignal): Promise<ChannelConfig>;
   signedFunding(request: SigningRequest, lock: string): Promise<FundingTransaction>;
+  prompt?(): FundingPrompt;
   redirect?(point: Checkpoint, continuation: string, challenge: string, url: string): Promise<() => void>;
   timeout?(error: unknown): boolean;
 }
@@ -199,12 +217,52 @@ export class FundingWallet {
       recovery: "Keep this device and its channel signer. Your funding wallet alone cannot recover the channel." };
   }
 
+  async #signTransaction(request: SigningRequest, prompt?: FundingPrompt) {
+    const connection = this.#connection;
+    let returned: ccc.Transaction;
+    try {
+      returned = await (prompt ? prompt.sign(request.tx) : connection.signer.signOnlyTransaction(request.tx));
+    } catch (error) {
+      await this.checkConnection();
+      if (connection.timeout?.(error)) throw new WalletError("WalletTimeout");
+      throw new WalletError("SignatureRejected");
+    }
+    const signed = await connection.signedFunding(request, walletResult(request, returned));
+    await this.checkConnection();
+    return signed;
+  }
+
+  async signPayout(channel: HostedChannel, point: Checkpoint, approved: PayoutReview) {
+    check(!this.#closed && !this.#busy && !this.#review, "Busy");
+    const review = structuredClone(approved);
+    check(review.wallet_input && !review.replay && review.expires_at_ms > Date.now(), "ReapprovalRequired");
+    const session = channel.session;
+    this.#busy = true;
+    let prompt: FundingPrompt | undefined;
+    try {
+      prompt = this.#connection.prompt?.();
+      await this.verifyProfile(channel.profile);
+      return await channel.submitPayout(point, review, async commitment => {
+        const request = await payoutRequest(this.lock, review, commitment, this.#connection.witnessSize);
+        await this.checkConnection();
+        check(channel.session === session && review.expires_at_ms > Date.now(), "ReapprovalRequired");
+        const signed = await this.#signTransaction(request, prompt);
+        check(channel.session === session && review.expires_at_ms > Date.now(), "ReapprovalRequired");
+        return signed.witnesses[1];
+      });
+    } finally {
+      prompt?.close();
+      this.#busy = false;
+    }
+  }
+
   async sign(ticket: string, method: "popup" | "redirect" = "popup") {
     check(!this.#busy, "Busy");
     const review = this.#review;
     check(review && review.ticket === ticket && (method === "popup" || (method === "redirect" && this.#connection.redirect)), "SignerConflict");
     this.#review = undefined;
     this.#busy = true;
+    let prompt: FundingPrompt | undefined;
     try {
       const { channel, expires, session } = review;
       const current = () => {
@@ -212,6 +270,7 @@ export class FundingWallet {
         check(expires > Date.now(), "ReapprovalRequired");
       };
       current();
+      if (method === "popup") prompt = this.#connection.prompt?.();
       await this.verifyProfile(channel.profile);
       current();
       const { proposal, inputs, continuation } = await channel.walletRequest(review.point, true);
@@ -228,18 +287,13 @@ export class FundingWallet {
         redirect();
         return point;
       }
-      let returned: ccc.Transaction;
       current();
-      try { returned = await connection.signer.signOnlyTransaction(request.tx); }
-      catch (error) {
-        await this.checkConnection();
-        if (connection.timeout?.(error)) throw new WalletError("WalletTimeout");
-        throw new WalletError("SignatureRejected");
-      }
-      const signed = await connection.signedFunding(request, walletResult(request, returned));
-      await this.checkConnection();
+      const signed = await this.#signTransaction(request, prompt);
       current();
       return await channel.recordFunding(point, continuation, signed);
-    } finally { this.#busy = false; }
+    } finally {
+      prompt?.close();
+      this.#busy = false;
+    }
   }
 }
